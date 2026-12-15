@@ -34,7 +34,7 @@ const cargo = pick(release, /^(cargo install .+)$/m).replace(/https:\S+/, repo);
 
 const homebrew = `## Homebrew
 
-On macOS (Apple Silicon) and Linux x86-64, Homebrew installs the binary and puts \`SKILL.md\` in the formula’s \`share/retina/\` folder.
+On macOS (Apple Silicon and Intel) and Linux x86-64, Homebrew installs the binary and puts \`SKILL.md\` in the formula’s \`share/retina/\` folder.
 ${block('brew install ohernandezdev/tap/retina')}`;
 
 export const tagline = 'FFmpeg’s command line, built for AI agents.';
@@ -86,7 +86,7 @@ Open the pictures named in \`read_first\`, relative to \`out\`. The full index i
 
 If you used the agent installer, look for \`retina\` under \`~/.local/bin\` or \`retina.exe\` under \`%LOCALAPPDATA%\\Programs\\retina\`. Add the folder to your PATH if needed, then restart your agent.
 
-[Release archives](${releases}) cover Linux x86-64 (glibc ${glibc}), macOS on Apple Silicon, and Windows x86-64. On Intel Macs and Linux ARM, build from source for now. The [installation guide](${docs}INSTALL.md) also has manual commands for the binary alone.
+[Release archives](${releases}) cover Linux x86-64 (glibc ${glibc}), macOS (Apple Silicon and Intel), and Windows x86-64. On Linux ARM, build from source for now. The [installation guide](${docs}INSTALL.md) also has manual commands for the binary alone.
 
 ## Build from source
 

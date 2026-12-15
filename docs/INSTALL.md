@@ -2,7 +2,7 @@
 
 ## Homebrew
 
-On macOS (Apple Silicon) and Linux x86-64:
+On macOS (Apple Silicon and Intel) and Linux x86-64:
 
 ```sh
 brew install ohernandezdev/tap/retina
@@ -22,8 +22,8 @@ the agent afterwards. The skill goes in `skills/retina/` under `~/.claude` (Clau
 ## Prebuilt binaries
 
 [GitHub releases](https://github.com/ohernandezdev/retina/releases) include binaries for
-Linux x86-64 (glibc 2.35+), macOS (Apple Silicon) and Windows x86-64.
-On Intel Macs and Linux ARM, [build from source](#build-from-source) for now.
+Linux x86-64 (glibc 2.35+), macOS (Apple Silicon and Intel) and Windows x86-64.
+On Linux ARM, [build from source](#build-from-source) for now.
 0.8.0 is the first release with the FFmpeg command line ([release notes](RELEASE-0.8.0.md)).
 
 These commands download the latest release and install just the program. They can replace
@@ -35,7 +35,7 @@ Linux and macOS, into `~/.local/bin`:
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) t=x86_64-unknown-linux-gnu ;;
   Darwin-arm64) t=aarch64-apple-darwin ;;
-  Darwin-x86_64) t=; echo "Intel Mac: build from source with cargo install --locked --git https://github.com/ohernandezdev/retina retina" >&2 ;;
+  Darwin-x86_64) t=x86_64-apple-darwin ;;
   *) t=; echo "no prebuilt retina for $(uname -sm): cargo install --locked --git https://github.com/ohernandezdev/retina retina" >&2 ;;
 esac
 if [ -n "$t" ]; then

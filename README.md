@@ -8,13 +8,13 @@
 
 Retina with a GPU vs CPU-only FFmpeg: Claude used **31% fewer tokens** and finished **about 3× faster** across [45 questions about 4K video](docs/BENCHMARK.md), with no clear difference in accuracy.
 
-**Homebrew** (macOS Apple Silicon or Linux x86-64) installs the binary and puts `SKILL.md` in the formula's `share/retina/` folder.
+**Homebrew** on macOS (Apple Silicon and Intel) and Linux x86-64 installs the binary and puts `SKILL.md` in the formula's `share/retina/` folder.
 
 ```sh
 brew install ohernandezdev/tap/retina
 ```
 
-**[Agent installer](https://ohernandezdev.github.io/retina/#install)** installs the binary and skill together. For Claude Code on Linux or macOS, download and review [install.sh](https://ohernandezdev.github.io/retina/install.sh), then run:
+**[Agent installer](https://ohernandezdev.github.io/retina/#install)** installs the binary and skill together. Release archives cover Linux x86-64, macOS (Apple Silicon and Intel), and Windows x86-64. For Claude Code on Linux or macOS, download and review [install.sh](https://ohernandezdev.github.io/retina/install.sh), then run:
 
 ```sh
 sh install.sh claude
