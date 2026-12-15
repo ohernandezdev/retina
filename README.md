@@ -26,7 +26,7 @@ sh install.sh claude
 cargo install --locked --git https://github.com/ohernandezdev/retina retina
 ```
 
-Write the FFmpeg command you already know. Use `retina` for `ffmpeg` and `retina probe` for `ffprobe`. One MIT binary in Rust and C. It does not link, load or call FFmpeg.
+Write the FFmpeg command you already know. Use `retina` for `ffmpeg` and `retina probe` for `ffprobe`. One binary in Rust and C; Retina's own code is MIT. It does not link, load or call FFmpeg.
 
 <sub>Median of 5 runs, FFmpeg 8.0.1, CPU only ([speed report](docs/bench/speed-final.md#speed-8-threads)).</sub>
 
