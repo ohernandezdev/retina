@@ -32,6 +32,11 @@ const manual = reference.slice(reference.indexOf('Retina has two front ends:'))
 const platforms = pick(release, /(From source \(Rust [^:]+):/).replace(/\s+/g, ' ');
 const cargo = pick(release, /^(cargo install .+)$/m).replace(/https:\S+/, repo);
 
+const homebrew = `## Homebrew
+
+On macOS (Apple Silicon) and Linux x86-64, Homebrew installs the binary and puts \`SKILL.md\` in the formula’s \`share/retina/\` folder.
+${block('brew install ohernandezdev/tap/retina')}`;
+
 export const tagline = 'FFmpeg’s command line, built for AI agents.';
 export const result = `Across ${agent.count} questions about ${agent.resolution} video, Claude with Retina used ${agent.fewer}% fewer tokens and finished about ${agent.faster}× faster with a GPU than with CPU-only FFmpeg, with no clear difference in accuracy.`;
 export const examples = [
@@ -64,7 +69,8 @@ export const pages = [
   {
     slug: 'start', title: 'Start in one minute',
     description: 'Install Retina, check a clip and open the first contact sheet.',
-    body: `## Install the binary and skill
+    body: `${homebrew}
+## Agent installer
 
 [Choose your agent and system](${site}#install). Copy the prompt into a local chat with terminal access. Review the script before approving it. The page itself cannot install software.
 
@@ -78,9 +84,9 @@ Open the pictures named in \`read_first\`, relative to \`out\`. The full index i
 
 ## If the command is missing
 
-Look for \`retina\` under \`~/.local/bin\` or \`retina.exe\` under \`%LOCALAPPDATA%\\Programs\\retina\`. Add the folder to your PATH if needed, then restart your agent.
+If you used the agent installer, look for \`retina\` under \`~/.local/bin\` or \`retina.exe\` under \`%LOCALAPPDATA%\\Programs\\retina\`. Add the folder to your PATH if needed, then restart your agent.
 
-[Release archives](${releases}) cover Linux x86-64 (glibc ${glibc}), macOS on Apple Silicon or Intel, and Windows x86-64. If there is no release for your system, build from source. The [installation guide](${docs}INSTALL.md) also has manual commands for the binary alone.
+[Release archives](${releases}) cover Linux x86-64 (glibc ${glibc}), macOS on Apple Silicon, and Windows x86-64. On Intel Macs and Linux ARM, build from source for now. The [installation guide](${docs}INSTALL.md) also has manual commands for the binary alone.
 
 ## Build from source
 
@@ -203,7 +209,8 @@ ${tagline}
 
 ${result}
 
-## Install Retina
+${homebrew}
+## Agent installer
 
 [Choose an agent and desktop system](${site}#install). Review the installer before running it. It checks the release archive against SHA256SUMS.txt, then installs the binary and bundled skill without replacing existing files.
 

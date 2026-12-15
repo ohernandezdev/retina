@@ -12,6 +12,11 @@ const systems = ['Linux', 'macOS', 'Windows'];
 ---
 <section id="install" aria-label="Install Retina" data-base={base} data-site={site}>
   <h2>Install Retina</h2>
+  <h3>Homebrew</h3>
+  <code class="brew">brew install ohernandezdev/tap/retina</code>
+  <p>On macOS (Apple Silicon) and Linux x86-64, Homebrew installs the binary and puts <code>SKILL.md</code> in the formula’s <code>share/retina/</code> folder.</p>
+  <h3>Agent installer</h3>
+  <p>Install the binary and skill together on Linux x86-64 (glibc {glibc}), macOS (Apple Silicon) or Windows x86-64. On Intel Macs, <a href={base + 'docs/start/#build-from-source'}>build from source</a>.</p>
   <div class="choices">
     <label>Agent
       <select id="agent">
@@ -38,7 +43,7 @@ const systems = ['Linux', 'macOS', 'Windows'];
     <summary>What gets installed?</summary>
     <p>The installer downloads the latest <a href={releases}>release</a>, checks its SHA-256 checksum, then installs the binary and the bundled skill. It stops if either destination already exists.</p>
     <p id="destinations" hidden>Binary: <code id="binary"></code><br/>Skill: <code id="skill"></code></p>
-    <p>Linux x86-64 (glibc {glibc}), macOS on Intel or Apple Silicon, or Windows x86-64. Add the binary’s folder to PATH if needed, then restart your agent. For Other, check that it reads <code>~/.agents/skills</code>.</p>
+    <p>Add the binary’s folder to PATH if needed, then restart your agent. For Other, check that it reads <code>~/.agents/skills</code>.</p>
     <a id="installer" href={base + 'install.sh'}>Installer source</a>
   </details>
   <noscript><a href={base + 'docs/start/'}>Install manually</a></noscript>
@@ -93,13 +98,14 @@ const systems = ['Linux', 'macOS', 'Windows'];
 <style>
   section { margin-top: 28px; }
   h2 { font: 700 19px var(--mono); letter-spacing: -.045em; margin-bottom: 12px; }
-  .choices { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
+  h3 { font-size: 15px; margin: 16px 0 8px; }
+  .choices { margin-top: 10px; display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
   label { font-size: 13px; font-weight: 600; color: var(--muted); min-width: 0; }
   select { display: block; width: 100%; background: var(--paper); color: var(--ink); margin-top: 3px; padding-inline: 10px; }
   .prompt { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
   #preview { width: 100%; }
   #preview summary { display: none; }
-  .prompt code {
+  .brew, .prompt code {
     display: block; width: 100%; font-size: 13px; line-height: 1.5; padding: 12px 14px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 7px; color: var(--ink); white-space: pre-wrap;
   }

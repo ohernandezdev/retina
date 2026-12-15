@@ -1,39 +1,41 @@
 # Install Retina
 
-Build it from source (Rust 1.100 or newer):
+## Homebrew
+
+On macOS (Apple Silicon) and Linux x86-64:
 
 ```sh
-cargo install --locked --git https://github.com/ohernandezdev/retina retina
+brew install ohernandezdev/tap/retina
 ```
 
-Build tools: a C and C++ compiler and `cmake`; on Linux and macOS also `make` and `perl`
-(libvpx). On x86-64, `nasm` 2.14 or newer is required (the AV1 assembly; on x86-64 Linux it
-also builds the dav1d decoder). AArch64 needs no assembler beyond the C compiler. From a clone,
-`cargo build --release --locked --bin retina` writes `target/release/retina`. The `retina`
-crate on crates.io is a different project: use `--git`.
+Homebrew installs the binary and puts the skill in
+`$(brew --prefix retina)/share/retina/SKILL.md`.
 
-## Prebuilt binaries
+## Agent installers
 
-Once the site and release are public, the **agent installers** ([shell](https://ohernandezdev.github.io/retina/install.sh), [PowerShell](https://ohernandezdev.github.io/retina/install.ps1))
-on the site check `SHA256SUMS.txt` and install the binary and bundled skill without
+The **agent installers** ([shell](https://ohernandezdev.github.io/retina/install.sh), [PowerShell](https://ohernandezdev.github.io/retina/install.ps1))
+on the [site](https://ohernandezdev.github.io/retina/#install) check `SHA256SUMS.txt` and install the binary and bundled skill without
 overwriting existing files. Choose your system and agent, review the script, and restart
 the agent afterwards. The skill goes in `skills/retina/` under `~/.claude` (Claude Code),
 `~/.cursor` (Cursor), `~/.copilot` (GitHub Copilot) or `~/.agents` (Codex and others).
-The manual commands below install just the program for use on `PATH`, can replace a
-previous binary, and do not check the checksum for you.
 
-**Prebuilt binaries** are files of the [GitHub releases](https://github.com/ohernandezdev/retina/releases).
+## Prebuilt binaries
+
+[GitHub releases](https://github.com/ohernandezdev/retina/releases) include binaries for
+Linux x86-64 (glibc 2.35+), macOS (Apple Silicon) and Windows x86-64.
+On Intel Macs and Linux ARM, [build from source](#build-from-source) for now.
 0.8.0 is the first release with the FFmpeg command line ([release notes](RELEASE-0.8.0.md)).
-The installers below download the latest release; while the repository has none, they stop
-with a download error and the source build above is the way to install.
 
-Release targets: Linux x86_64 (glibc 2.35+), macOS (Apple Silicon and Intel), Windows x86_64.
-There is no prebuilt binary for Linux on ARM; build from source there. Linux and macOS, into
-`~/.local/bin`:
+These commands download the latest release and install just the program. They can replace
+a previous binary and do not check the checksum for you.
+
+Linux and macOS, into `~/.local/bin`:
 
 ```sh
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) t=x86_64-unknown-linux-gnu ;; Darwin-arm64) t=aarch64-apple-darwin ;; Darwin-x86_64) t=x86_64-apple-darwin ;;
+  Linux-x86_64) t=x86_64-unknown-linux-gnu ;;
+  Darwin-arm64) t=aarch64-apple-darwin ;;
+  Darwin-x86_64) t=; echo "Intel Mac: build from source with cargo install --locked --git https://github.com/ohernandezdev/retina retina" >&2 ;;
   *) t=; echo "no prebuilt retina for $(uname -sm): cargo install --locked --git https://github.com/ohernandezdev/retina retina" >&2 ;;
 esac
 if [ -n "$t" ]; then
@@ -66,6 +68,20 @@ if (($env:Path -split ";") -notcontains $d) { $env:Path += ";$d" }
 
 Each archive holds the binary, `README.md`, `LICENSE`, `THIRD_PARTY_LICENSES.txt` and the
 skill's `SKILL.md`; `SHA256SUMS.txt` is attached to the release.
+
+## Build from source
+
+With Rust 1.100 or newer:
+
+```sh
+cargo install --locked --git https://github.com/ohernandezdev/retina retina
+```
+
+Build tools: a C and C++ compiler and `cmake`; on Linux and macOS also `make` and `perl`
+(libvpx). On x86-64, `nasm` 2.14 or newer is required (the AV1 assembly; on x86-64 Linux it
+also builds the dav1d decoder). AArch64 needs no assembler beyond the C compiler. From a clone,
+`cargo build --release --locked --bin retina` writes `target/release/retina`. The `retina`
+crate on crates.io is a different project: use `--git`.
 
 ## As `ffmpeg` and `ffprobe`
 
@@ -103,8 +119,7 @@ GPU decoding needs no extra packages at build time. At run time Retina loads the
 builds without GPU decoding.
 
 VP8 and VP9 *encoding* (libvpx) is built on Linux and macOS when the build runs on the target
-machine itself: the Windows binary and the cross-compiled Intel macOS release binary decode
-VP8 and VP9 but do not encode them.
+machine itself. The Windows binary decodes VP8 and VP9 but does not encode them.
 
 **For an agent:** [`skills/retina/SKILL.md`](../skills/retina/SKILL.md) is an Agent Skill with
 the supported options and tested recipes: `npx skills add ohernandezdev/retina`.
