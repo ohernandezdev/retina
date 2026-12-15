@@ -1,0 +1,690 @@
+# Fuzz failures, replayed by every run (scripts/compat.sh). Appended by the harness.
+
+[[case]]
+id = "reg-fuzz-7-4"
+row = 0
+cmd = "ffmpeg -hide_banner -i {in} -vf \"trim=start_frame=3:end_frame=60,crop=iw/4:ih/2:26:63,showinfo\" -an -f null -"
+clips = ["hevc_1080"]
+check = ["log:Parsed_showinfo_2"]
+tol = { psnr = 30, time = 0.002, ignore_keys = ["pos", "checksum", "plane_checksum", "mean", "stdev", "iskey", "type", "fmt", "sar", "s", "duration", "duration_time", "i", "color_range", "color_space", "color_primaries", "color_transfer", "color_trc", "crop"] }
+# found by fuzz: showinfo lacked FFmpeg's H.26[45] SEI side data lines and cl:left for H.264/HEVC
+
+[[case]]
+id = "reg-fuzz-7-16"
+row = 0
+cmd = "ffmpeg -hide_banner -i {in} -vf \"hflip,showinfo\" -an -f null -"
+clips = ["hevc_1080"]
+check = ["log:Parsed_showinfo_1"]
+tol = { psnr = 30, time = 0.002, ignore_keys = ["pos", "checksum", "plane_checksum", "mean", "stdev", "iskey", "type", "fmt", "sar", "s", "duration", "duration_time", "i", "color_range", "color_space", "color_primaries", "color_transfer", "color_trc", "crop"] }
+# found by fuzz: showinfo lacked FFmpeg's H.26[45] SEI side data lines and cl:left for H.264/HEVC
+
+[[case]]
+id = "reg-fuzz-7-6"
+row = 0
+cmd = "ffmpeg -hide_banner -i {in} -vf \"vflip,hflip,trim=start_frame=14:end_frame=43,showinfo\" -an -f null -"
+clips = ["surf-2015"]
+check = ["log:Parsed_showinfo_3"]
+tol = { psnr = 30, time = 0.002, ignore_keys = ["pos", "checksum", "plane_checksum", "mean", "stdev", "iskey", "type", "fmt", "sar", "s", "duration", "duration_time", "i", "color_range", "color_space", "color_primaries", "color_transfer", "color_trc", "crop"] }
+# found by fuzz: Parsed_showinfo_3 line 3: cl left vs unspecified
+
+[[case]]
+id = "reg-fuzz-a4242-10"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"adelay=100|0,asetpts=PTS-STARTPTS,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 796 lines vs 800; first: ['frame:0    pts:0       pts_time:0'] vs ['frame:0    pts:0       pts_time:0']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-18"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"pan=mono|c0=0.5*c0+0.5*c1,aformat=channel_layouts=stereo,atempo=0.5,afade=t=in:st=1:d=2:curve=log,volume=-3dB,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 790 lines vs 788; first: ['frame:0    pts:0       pts_time:0'] vs ['frame:0    pts:0       pts_time:0']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-20"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"asetpts=PTS-STARTPTS,atrim=start=1.9:end=2.9,adelay=500|0,highpass=f=1000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 126 lines vs 150; first: ['frame:0    pts:91200   pts_time:1.9'] vs ['frame:0    pts:91200   pts_time:1.9']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-24"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"pan=mono|c0=0.5*c0+0.5*c1,aformat=channel_layouts=stereo,asetnsamples=n=1000,aformat=sample_rates=16000,anull,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["flamingos"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: 330 lines vs 990; first: ['frame:0    pts:176     pts_time:0.011'] vs ['frame:0    pts:176     pts_time:0.011']
+deviation = "aformat inside a graph: FFmpeg converts upstream of asetnsamples, Retina where aformat stands"
+deviation_limit = { series_db = 0.5, series_time = 0.05 }
+
+[[case]]
+id = "reg-fuzz-a4242-50"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"lowpass=f=100,atempo=0.5,atrim=start=1.66:end=2.16,atempo=0.75\" out.wav"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { env_db = 3.0, samples = 600 }
+# found by fuzz: out.wav: samples 31764 vs 32013
+# atempo: a correlation tie on float input moves one splice
+
+[[case]]
+id = "reg-fuzz-a4242-60"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"volume=0.8,apad=pad_dur=0.5,aformat=sample_rates=44100,atempo=0.5,volumedetect\" -f null -"
+clips = ["food24"]
+check = ["log:Parsed_volumedetect_4"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_4 line 6: histogram_6db 907 vs 909
+# histogram counts move by one or two where a float rounds across an s16 step
+
+[[case]]
+id = "reg-fuzz-a4242-65"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atempo=1.5,volumedetect\" -f null -"
+clips = ["flamingos"]
+check = ["log:Parsed_volumedetect_1"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_1 line 7: histogram_6db 239 vs 240
+# histogram counts move by one or two where a float rounds across an s16 step
+
+[[case]]
+id = "reg-fuzz-a4242-71"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"equalizer=f=1000:t=q:w=0.5:g=6,aresample=8000,adelay=100|10,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["audio_wav"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: 204 lines vs 202; first: ['frame:0    pts:0       pts_time:0'] vs ['frame:0    pts:0       pts_time:0']
+
+[[case]]
+id = "reg-fuzz-a4242-105"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"pan=mono|c0=0.5*c0+0.5*c1,aformat=channel_layouts=stereo,atempo=0.75,volumedetect\" -f null -"
+clips = ["audio_f32"]
+check = ["log:Parsed_volumedetect_3"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_3 line 6: histogram_7db 580 vs 582
+# histogram counts move by one or two where a float rounds across an s16 step
+
+[[case]]
+id = "reg-fuzz-a4242-112"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"asetpts=PTS-STARTPTS,pan=stereo|c0<c0+c1|c1<c0+c1,atempo=0.75,atempo=1.25\" out.wav"
+clips = ["audio_f32"]
+check = ["files"]
+tol = { env_db = 3.0, samples = 600 }
+# found by fuzz: out.wav: 430903 samples/ch, max error 1.10e-02 at sample 295634 (allowed 0.002)
+# atempo: a correlation tie on float input moves one splice
+
+[[case]]
+id = "reg-fuzz-a4242-118"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"adelay=10|10,aformat=sample_rates=16000,atrim=start=0.51:end=1.51,afade=t=in:st=2.5:d=0.5:curve=cub,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 96 lines vs 94; first: ['frame:0    pts:8160    pts_time:0.51'] vs ['frame:0    pts:8160    pts_time:0.51']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-122"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"adelay=100|0,volume=-12dB,anull,atempo=1.25,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["iceland"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 1032 lines vs 776; first: ['frame:0    pts:528     pts_time:0.011'] vs ['frame:0    pts:528     pts_time:0.011']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-125"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"volume=3dB,aresample=44100,highpass=f=300,aresample=22050,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: line 302: 'lavfi.astats.Overall.RMS_level=-10.647038' vs 'lavfi.astats.Overall.RMS_level=-10.591382'
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-134"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"adelay=10|10,equalizer=f=250:t=q:w=2:g=-3,atempo=0.75\" out.wav"
+clips = ["flamingos"]
+check = ["files"]
+tol = { env_db = 3.0, samples = 600 }
+# found by fuzz: out.wav: samples 657787 vs 657529
+# atempo: a correlation tie on float input moves one splice
+
+[[case]]
+id = "reg-fuzz-a4242-142"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"asetnsamples=n=256,adelay=100|100,atempo=1.25,volume='if(lt(t,2),0.2,1)':eval=frame,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["iceland"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 3852 lines vs 776; first: ['frame:0    pts:528     pts_time:0.011'] vs ['frame:0    pts:528     pts_time:0.011']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-151"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atempo=0.75,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["audio_f32"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: 198 lines vs 200; first: ['frame:0    pts:0       pts_time:0'] vs ['frame:0    pts:0       pts_time:0']
+
+[[case]]
+id = "reg-fuzz-a4242-160"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"asetnsamples=n=1000,adelay=100|100,aformat=sample_rates=16000\" out.wav"
+clips = ["audio_wav"]
+check = ["files"]
+tol = { max_err = 0.002, samples = 0 }
+# found by fuzz: out.wav: 135933 samples/ch, max error 6.38e-03 at sample 1600 (allowed 0.002)
+deviation = "aformat inside a graph: FFmpeg moves the rate conversion upstream of rate-agnostic filters (here before adelay), Retina converts where aformat stands"
+deviation_limit = { max_err = 0.008 }
+
+[[case]]
+id = "reg-fuzz-a4242-187"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"aresample=8000,apad=pad_dur=0.1,afade=t=out:st=1:d=0.5:curve=tri,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: line 142: 'lavfi.astats.Overall.RMS_level=-70.825977' vs 'lavfi.astats.Overall.RMS_level=-70.630928'
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-197"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"highpass=f=300,volume='if(lt(t,2),0.5,1)':eval=frame,atempo=0.75,aformat=sample_rates=44100,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: 840 lines vs 834; first: ['frame:0    pts:882     pts_time:0.02'] vs ['frame:0    pts:882     pts_time:0.02']
+deviation = "aformat inside a graph: FFmpeg converts upstream of atempo, Retina where aformat stands (atempo then joins the sound at other places)"
+# Measured: 0.62 dB in the worst half second; with aformat moved first, Retina gives FFmpeg's
+# sample count and its samples within 0.0073.
+deviation_limit = { series_db = 0.7, series_time = 0.05 }
+
+[[case]]
+id = "reg-fuzz-a4242-200"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"asetpts=PTS-STARTPTS,volume=0.25,atempo=1.25,volume='if(lt(t,2),0.2,1)':eval=frame,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 790 lines vs 632; first: ['frame:0    pts:0       pts_time:0'] vs ['frame:0    pts:0       pts_time:0']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-214"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"volume='if(lt(t,3),0.5,1)':eval=frame,atempo=1.5,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["audio_f32"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: line 2: 'lavfi.astats.Overall.RMS_level=-28.554378' vs 'lavfi.astats.Overall.RMS_level=-53.805374'
+
+[[case]]
+id = "reg-fuzz-a4242-217"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atrim=start=0.17:end=2.67,highpass=f=300,apad=pad_dur=1,adelay=100|0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 282 lines vs 286; first: ['frame:0    pts:8160    pts_time:0.17'] vs ['frame:0    pts:8160    pts_time:0.17']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-233"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atempo=1.5,volume=3dB,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 788 lines vs 526; first: ['frame:0    pts:0       pts_time:0'] vs ['frame:0    pts:0       pts_time:0']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-235"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"volume=-12dB,aformat=sample_rates=44100,anull,atempo=1.25,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: 840 lines vs 578; first: ['frame:0    pts:882     pts_time:0.02'] vs ['frame:0    pts:882     pts_time:0.02']
+deviation = "aformat inside a graph: FFmpeg converts upstream of volume and atempo, Retina where aformat stands"
+deviation_limit = { abs = 0.2 }
+
+[[case]]
+id = "reg-fuzz-a4242-244"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"aformat=sample_rates=44100,adelay=500|100,bass=g=6,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 866 lines vs 886; first: ['frame:0    pts:882     pts_time:0.02'] vs ['frame:0    pts:882     pts_time:0.02']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-247"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"treble=g=3,highpass=f=1000,anull,adelay=100|0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: 846 lines vs 850; first: ['frame:0    pts:960     pts_time:0.02'] vs ['frame:0    pts:960     pts_time:0.02']
+# lossy source: decoders differ in the quietest levels and at the Opus clip's damaged packet
+
+[[case]]
+id = "reg-fuzz-a4242-248"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atempo=1.5,atempo=1.25,asetpts=PTS-STARTPTS,atrim=start=1.61:end=2.6100000000000003,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["audio_f32"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: line 3: 'frame:1    pts:78660   pts_time:1.63875' vs 'frame:1    pts:78848   pts_time:1.642667'
+
+[[case]]
+id = "reg-fuzz-a4242-269"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"aresample=48000,lowpass=f=3000,asetpts=PTS-STARTPTS,asetpts=PTS-STARTPTS,volumedetect\" -f null -"
+clips = ["food24"]
+check = ["log:Parsed_volumedetect_4"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_4 line 6: histogram_4db 493 vs 494
+# histogram counts move by one or two where a float rounds across an s16 step
+
+[[case]]
+id = "reg-fuzz-a4242-272"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atempo=0.75,atrim=start=0.86:end=1.8599999999999999,equalizer=f=250:t=q:w=2:g=3,adelay=500|10,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: 104 lines vs 122; first: ['frame:0    pts:NOPTS   pts_time:NOPTS'] vs ['frame:0    pts:41280   pts_time:0.86']
+deviation = "FFmpeg's adelay stamps its leading silence NOPTS when its input starts late (after atrim); Retina keeps the input's time"
+deviation_limit = { series_db = 0.5, series_time = 0.05 }
+
+[[case]]
+id = "reg-fuzz-a4242-294"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"highpass=f=300,highpass=f=300,volume=-3dB,atempo=0.75\" out.wav"
+clips = ["audio_f32"]
+check = ["files"]
+tol = { env_db = 3.0, samples = 600 }
+# found by fuzz: out.wav: samples 538796 vs 538794
+# atempo: a correlation tie on float input moves one splice
+
+[[case]]
+id = "reg-fuzz-a777-68"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atempo=0.5,apad=pad_dur=0.5,volume=6dB,lowpass=f=1000,volumedetect\" -f null -"
+clips = ["food24"]
+check = ["log:Parsed_volumedetect_4"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_4 line 4: histogram_0db 912 vs 1380
+
+[[case]]
+id = "reg-fuzz-a777-116"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atempo=1.5,adelay=10|0,treble=g=-6,volumedetect\" -f null -"
+clips = ["food24"]
+check = ["log:Parsed_volumedetect_3"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_3 line 5: histogram_3db 66 vs 67 (one sample rounds across an s16 step)
+
+[[case]]
+id = "reg-fuzz-a9001-37"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"atrim=start=0.45:end=2.95,equalizer=f=1000:t=q:w=1:g=-6,pan=mono|c0=0.5*c0+0.5*c1,aformat=channel_layouts=stereo,bass=g=6,volumedetect\" -f null -"
+clips = ["h264_1080"]
+check = ["log:Parsed_volumedetect_5"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_5 line 2: mean_volume -23.0 vs -22.9
+deviation = "lavfi negotiates s16 for bass (volumedetect takes s16 only) and upmixes before it; Retina keeps float through bass: mean_volume one display step apart"
+deviation_limit = { abs = 0.11 }
+
+[[case]]
+id = "reg-fuzz-a9001-70"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"equalizer=f=250:t=q:w=2:g=-6,volume='if(lt(t,3),0.2,1)':eval=frame,anull,atempo=0.5\" out.wav"
+clips = ["food24"]
+check = ["files"]
+tol = { env_db = 3.0, samples = 600 }
+# found by fuzz: out.wav: samples 805768 vs 804632
+deviation = "atempo: on float input a near-tie between two correlation peaks (FFmpeg's av_tx FFT vs realfft) can move a WSOLA splice, and with it the length"
+deviation_limit = { samples = 1200 }
+
+[[case]]
+id = "reg-fuzz-a9001-146"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"adelay=100|0,highpass=f=300,atempo=1.5,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["audio_f32"]
+check = ["files"]
+tol = { rel = 0.002, time = 1e-06, floor = -100 }
+# found by fuzz: rms.txt: line 62: 'lavfi.astats.Overall.RMS_level=-42.665608' vs 'lavfi.astats.Overall.RMS_level=-42.376066'
+deviation = "atempo: on float input a near-tie between two correlation peaks (FFmpeg's av_tx FFT vs realfft) can move a WSOLA splice"
+deviation_limit = { abs = 6 }
+
+[[case]]
+id = "reg-fuzz-a31337-37"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"volume='if(lt(t,2),0.5,1)':eval=frame,volume='if(lt(t,3),0.5,1)':eval=frame,aresample=16000,equalizer=f=1000:t=q:w=2:g=-6,volumedetect\" -f null -"
+clips = ["audio_f32"]
+check = ["log:Parsed_volumedetect_4"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_4 line 2: mean_volume -20.5 vs -20.4
+deviation = "lavfi negotiates s16 for the filters before volumedetect (it takes s16 only), so FFmpeg runs the equalizer on truncated s16 samples; Retina stays in float: mean_volume one display step apart"
+deviation_limit = { abs = 0.11 }
+
+[[case]]
+id = "reg-fuzz-a31337-96"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"highpass=f=300,asetpts=PTS-STARTPTS,volumedetect\" -f null -"
+clips = ["audio_f32"]
+check = ["log:Parsed_volumedetect_2"]
+tol = { rel = 0.002, ignore_keys_re = "histogram_" }
+# found by fuzz: Parsed_volumedetect_2 line 2: mean_volume -21.5 vs -21.4
+deviation = "lavfi negotiates s16 for highpass before volumedetect (it takes s16 only): FFmpeg filters truncated s16 samples, Retina float samples: mean_volume one display step apart"
+deviation_limit = { abs = 0.11 }
+
+[[case]]
+id = "reg-fuzz-a31337-155"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"atempo=0.5\" out.wav"
+clips = ["flamingos"]
+check = ["files"]
+tol = { env_db = 3.0, samples = 600 }
+# found by fuzz: out.wav: samples 985606 vs 984679
+deviation = "atempo on an Opus source: the decoders differ by about 1e-4, enough to move a WSOLA splice and the length"
+deviation_limit = { samples = 1000, env_db = 8 }
+
+[[case]]
+id = "reg-fuzz-a31337-231"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"apad=pad_dur=0.5,treble=g=3,highpass=f=6000,atempo=2,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["food24"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: line 178: 'lavfi.astats.Overall.RMS_level=-53.135465' vs 'lavfi.astats.Overall.RMS_level=-52.092958'
+deviation = "atempo on an Opus source: the decoders differ by about 1e-4, enough to move a WSOLA splice"
+deviation_limit = { abs = 14 }
+
+[[case]]
+id = "reg-fuzz-a31337-247"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vn -af \"adelay=10|10,volume='if(lt(t,2),0.5,1)':eval=frame,equalizer=f=1000:t=q:w=1:g=6,volume=2\" out.wav"
+clips = ["food24"]
+check = ["files"]
+tol = { max_err = 0.002, samples = 0 }
+# found by fuzz: out.wav: 403368 samples/ch, max error 3.08e-03 at sample 173059 (allowed 0.002)
+deviation = "the Opus clip's damaged packet (FFmpeg's concealment vs libopus) amplified by +6 dB of gain and boost"
+deviation_limit = { max_err = 0.004 }
+
+[[case]]
+id = "reg-fuzz-a31337-284"
+row = 0
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"adelay=500|0,asetpts=PTS-STARTPTS,atempo=0.5,asetnsamples=n=2400,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+clips = ["flamingos"]
+check = ["files"]
+tol = { rel = 0.01, time = 1e-06, floor = -60 }
+# found by fuzz: rms.txt: line 516: 'lavfi.astats.Overall.RMS_level=-18.671372' vs 'lavfi.astats.Overall.RMS_level=-17.947179'
+deviation = "atempo on an Opus source: the decoders differ by about 1e-4, enough to move a WSOLA splice"
+deviation_limit = { abs = 4.5 }
+# ---- family C fuzz (seed 4242)
+
+[[case]]
+id = "reg-fuzzC-4242-27"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vf \"scale=160:-2,thumbnail=n=10\" -c:v libx264 -b:v 500k -maxrate 500k -bufsize 2M -g 60 -pix_fmt yuv420p -c:a aac -movflags +faststart out.mp4"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { psnr = 28, max_err = 1.2, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 2 frames, min PSNR 36.7 dB; audio samples 48128 vs 38088
+
+[[case]]
+id = "reg-fuzzC-4242-50"
+row = 13
+cmd = "ffmpeg -v error -y -ss 0.66 -i {in} -t 3 -vf \"scale=480:-2,fps=10\" -c:v libvpx-vp9 -deadline realtime -cpu-used 5 -b:v 1M -an out.webm"
+clips = ["traffic42"]
+check = ["files"]
+tol = { psnr = 26, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.webm: 30 frames, min PSNR 25.4 dB at frame 5 (need 26)
+
+[[case]]
+id = "reg-fuzzC-4242-89"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 3 -vf \"scale=640:-2,thumbnail=n=10\" -c:v libx264 -crf 16 -preset medium -profile:v baseline -pix_fmt yuv420p -c:a libopus out.mp4"
+clips = ["wU0SakpKJDk"]
+check = ["files"]
+tol = { psnr = 28, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 15 frames, min PSNR 22.5 dB at frame 10 (need 28)
+
+[[case]]
+id = "reg-fuzzC-4242-115"
+row = 13
+cmd = "ffmpeg -v error -y -ss 1.8 -i {in} -t 3 -vf \"scale=480:-2,fps=5\" -c:v libx264 -b:v 500k -maxrate 500k -bufsize 2M -preset slow -pix_fmt yuv420p -c:a libopus out.mp4"
+clips = ["wU0SakpKJDk"]
+check = ["files"]
+tol = { psnr = 28, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 15 frames, min PSNR 23.3 dB at frame 1 (need 28)
+
+[[case]]
+id = "reg-fuzzC-4242-150"
+row = 13
+cmd = "ffmpeg -v error -y -ss 0.27 -i {in} -t 2 -vf \"scale=160:-2,format=gbrp\" -c:v libvpx-vp9 -deadline realtime -cpu-used 5 -crf 36 -b:v 0 -c:a libopus out.mkv"
+clips = ["flamingos"]
+check = ["files"]
+tol = { psnr = 26, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mkv: 59 frames, min PSNR 32.0 dB; audio 96000 samples/ch, max error 1.04e+00 at sample 70266 (allowed 0.5)
+
+[[case]]
+id = "reg-fuzzC-4242-153"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf \"scale=320:-2,thumbnail=n=10\" -c:v libx264 -preset medium -pix_fmt yuv420p -an -metadata title=fuzz out.mp4"
+clips = ["skiing18"]
+check = ["files"]
+tol = { psnr = 28, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 6 frames, min PSNR 22.6 dB at frame 1 (need 28)
+
+[[case]]
+id = "reg-fuzzC-4242-178"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 3 -vf \"scale=480:-2,fps=5\" out.gif"
+clips = ["skiing18"]
+check = ["files"]
+tol = { psnr = 20, frames = 1 }
+# found by fuzz: out.gif: 15 frames, min PSNR 19.3 dB at frame 1 (need 20)
+
+[[case]]
+id = "reg-fuzzC-4242-184"
+deviation = "thumbnail after scale: Retina's scaler is not bit-exact with swscale, and thumbnail's argmin over near-equal histograms then picks a neighbouring frame (with the same input frames both pick the same ones, checked on skiing18)"
+deviation_limit = { max_err = 0.9 }
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vf \"scale=320:-2,thumbnail=n=10\" -c:v libx264 -b:v 1M -maxrate 1M -bufsize 2M -preset medium -pix_fmt yuv420p -c:a libopus out.mp4"
+clips = ["flamingos"]
+check = ["files"]
+tol = { psnr = 28, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 3 frames, min PSNR 23.7 dB at frame 2 (need 28)
+
+[[case]]
+id = "reg-fuzzC-4242-203"
+row = 13
+cmd = "ffmpeg -v error -y -ss 0.02 -i {in} -t 1 -vf \"scale=320:-2\" -c:v libvpx-vp9 -deadline realtime -cpu-used 6 -crf 24 -b:v 0 -c:a libopus out.mkv"
+clips = ["traffic42"]
+check = ["files"]
+tol = { psnr = 26, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mkv: 59 frames, min PSNR 25.2 dB at frame 47 (need 26)
+
+[[case]]
+id = "reg-fuzzC-4242-211"
+row = 13
+cmd = "ffmpeg -v error -y -ss 0.22 -i {in} -t 1.5 -vf \"scale=480:-2,fps=12,hflip\" -c:v libvpx-vp9 -deadline realtime -cpu-used 5 -b:v 500k -c:a libopus out.webm"
+clips = ["traffic42"]
+check = ["files"]
+tol = { psnr = 26, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.webm: 18 frames, min PSNR 25.1 dB at frame 9 (need 26)
+
+[[case]]
+id = "reg-fuzzC-4242-263"
+deviation = "CRF 28: OpenH264 and x264 at the same quality differ frame by frame; against the source retina 31.0 dB / FFmpeg 31.9 dB average, min 30.7 / 29.6"
+deviation_limit = { psnr = 26 }
+row = 13
+cmd = "ffmpeg -v error -y -ss 1.79 -i {in} -t 3 -vf \"scale=480:-2,fps=12\" -c:v libx264 -crf 28 -pix_fmt yuv420p -c:a aac -movflags +faststart out.mp4"
+clips = ["surf25"]
+check = ["files"]
+tol = { psnr = 28, max_err = 1.2, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 36 frames, min PSNR 27.3 dB at frame 33 (need 28)
+
+[[case]]
+id = "reg-fuzzC-4242-269"
+deviation = "10-bit source (traffic42): FFmpeg keeps 10 bits and writes VP9 profile 2, retina's pipeline is 8-bit"
+deviation_limit = { psnr = 22 }
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 3 -vf \"scale=320:-2\" -c:v libvpx-vp9 -deadline realtime -cpu-used 5 -crf 36 -b:v 0 -c:a libopus out.webm"
+clips = ["traffic42"]
+check = ["files"]
+tol = { psnr = 26, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.webm: 180 frames, min PSNR 21.8 dB at frame 159 (need 26)
+
+[[case]]
+id = "reg-fuzzC-4242-275"
+repeat_video = "out.webm"
+# VP8 realtime uses elapsed time to adjust a positive cpu-used. Pin speed
+# with the negative value so repeat runs can compare identical pictures.
+row = 13
+cmd = "ffmpeg -v error -y -ss 1.75 -i {in} -t 1.5 -vf \"scale=320:-2\" -c:v libvpx -deadline realtime -cpu-used -8 -b:v 500k -c:a libopus out.webm"
+clips = ["surf25"]
+check = ["files"]
+tol = { psnr = 26, max_err = 0.5, samples = 8192, frames = 1 }
+
+[[case]]
+id = "reg-fuzzC-4242-286"
+deviation = "low bit rate: two lossy encoders at 500k differ by more than 28 dB (x264 ultrafast against x264 veryfast: 30.0 dB min); against the source retina 30.8 dB / FFmpeg 30.6 dB average"
+deviation_limit = { psnr = 25.5 }
+row = 13
+cmd = "ffmpeg -v error -y -ss 1.41 -i {in} -t 1.5 -vf \"scale=480:-2\" -c:v libx264 -b:v 500k -maxrate 500k -bufsize 2M -preset ultrafast -g 60 -profile:v high -pix_fmt yuv420p -c:a libopus -metadata title=fuzz out.mp4"
+clips = ["wU0SakpKJDk"]
+check = ["files"]
+tol = { psnr = 28, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 74 frames, min PSNR 26.2 dB at frame 67 (need 28)
+
+[[case]]
+id = "reg-fuzzC-777-194"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf \"scale=480:-2,fps=5\" -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -pix_fmt yuv420p -b:v 2M -an out.webm"
+clips = ["skiing18"]
+check = ["files"]
+tol = { psnr = 26, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.webm: 10 frames, min PSNR 20.3 dB at frame 1 (need 26)
+
+[[case]]
+id = "reg-fuzzC-777-225"
+deviation = "10-bit source (traffic42): FFmpeg converts it to 8 bits for thumbnail with swscale, retina with its own rounding; thumbnail's argmin over near-equal histograms then picks a neighbouring frame"
+deviation_limit = { psnr = 22 }
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vf \"thumbnail=n=10,scale=640:-2\" -c:v libx264 -pix_fmt yuv420p -an -movflags +faststart -metadata title=fuzz out.mp4"
+clips = ["traffic42"]
+check = ["files"]
+tol = { psnr = 28, max_err = 0.5, samples = 8192, frames = 1 }
+# found by fuzz: out.mp4: 6 frames, min PSNR 23.1 dB at frame 5 (need 28)
+
+[[case]]
+id = "reg-fuzzd-1-15"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -vf \"scale=160:-2,fade=out:18:6,pad='max(iw,ih)':'max(iw,ih)':(ow-iw)/2:(oh-ih)/2,drawbox=x=48:y=8:w=94:h=88:color=black@0.5:t=fill,scale=trunc(iw/2)*2:trunc(ih/2)*2\" -an -c:v libx264 -crf 18 -frames:v 40 out.mp4"
+clips = ["freeze_h264"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.mp4: 40 frames, min PSNR 27.6 dB at frame 21 (need 30)
+
+[[case]]
+id = "reg-fuzzd-1-21"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -vf \"scale=320:-2,fade=out:28:2,fade=in:0:27,scale=trunc(iw/2)*2:trunc(ih/2)*2\" -an -c:v libx264 -crf 18 -frames:v 40 out.mp4"
+clips = ["wildlife2"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.mp4: 40 frames, min PSNR 11.5 dB at frame 28 (need 30)
+
+[[case]]
+id = "reg-fuzzd-1-32"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -vf \"scale=160:-2,pad=iw+78:ih+0:4:26:color=black,drawbox=x=41:y=181:w=300:h=107:color=red:t=fill:enable='between(t,0.3,0.8)',scale=trunc(iw/2)*2:trunc(ih/2)*2\" -an -c:v libx264 -crf 18 -frames:v 40 out.mp4"
+clips = ["flamingos"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: rc 1: Parsed_pad_1: pad: the input 160x90 at 4,26 does not fit in 238x90
+
+[[case]]
+id = "reg-fuzzd-1-39"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -filter_complex \"[0:v]scale=160:80,split=3[a][b][c];[a][b][c]xstack=inputs=3:layout=0_0|0_h0|w0_0:fill=black\" -an -c:v libx264 -crf 18 -frames:v 40 out.mp4"
+clips = ["o95i0rBLUsI"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.mp4: 40 frames, min PSNR 20.9 dB at frame 39 (need 30)
+# (the hole is uninitialised in FFmpeg without fill, different from run to run: the row sets fill=black)
+
+[[case]]
+id = "reg-fuzzd-7-31"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -vf \"scale=240:-2,vflip,rotate=2.68:c=black:bilinear=1,transpose=0,scale=trunc(iw/2)*2:trunc(ih/2)*2\" -an -c:v libx264 -crf 18 -frames:v 40 out.mp4"
+clips = ["coast_black_tail"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.mp4: 40 frames, min PSNR 22.7 dB at frame 39 (need 30)
+# (found with c=none: FFmpeg leaves those pixels uninitialised, so the row uses c=black)
+
+[[case]]
+id = "reg-fuzzd-7-56"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -vf \"scale=240:-2,fade=out:29:10,scale=trunc(iw/2)*2:trunc(ih/2)*2\" -an -c:v libx264 -crf 18 -frames:v 40 out.mp4"
+clips = ["traffic42"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.mp4: 40 frames, min PSNR 24.1 dB at frame 39 (need 30)
+
+[[case]]
+id = "reg-fuzzd-7-101"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -filter_complex \"[0:v]scale=240:120,split=3[a][b][c];[a][b][c]xstack=inputs=3:layout=0_0|w0_0|0_h0\" -frames:v 1 out.png"
+clips = ["coast_black_tail"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.png: 1 frames, min PSNR 21.1 dB at frame 0 (need 30)
+
+[[case]]
+id = "reg-fuzzd-7-267"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -vf \"scale=160:-2,rotate=-2.69:c=black:bilinear=1,loop=loop=1:size=10:start=10,scale=trunc(iw/2)*2:trunc(ih/2)*2\" -frames:v 1 out.png"
+clips = ["skiing18"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.png: 1 frames, min PSNR 18.1 dB at frame 0 (need 30)
+# (found with c=none: FFmpeg leaves those pixels uninitialised, so the row uses c=black)
+
+[[case]]
+id = "reg-fuzzd-7-268"
+row = 0
+cmd = "ffmpeg -hide_banner -v error -i {in} -filter_complex \"[0:v]scale=320:160,fps=25,split[a][b0];[b0]hflip[b];[a][b]xfade=transition=slideright:duration=0.45:offset=0.35\" -an -c:v libx264 -crf 18 -frames:v 40 out.mp4"
+clips = ["traffic42"]
+check = ["files"]
+tol = { psnr = 30 }
+# found by fuzz: out.mp4: 40 frames, min PSNR 29.7 dB at frame 39 (need 30)
+# (found at 160x80, where plain scale on this 10-bit clip already gives 28.6 dB: the row runs at 320x160)

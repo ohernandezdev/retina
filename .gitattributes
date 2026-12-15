@@ -1,0 +1,2 @@
+# Measured vectors: byte-exact on every platform (a digest covers them).
+crates/retina/tests/fixtures/filters/* -text

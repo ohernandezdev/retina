@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: rustfmt and clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install build tools (nasm, cmake) and python3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm cmake python3
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Controls of the compatibility harness and the scripts (no FFmpeg)
+        run: |
+          python3 tests/compat/test_compat.py
+          python3 scripts/test_scripts.py
+
+  test-linux:
+    name: test (Linux, no FFmpeg on PATH)
+    runs-on: ubuntu-latest
+    env:
+      # libopus (opusic-sys) is configured by CMake, which records the generator, the make
+      # program and the compilers in a CMakeCache that rust-cache saves with target/. The build
+      # and the tests both run in the same toolchain-only environment below (a different
+      # environment, such as ANDROID_NDK_HOME set or not, re-runs the opusic-sys build script),
+      # so the cached CMakeCache always names tools that exist when it is restored.
+      # opusic-sys picks Ninja whenever `ninja` is on PATH; it is not in that PATH, and CMake
+      # uses Unix Makefiles.
+      CMAKE_GENERATOR: "Unix Makefiles"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build tools (nasm, cmake, make)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm cmake make
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Keep Makefile caches separate from builds configured with Ninja.
+          key: unix-makefiles
+
+      - name: Make a PATH that holds only the toolchain
+        run: |
+          # The Rust and C toolchain only: no ffmpeg, no ffprobe, no ninja, no Python. libvpx's
+          # configure (built by crates/retina/build.rs) also runs perl and the POSIX tools below.
+          bin="$RUNNER_TEMP/toolchain-bin"
+          mkdir -p "$bin"
+          for t in cargo rustc cc c++ gcc g++ ar as ld cmake nasm make sh sed grep awk cat cp mkdir rm mv tr uname perl cmp diff expr head tail sort basename dirname touch ln od xargs wc env date readelf strip; do
+            ln -sf "$(readlink -f "$(command -v "$t")")" "$bin/$t"
+          done
+          ls -l "$bin"
+          # Run a command with that PATH and nothing else from this environment.
+          cat > "$RUNNER_TEMP/toolchain-env" <<EOS
+          exec env -i HOME="$HOME" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CMAKE_GENERATOR="$CMAKE_GENERATOR" PATH="$bin" "\$@"
+          EOS
+          cat "$RUNNER_TEMP/toolchain-env"
+
+      - name: Build the binary and the tests (toolchain-only PATH)
+        run: |
+          sh "$RUNNER_TEMP/toolchain-env" /bin/bash -c '
+            if command -v ninja; then echo "ninja is on PATH"; exit 1; fi
+            cargo build --release --locked --bin retina
+            cargo test --release --locked --no-run
+          '
+
+      - name: Run the tests (toolchain-only PATH, no FFmpeg)
+        run: |
+          sh "$RUNNER_TEMP/toolchain-env" /bin/bash -c '
+            if command -v ffmpeg || command -v ffprobe; then echo "FFmpeg is on PATH"; exit 1; fi
+            echo "ffmpeg and ffprobe: not on PATH"
+            cargo test --release --locked
+          '
+
+      - name: Check dynamic linkage (no libav*/FFmpeg; only the C library)
+        run: |
+          ldd target/release/retina | tee ldd.txt
+          if grep -Ei 'libav|libsw|libpostproc|ffmpeg' ldd.txt; then
+            echo "retina links an FFmpeg library"; exit 1
+          fi
+          extra=$(grep -vE 'linux-vdso|libc\.so|libm\.so|libgcc_s\.so|ld-linux' ldd.txt || true)
+          if [ -n "$extra" ]; then
+            echo "unexpected shared libraries:"; echo "$extra"; exit 1
+          fi
+          ls -l target/release/retina
+          ./target/release/retina --version
+
+      - name: Install with the documented shell installer (from a locally packaged archive)
+        run: |
+          # The same archive layout as release.yml, served from a file:// URL; the installer is
+          # the block in docs/INSTALL.md.
+          stage="$RUNNER_TEMP/stage"; mkdir -p "$stage"
+          cp target/release/retina README.md LICENSE THIRD_PARTY_LICENSES.txt "$stage/"
+          cp skills/retina/SKILL.md "$stage/"
+          (cd "$stage" && tar -czf "$RUNNER_TEMP/retina-x86_64-unknown-linux-gnu.tar.gz" retina README.md LICENSE THIRD_PARTY_LICENSES.txt SKILL.md)
+          block() { awk '/^```sh$/{f=1;b="";next} f&&/^```$/{f=0; if (b ~ /uname -s/) printf "%s", b; next} f{b=b $0 "\n"}' "$1"; }
+          block docs/INSTALL.md | grep -q "uname -s"
+          block docs/INSTALL.md | sed "s#https://github.com/ohernandezdev/retina/releases/latest/download/#file://$RUNNER_TEMP/#" > "$RUNNER_TEMP/install.sh"
+          home="$RUNNER_TEMP/home"; mkdir -p "$home"
+          env -i HOME="$home" PATH=/usr/bin:/bin sh "$RUNNER_TEMP/install.sh"
+          "$home/.local/bin/retina" --version
+          # A failed download must fail the installer and print no PATH hint.
+          sed "s#file://$RUNNER_TEMP/#file://$RUNNER_TEMP/missing/#" "$RUNNER_TEMP/install.sh" > "$RUNNER_TEMP/bad.sh"
+          if env -i HOME="$home/bad" PATH=/usr/bin:/bin sh "$RUNNER_TEMP/bad.sh" > bad.txt 2>&1; then cat bad.txt; exit 1; fi
+          ! grep -q "not on PATH" bad.txt
+          # A truncated archive during an upgrade must leave the existing binary working and no temp dir behind.
+          head -c 64 "$RUNNER_TEMP/retina-x86_64-unknown-linux-gnu.tar.gz" > "$RUNNER_TEMP/trunc.tar.gz"
+          sed "s#retina-\$t.tar.gz#trunc.tar.gz#" "$RUNNER_TEMP/install.sh" > "$RUNNER_TEMP/trunc.sh"
+          if env -i HOME="$home" PATH=/usr/bin:/bin sh "$RUNNER_TEMP/trunc.sh" > trunc.txt 2>&1; then cat trunc.txt; exit 1; fi
+          "$home/.local/bin/retina" --version
+          if ls -d "$home/.local/bin"/.retina.* 2>/dev/null; then echo "temp dir left behind"; exit 1; fi
+
+  build-other:
+    name: build and smoke test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      # Use the release flags so the binary contains no local paths.
+      - run: . scripts/release-env.sh && cargo build --release --locked --bin retina
+      - name: Smoke test (generate a clip with planted events, analyze and check it)
+        run: |
+          r=target/release/retina
+          "$r" --version
+          "$r" gen --scenario g1 --seed 9998 --out demo
+          "$r" analyze demo/g1_9998.mp4 --out demo/out --json > demo/manifest.json
+          grep -q '"color_flash"' demo/manifest.json
+          "$r" qa demo/g1_9998.mp4 --no-audio
+          "$r" trim demo/g1_9998.mp4 --start 2 --end 6 -o demo/cut.mp4
+          "$r" info demo/cut.mp4
+      - name: Run the tests
+        run: . scripts/release-env.sh && cargo test --release --locked
+
+      - name: Install with the documented PowerShell block in Windows PowerShell 5.1
+        if: runner.os == 'Windows'
+        run: |
+          # The same zip as release.yml, served over HTTP on localhost; the installer is the
+          # block in docs/INSTALL.md, run by powershell.exe (5.1).
+          mkdir -p dist/stage
+          cp target/release/retina.exe README.md LICENSE THIRD_PARTY_LICENSES.txt dist/stage/
+          cp skills/retina/SKILL.md dist/stage/
+          (cd dist/stage && 7z a -tzip ../retina-x86_64-pc-windows-msvc.zip retina.exe README.md LICENSE THIRD_PARTY_LICENSES.txt SKILL.md > /dev/null)
+          # CRLF checkouts (git's autocrlf on Windows) end every line in \r: strip it first.
+          block() { awk '{sub(/\r$/, "")} /^```powershell$/{f=1;b="";next} f&&/^```$/{f=0; printf "%s", b; next} f{b=b $0 "\n"}' "$1"; }
+          block docs/INSTALL.md | grep -q "Invoke-WebRequest"
+          block docs/INSTALL.md | sed "s#https://github.com/ohernandezdev/retina/releases/latest/download/#http://127.0.0.1:8765/#" > "$RUNNER_TEMP/install.ps1"
+          grep -q "127.0.0.1:8765" "$RUNNER_TEMP/install.ps1"
+          python -m http.server 8765 --bind 127.0.0.1 --directory dist > server.log 2>&1 &
+          sleep 2
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -Command '$PSVersionTable.PSVersion.ToString()'
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$RUNNER_TEMP/install.ps1")"
+          "$LOCALAPPDATA/Programs/retina/retina.exe" --version
+          # Run twice: the user PATH gets the directory once.
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$RUNNER_TEMP/install.ps1")"
+          powershell.exe -NoProfile -Command '$d = "$env:LOCALAPPDATA\Programs\retina"; $n = @(([Environment]::GetEnvironmentVariable("Path", "User")) -split ";" | Where-Object { $_ -eq $d }).Count; if ($n -ne 1) { throw "user PATH holds the directory $n times" }'
+          # No temporary zip is left behind.
+          if ls "$(cygpath -u "$TEMP")"/retina-*.zip 2>/dev/null; then echo "temporary zip left"; exit 1; fi
+          kill %1 || true

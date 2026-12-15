@@ -1,0 +1,132 @@
+---
+import Layout from '../components/Layout.astro';
+import Install from '../components/Install.astro';
+import Race from '../components/Race.astro';
+import { agent, tasks } from '../facts';
+import { examples, footage, licence, limits, result, strips, tagline } from '../documents';
+import { render } from '../render';
+import { base } from '../../urls.mjs';
+---
+<Layout title={`Retina — ${tagline}`} description={result} markdown="index.md">
+  <div class="hero">
+    <div>
+      <h1>FFmpeg’s command line, built for AI agents<span>.</span></h1>
+      <p class="lead">Across <a href={base + 'docs/benchmark/'}>{agent.count} questions</a> about {agent.resolution} video, Claude with Retina used <strong>{agent.fewer}% fewer tokens</strong> and finished <strong>about {agent.faster}× faster with a GPU</strong> than with CPU-only FFmpeg, with no clear difference in accuracy.</p>
+      <Install />
+    </div>
+    <Race />
+  </div>
+
+  <section id="cathedral" class="part">
+    <p class="label">Claude Code · Segovia, Spain</p>
+    <h2>“When does the cathedral shot start?”</h2>
+    <p class="intro">Both found it at <strong class="mono">{agent.answer}</strong>. These are the pictures Claude opened.</p>
+    <div class="comparison">
+      {strips.map(({tool, device, frames}) => (
+        <figure>
+          <figcaption>
+            <h3 class={tool}>{tool} <small>· {device}</small></h3>
+            <span>{agent[tool].tokens} tokens · {agent[tool].seconds} s</span>
+          </figcaption>
+          <div class="frames">
+            {frames.map(([name, alt]) => (
+              <button type="button" aria-label={`Enlarge ${tool} sheet: ${alt}`} aria-haspopup="dialog">
+                <img src={`${base}thumbs/${name}.webp`} data-full={`${base}${name}.webp`} loading="lazy" alt={alt} />
+              </button>
+            ))}
+          </div>
+          <img class="shot" src={`${base}${tool}-cathedral.webp`} width="1280" height="720"
+            alt={`Cathedral at 1:20, decoded with ${tool === 'retina' ? 'Retina' : 'FFmpeg'}`} loading="lazy" />
+        </figure>
+      ))}
+    </div>
+    <dialog id="viewer" aria-label="Agent contact sheet">
+      <form method="dialog"><button>Close ×</button></form>
+      <img alt="" />
+    </dialog>
+    <p class="note">Mean of two runs per tool, adjusted for machine load. Without a GPU, Claude used {agent.cpuFewer}% fewer tokens overall but wasn’t clearly faster.</p>
+    <a class="more" href={base + 'docs/benchmark/'}>Read the benchmark →</a>
+  </section>
+
+  <section class="part">
+    <h2>What Retina adds to FFmpeg</h2>
+    <p class="intro">Write <code>retina</code> for <code>ffmpeg</code> and <code>retina probe</code> for <code>ffprobe</code>. Retina does not link, load or call FFmpeg.</p>
+    {examples.map(([title, description, command]) => (
+      <div class="example">
+        <div><h3>{title}</h3><p>{description}</p></div>
+        <Fragment set:html={render(`\`\`\`sh\n${command}\n\`\`\``).html} />
+      </div>
+    ))}
+    <a href={base + 'docs/recipes/'} class="more">All {tasks.length} recipes →</a>
+  </section>
+
+  <section class="part">
+    <h2>Where FFmpeg is better</h2>
+    <p class="intro" set:html={limits.replace(/`([^`]+)`/g, '<code>$1</code>')} />
+    <a href={base + 'docs/compatibility/'} class="more">See the limits →</a>
+  </section>
+  <p slot="credit"><a href={footage}>Segovia Spain 4k Drone</a> by dr0nArt3 · <a href={licence}>CC BY 4.0</a> · Frames scaled and labelled.</p>
+</Layout>
+
+<script>
+  const viewer = document.querySelector<HTMLDialogElement>('#viewer')!;
+  const image = viewer.querySelector('img')!;
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.frames button')) {
+    button.onclick = () => {
+      const thumb = button.querySelector('img')!;
+      image.src = thumb.dataset.full!;
+      image.alt = thumb.alt;
+      viewer.showModal();
+    };
+  }
+  viewer.onclick = event => { if (event.target === viewer) viewer.close(); };
+</script>
+
+<style>
+  .hero {
+    display: grid; grid-template-columns: 1fr 1fr; align-items: start;
+    gap: clamp(40px, 5vw, 68px); padding-block: clamp(44px, 5vw, 76px);
+  }
+  h1 { font-size: clamp(50px, 4.7vw, 68px); letter-spacing: -.064em; line-height: 1.02; }
+  h1 span { color: var(--orange); }
+  .lead, .intro { font-size: clamp(18px, 1.45vw, 21px); line-height: 1.48; margin-top: 20px; }
+  .lead a { text-decoration-color: var(--muted); }
+  .lead strong { color: var(--accent); }
+  .lead strong, .lead a { font-family: var(--mono); font-size: .89em; letter-spacing: -.04em; }
+  .part { padding-block: 72px; border-top: 1px solid var(--line); }
+  .label { margin-bottom: 16px; }
+  .intro { max-width: 740px; }
+  .comparison { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; margin-block: 36px 22px; }
+  figcaption { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font: 600 16px var(--mono); margin-bottom: 14px; }
+  figcaption small { color: var(--muted); font-size: 16px; }
+  .retina { color: var(--accent); }
+  .ffmpeg { color: var(--green); }
+  .frames { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .frames button { cursor: zoom-in; background: #17171a; }
+  .frames button:hover { outline: 3px solid var(--accent); }
+  .frames img { width: 100%; aspect-ratio: 1.5; object-fit: contain; }
+  .shot { width: 100%; height: auto; margin-top: 4px; }
+  dialog { width: min(1240px, 96vw); background: var(--panel); color: var(--ink); padding: 0 14px 14px; border: none; border-radius: 10px; }
+  dialog::backdrop { background: #000b; }
+  dialog form { text-align: right; }
+  dialog img { max-height: 75vh; margin-inline: auto; }
+  .note, .example p { color: var(--muted); }
+  .more { display: inline-flex; align-items: center; min-height: 44px; margin-top: 14px; font-weight: 600; }
+  .example { display: grid; grid-template-columns: 2fr 3fr; gap: 64px; align-items: center; padding-block: 24px; border-bottom: 1px solid var(--line); }
+  .example:first-of-type { margin-top: 20px; }
+  .example p { margin-top: 8px; }
+  @media (max-width: 980px) {
+    .hero { grid-template-columns: 1fr; max-width: 690px; margin: auto; gap: 24px; }
+    h1 { font-size: clamp(42px, 7.5vw, 58px); }
+    .example { grid-template-columns: 1fr; gap: 12px; }
+    figcaption { font-size: 14px; }
+    figcaption h3 { font-size: 19px; }
+    figcaption small { font-size: 13px; }
+  }
+  @media (max-width: 720px) {
+    .comparison { grid-template-columns: 1fr; gap: 24px; }
+    .hero { padding-block: 24px 44px; gap: 8px; }
+    .lead, .intro { margin-top: 14px; font-size: 17px; line-height: 1.4; }
+    .part { padding-block: 44px; }
+  }
+</style>

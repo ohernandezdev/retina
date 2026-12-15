@@ -1,0 +1,131 @@
+---
+import { race } from '../facts';
+import { source } from '../../urls.mjs';
+---
+<section id="race" aria-labelledby="race-title">
+  <div class="race-head">
+    <h2 id="race-title"><span class="retina">retina</span> <span class="vs">vs</span> <span class="ffmpeg">ffmpeg</span></h2>
+    <button type="button" id="pause" aria-controls="lanes">Play</button>
+  </div>
+  <p>Each bounce is one run, replayed in real time.</p>
+  <div id="lanes">
+    {race.lanes.map(lane => (
+      <div class="lane">
+        <h3>{lane.name} <span>{lane.faster}× faster</span></h3>
+        {(['retina', 'ffmpeg'] as const).map(tool => (
+          <div class:list={['row', tool]} data-time={lane[tool]}>
+            <div><b>{tool}</b><small>{lane[tool]} s</small></div>
+            <div class="track" aria-hidden="true"><span class="ball">{tool === 'retina' && <i></i>}</span></div>
+            <span class="runs" aria-hidden="true">0</span>
+          </div>
+        ))}
+      </div>
+    ))}
+  </div>
+  <p class="method">{race.clip} · CPU only, {race.threads} threads<br />
+    <a href={`${source}docs/bench/speed-final.md#speed-${race.threads}-threads`}>Median of {race.runs} runs · FFmpeg {race.version} ↗</a>
+  </p>
+</section>
+
+<script>
+  const race = document.getElementById('race')!;
+  const toggle = document.getElementById('pause')!;
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const balls = Array.from(race.querySelectorAll<HTMLElement>('.row'), row => ({
+    ball: row.querySelector<HTMLElement>('.ball')!,
+    count: row.querySelector<HTMLElement>('.runs')!,
+    period: Number(row.dataset.time) * 1000,
+  }));
+  let visible = false;
+  let paused = reduced.matches;
+  let elapsed = 0;
+  let start = 0;
+  let frame = 0;
+  let travel = 0;
+
+  function draw(ms: number) {
+    for (const { ball, count, period } of balls) {
+      const turns = ms / period;
+      const n = Math.floor(turns);
+      const x = 1 - Math.abs(turns % 2 - 1);
+      ball.style.transform = `translateX(${travel * x}px) scaleX(${n % 2 ? -1 : 1})`;
+      if (count.textContent !== String(n)) count.textContent = String(n);
+    }
+  }
+  function tick(now: number) {
+    draw(elapsed + Math.max(0, now - start));
+    frame = requestAnimationFrame(tick);
+  }
+  function sync() {
+    toggle.textContent = paused ? 'Play' : 'Pause';
+    toggle.classList.toggle('paused', paused);
+    if (paused || !visible || document.hidden) {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        elapsed += performance.now() - start;
+        frame = 0;
+      }
+    } else if (!frame) {
+      start = performance.now();
+      frame = requestAnimationFrame(tick);
+    }
+  }
+  const track = race.querySelector<HTMLElement>('.track')!;
+  new ResizeObserver(() => {
+    travel = track.clientWidth - balls[0].ball.offsetWidth;
+    if (!frame) draw(elapsed);
+  }).observe(track);
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    sync();
+  }).observe(race);
+  toggle.onclick = () => { paused = !paused; sync(); };
+  reduced.onchange = () => { paused = reduced.matches; sync(); };
+  document.addEventListener('visibilitychange', sync);
+  sync();
+</script>
+
+<style>
+  section {
+    --size: clamp(31px, 3vw, 42px);
+    padding: 24px 30px 26px; border: 1px solid var(--line); border-radius: 14px;
+    background: var(--panel); font-family: var(--mono);
+  }
+  .race-head, h3 { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  h2 { font-size: clamp(22px, 2.2vw, 31px); font-weight: 800; letter-spacing: -.06em; }
+  .vs { font-weight: 400; color: var(--muted); }
+  .retina, h3 span { color: var(--accent); }
+  .ffmpeg { color: var(--green); }
+  #pause { font: 600 13px var(--mono); min-width: 60px; justify-content: end; }
+  #pause::before { content: ''; border-inline: 3px solid currentColor; width: 3px; height: 12px; }
+  #pause.paused::before { border: 6px solid transparent; border-left: 9px solid currentColor; width: 0; height: 0; }
+  p { color: var(--muted); font: 16px/1.5 Arial, sans-serif; margin-top: 3px; }
+  .lane, .method { border-top: 1px solid var(--line); margin-top: 20px; padding-top: 18px; }
+  h3 { font-size: clamp(16px, 1.35vw, 19px); letter-spacing: -.04em; margin-bottom: 14px; }
+  h3 span { white-space: nowrap; }
+  .row {
+    display: grid; align-items: center; grid-template-columns: 7ch 1fr 4ch; gap: 12px; margin-top: 10px;
+    font-size: 16px; line-height: 1.22; letter-spacing: -.035em;
+  }
+  small { display: block; font-size: 15px; color: var(--muted); }
+  .track {
+    border-inline: 2px solid var(--ink); height: calc(var(--size) + 6px); display: flex; align-items: center;
+    background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 10%) center / 100% 8px no-repeat;
+  }
+  .ball, .ball i, .ball i::after { border-radius: 50%; display: grid; place-items: center; aspect-ratio: 1; }
+  .ball { width: var(--size); background: var(--orange); }
+  .ffmpeg .ball { background: #2fa05a; }
+  .ball i { width: 62%; background: white; }
+  .ball i::after { content: ''; width: 48%; transform: translateX(35%); background: #17171a; }
+  .runs { font-size: 28px; text-align: right; font-weight: 800; justify-self: end; }
+  .method { font: 14px/1.65 var(--mono); }
+  @media (max-width: 600px) {
+    section { --size: 29px; padding: 13px 16px 20px; }
+    h2 { font-size: 20px; }
+    p { font-size: 14px; }
+    h3 { font-size: 15px; }
+    .row { font-size: 14px; gap: 8px; }
+    .runs { font-size: 22px; }
+    .method, small { font-size: 13px; }
+  }
+</style>

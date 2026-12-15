@@ -1,0 +1,113 @@
+---
+import { base, repo, site, source } from '../../urls.mjs';
+import mono from '@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2?url';
+import '../styles/base.css';
+
+interface Props {
+  title: string;
+  description: string;
+  markdown: string;
+}
+const { title, description, markdown } = Astro.props;
+const canonical = new URL(Astro.url.pathname, site);
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <link rel="alternate" type="text/markdown" href={base + markdown} />
+    <link rel="icon" type="image/svg+xml" href={base + 'eye.svg'} />
+    <link rel="preload" as="font" href={mono} type="font/woff2" crossorigin />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={site + 'social.png'} />
+    <meta property="og:image:alt" content="Retina. FFmpeg’s command line, built for AI agents." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script is:inline>
+      try {
+        const theme = localStorage.getItem('retina-theme');
+        if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
+      } catch (error) { console.warn('Cannot read theme preference', error); }
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <nav class="wrap top" aria-label="Main">
+        <a href={base} class="brand" aria-label="Retina home">
+          <img src={base + 'eye.svg'} width="32" height="32" alt="" />retina
+        </a>
+        <a href={base + 'docs/start/'}>Docs</a>
+        <a class="benchmark" href={base + 'docs/benchmark/'}>Benchmark</a>
+        <a href={repo}>GitHub <span aria-hidden="true">↗</span></a>
+        <button type="button" id="theme" aria-label="Toggle dark theme" title="Toggle dark theme">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="12" cy="12" r="9"></circle><path d="M12 3v18a9 9 0 0 0 0-18" fill="currentColor"></path>
+          </svg>
+        </button>
+      </nav>
+    </header>
+    <main class="wrap" id="main"><slot /></main>
+    <footer class="wrap">
+      <nav aria-label="Resources">
+        <a href={repo}>GitHub ↗</a>
+        <a href={base + 'docs/start/'}>Documentation</a>
+        <a href={base + 'docs/benchmark/'}>Benchmark</a>
+        <a href={source + 'LICENSE'}>MIT licence</a>
+        <a href={base + 'llms.txt'}>llms.txt</a>
+      </nav>
+      <slot name="credit" />
+    </footer>
+    <div id="notice" role="status" class="visually-hidden"></div>
+    <script>
+      const root = document.documentElement;
+      const theme = document.querySelector<HTMLButtonElement>('#theme')!;
+      const system = matchMedia('(prefers-color-scheme: dark)');
+      const dark = () => root.dataset.theme ? root.dataset.theme === 'dark' : system.matches;
+      function syncTheme() {
+        theme.setAttribute('aria-pressed', String(dark()));
+      }
+      syncTheme();
+      system.addEventListener('change', syncTheme);
+      theme.onclick = () => {
+        root.dataset.theme = dark() ? 'light' : 'dark';
+        syncTheme();
+        try { localStorage.setItem('retina-theme', root.dataset.theme); }
+        catch (error) { console.warn('Cannot save theme preference', error); }
+      };
+
+      const notice = document.querySelector<HTMLElement>('#notice')!;
+      for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy]')) {
+        const code = button.parentElement!.querySelector('code')!;
+        const label = button.textContent;
+        let timer: number;
+        button.onclick = async () => {
+          clearTimeout(timer);
+          try {
+            await navigator.clipboard.writeText(code.textContent.trimEnd());
+            button.textContent = 'Copied';
+            notice.textContent = 'Copied to clipboard';
+          } catch (error) {
+            console.warn('Clipboard access denied', error);
+            const preview = code.closest('details');
+            if (preview) preview.open = true;
+            const range = document.createRange();
+            range.selectNodeContents(code);
+            const selection = window.getSelection()!;
+            selection.removeAllRanges();
+            selection.addRange(range);
+            button.textContent = 'Copy manually';
+            notice.textContent = 'Clipboard unavailable. Copy the selected text manually.';
+          }
+          timer = window.setTimeout(() => { button.textContent = label; notice.textContent = ''; }, 2200);
+        };
+      }
+    </script>
+  </body>
+</html>

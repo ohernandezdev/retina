@@ -1,0 +1,8 @@
+/target
+*.mp4
+/bench/footage
+!/crates/retina/tests/fixtures/*.mp4
+__pycache__/
+
+/dist
+!/docs/assets/try.mp4

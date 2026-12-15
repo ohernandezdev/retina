@@ -1,0 +1,4 @@
+VisualOn AAC encoder (vo-aacenc), Apache-2.0 (see COPYING and NOTICE), copied unmodified from
+https://github.com/mstorsjo/vo-aacenc at the commit in VERSION: common/ and aacenc/ (C sources
+only; the ARM assembly is not used). retina_aac.c is Retina's own interface to it. build.rs
+compiles them into libvoaacenc.a.

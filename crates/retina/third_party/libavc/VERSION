@@ -1,0 +1,2 @@
+https://github.com/ittiam-systems/libavc 198159852dd0d79a8c9bb266e984ed7403338b2b
+Decoder sources for x86-64 (sources.json, the list CMake builds on Linux x86-64) and AArch64 (sources_aarch64.json: the extra files CMake builds on AArch64, NEON assembly and intrinsics).

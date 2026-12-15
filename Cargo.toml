@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/retina"]
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+debug = false
+strip = true
+
+[profile.test]
+opt-level = 3
+
+# rav1d 1.1.0 from its repository (tag v1.1.0, the published crate's commit): the crates.io
+# package lacks `src/arm/asm-offsets.h`, which its AArch64 assembly includes, so the assembly
+# could only be built on x86-64. Same code; see crates/retina/Cargo.toml.
+[patch.crates-io]
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "782dab2135ea64a057c097088a13eb8ed3cc3320" }

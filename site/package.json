@@ -1,0 +1,21 @@
+{
+  "name": "retina-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build && node tests/facts.mjs",
+    "check": "astro check",
+    "preview": "astro preview",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.12",
+    "@fontsource-variable/jetbrains-mono": "5.3.1",
+    "@types/node": "26.6.12",
+    "astro": "7.5.1",
+    "marked": "18.4.2",
+    "playwright-core": "1.66.0",
+    "typescript": "6.0.3"
+  }
+}

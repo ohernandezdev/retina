@@ -1,0 +1,106 @@
+[package]
+name = "retina"
+version = "0.8.0"
+edition = "2021"
+description = "FFmpeg's command line for AI agents: ffmpeg and ffprobe options, filters and log lines in one Rust binary that does not link or call FFmpeg."
+license = "MIT"
+repository = "https://github.com/ohernandezdev/retina"
+
+[lib]
+name = "retina"
+path = "src/lib.rs"
+
+[[bin]]
+name = "retina"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fontdue = "0.9"
+png = "0.17"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+openh264 = "0.9"
+openh264-sys2 = "0.9"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "mp3", "flac", "alac", "pcm", "wav", "ogg", "aiff", "vorbis"] }
+opusic-sys = "0.7"
+gif = "0.14"
+libwebp-sys = "0.14"
+# errno values (rav1d returns -EAGAIN, which is -35 on macOS and the BSDs, -11 elsewhere).
+libc = "0.2"
+# Rust video decoders, chosen by a bit-exact comparison against FFmpeg on the test fixtures.
+# rav1d; its assembly is turned on below (x86-64 and AArch64; the workspace patches the AArch64
+# header the published crate lacks).
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+rusty_vp9 = "0.3"
+vp9-mt = "0.1"
+vp8-decoder = "0.1"
+rust_h265 = "0.4"
+jpeg-encoder = "0.6"
+flate2 = "1"
+crc32fast = "1"
+zune-jpeg = "0.5"
+md-5 = "0.10"
+realfft = "3"
+
+# x86-64: rav1d with its assembly (nasm at build time, as for OpenH264), about 3x faster on AV1.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+rav1d = { version = "1.1", default-features = false, features = ["asm", "bitdepth_8", "bitdepth_16"] }
+
+# AArch64: its NEON assembly, with the dot-product and int8 matrix kernels (chosen at run time).
+# On an M2 Pro a 6 s 4K 10-bit AV1 clip decodes in 3.6 s instead of 16.4 s (bit-exact).
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rav1d = { version = "1.1", default-features = false, features = ["asm", "asm_arm64_dotprod", "asm_arm64_i8mm", "bitdepth_8", "bitdepth_16"] }
+
+[build-dependencies]
+# libvpx 1.15.2 sources (BSD-3-Clause), built by build.rs on Linux and macOS.
+hwcodec-libvpx-src = "0.1"
+# dav1d 1.5.4 sources (BSD-2-Clause), built by build.rs on x86-64 Linux.
+hwcodec-dav1d-src = "0.1"
+# Compiles the vendored VisualOn AAC encoder (vendor/vo-aacenc) and the libavc and libhevc
+# decoders (third_party/), all Apache-2.0.
+cc = "1"
+
+# H.264, HEVC and AV1 bitstream parsers and the H.264 DPB for the VA-API decoders (ChromeOS,
+# BSD-3-Clause; without features it builds its parsers only and links nothing).
+[target.'cfg(target_os = "linux")'.dependencies]
+cros-codecs = { version = "0.0.6", default-features = false, optional = true }
+
+[[example]]
+name = "hwbench"
+required-features = ["hwdec"]
+
+[features]
+# Optional hardware video decoding (NVDEC, VA-API and VideoToolbox).
+hwdec = ["dep:cros-codecs"]
+default = ["hwdec"]
+
+# `cargo binstall --git https://github.com/ohernandezdev/retina retina` downloads the release
+# archive that .github/workflows/release.yml builds (same names: change them together).
+# The suffixes are spelled out: `{ archive-suffix }` would ask for `.tgz`.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/retina-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/retina-{ target }.zip"
+pkg-fmt = "zip"
+
+# `cargo clippy --all-targets -- -D warnings` runs in CI. These lints are allowed on purpose:
+[lints.clippy]
+# The fixture generator uses literal constants (6.28, 0.7071) for reproducible pictures.
+approx_constant = "allow"
+# Pixel loops index several buffers at once and are kept as written (hot paths).
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+manual_is_multiple_of = "allow"
+manual_checked_ops = "allow"
+# `!(x >= 0.0)` is deliberate: it also rejects NaN.
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"

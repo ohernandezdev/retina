@@ -1,0 +1,188 @@
+name: Release
+
+# Builds stripped binaries for four targets, packages each with README.md, LICENSE,
+# THIRD_PARTY_LICENSES.txt and the Agent Skill, writes SHA256SUMS.txt and publishes a GitHub release.
+#
+# Asset names carry no version (retina-<target>.tar.gz / .zip), so
+# https://github.com/ohernandezdev/retina/releases/latest/download/<asset> always points at the
+# newest release. [package.metadata.binstall] in crates/retina/Cargo.toml, docs/INSTALL.md and
+# the installers in site/src use the same names: change them together.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish, e.g. v0.8.0"
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  test:
+    name: tests (Linux, before anything is published)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build tools (nasm, cmake)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm cmake
+      - run: cargo test --release --locked
+
+  build:
+    needs: test
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ubuntu-22.04 (glibc 2.35): the binary also runs on Ubuntu 22.04+ and Debian 12+.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, archive: tar.gz }
+          - { target: aarch64-apple-darwin, os: macos-latest, archive: tar.gz }
+          # Cross-compiled on the arm64 runner (the Intel macOS runners are being retired).
+          - { target: x86_64-apple-darwin, os: macos-latest, archive: tar.gz }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, archive: zip }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cmake (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+      - uses: ilammy/setup-nasm@v1
+
+      - name: Build
+        run: . scripts/release-env.sh && cargo build --release --locked --bin retina --target ${{ matrix.target }}
+
+      - name: Check the binary
+        run: |
+          exe=target/${{ matrix.target }}/release/retina
+          [ "${{ runner.os }}" = Windows ] && exe="$exe.exe"
+          ls -l "$exe"
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu)
+              ldd "$exe"
+              if ldd "$exe" | grep -Ei 'libav|libsw|libpostproc|ffmpeg|libstdc\+\+'; then exit 1; fi
+              # docs/INSTALL.md promises glibc 2.35+: fail when a newer symbol version is needed.
+              need=$(objdump -T "$exe" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+              echo "highest glibc symbol: $need"
+              [ "$(printf '%s\n' GLIBC_2.35 "$need" | sort -V | tail -1)" = GLIBC_2.35 ] || { echo "needs $need, more than GLIBC_2.35"; exit 1; } ;;
+            *-apple-darwin)
+              otool -L "$exe"
+              lipo -archs "$exe" ;;
+          esac
+          run="$exe"
+          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then
+            # The Intel binary runs on the arm64 runner under Rosetta 2.
+            /usr/bin/pgrep -q oahd || softwareupdate --install-rosetta --agree-to-license
+            run="arch -x86_64 $exe"
+          fi
+          v="$($run --version)"; echo "$v"
+          [ "v${v#retina }" = "$TAG" ] || { echo "binary says '$v', tag is $TAG"; exit 1; }
+
+      - name: Package
+        id: package
+        run: |
+          name="retina-${{ matrix.target }}"
+          stage="dist/$name"
+          mkdir -p "$stage"
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp "target/${{ matrix.target }}/release/retina.exe" "$stage/"
+          else
+            cp "target/${{ matrix.target }}/release/retina" "$stage/"
+          fi
+          cp README.md LICENSE THIRD_PARTY_LICENSES.txt "$stage/"
+          cp skills/retina/SKILL.md "$stage/SKILL.md"
+          cd "$stage"
+          # Plain member names (no ./ and no folder): `tar -xz -C ~/.local/bin retina` works.
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z a -tzip "../$name.zip" retina.exe README.md LICENSE THIRD_PARTY_LICENSES.txt SKILL.md > /dev/null
+          else
+            "$GITHUB_WORKSPACE/scripts/package-tar.sh" "../$name.tar.gz" . retina README.md LICENSE THIRD_PARTY_LICENSES.txt SKILL.md
+          fi
+          cd ..
+          ls -l
+          echo "path=dist/$name.${{ matrix.archive }}" >> "$GITHUB_OUTPUT"
+
+      - name: Test the packaged archive (extract and run)
+        run: |
+          t="$RUNNER_TEMP/unpacked"; mkdir -p "$t"
+          if [ "${{ matrix.archive }}" = zip ]; then
+            7z x -o"$t" "dist/retina-${{ matrix.target }}.zip" > /dev/null
+            exe="$t/retina.exe"
+          else
+            # The documented installer extracts the `retina` member this way.
+            tar -xzf "dist/retina-${{ matrix.target }}.tar.gz" -C "$t" retina
+            tar -tzf "dist/retina-${{ matrix.target }}.tar.gz" | sort | tr '\n' ' '; echo
+            exe="$t/retina"
+          fi
+          run="$exe"
+          [ "${{ matrix.target }}" = x86_64-apple-darwin ] && run="arch -x86_64 $exe"
+          v="$($run --version)"; echo "$v"
+          [ "v${v#retina }" = "$TAG" ] || { echo "packaged binary says '$v', tag is $TAG"; exit 1; }
+          $run gen --scenario g1 --seed 9998 --out "$t/demo"
+          $run qa "$t/demo/g1_9998.mp4" --no-audio
+
+      # Artifact attestations are not available for private repositories on personal accounts.
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.package.outputs.path }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retina-${{ matrix.target }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: retina-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum retina-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Retina ${{ env.TAG }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/retina-*
+            dist/SHA256SUMS.txt

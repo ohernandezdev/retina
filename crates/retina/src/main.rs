@@ -1,0 +1,813 @@
+//! `retina` command-line interface.
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use retina::fast::Content;
+use retina::profile::Profile;
+use retina::{gen, product};
+use std::path::PathBuf;
+
+const ABOUT: &str =
+    "FFmpeg's command line for AI agents, without FFmpeg: `retina -i in.mp4 ... out.mp4` as ffmpeg, `retina probe ...` as ffprobe (--help for more).";
+
+const LONG_ABOUT: &str = "FFmpeg's command line for AI agents: ffmpeg and ffprobe options, filters and log lines in
+one binary that does not link, load or call FFmpeg.
+
+Write the FFmpeg command you know, with `retina` for `ffmpeg` and `retina probe` for `ffprobe`:
+  retina -i in.mp4 -vf scale=1280:-2 -c:v libx264 -crf 23 out.mp4
+  retina -ss 12 -i in.webm -frames:v 1 frame.png
+  retina -i in.mp4 -vf \"fps=1,scale=320:-2,tile=4x4\" -frames:v 1 sheet.png
+  retina -i in.mp4 -vn -af loudnorm=I=-16:TP=-1.5 speech.wav
+  retina probe -v error -show_entries format=duration -of csv=p=0 in.mp4
+Linked or copied as `ffmpeg` and `ffprobe`, the binary answers to those names.
+
+What this build has: `retina -filters`, `-encoders`, `-formats`, `-muxers`, `-demuxers`,
+`retina -h filter=NAME` (or encoder=NAME). An unknown FFmpeg option or filter is named
+and stops the command with exit status 69. Some unsupported values return 1 instead.
+Options without effect on the file (-probesize, -thread_queue_size)
+are accepted; those that steer an encoder Retina does not have (x264's -tune) are accepted
+with one warning line. The full list: docs/REFERENCE.md.
+
+Reads MP4, MOV, M4V, WebM, MKV, NUT (probe only), WAV, MP3, FLAC and Ogg files, PNG and JPEG images and
+raw video: H.264, HEVC, VP8, VP9 and AV1 video (8 to 12 bit); AAC, MP3, Opus, Vorbis, FLAC,
+ALAC and PCM audio. Writes H.264 (OpenH264, not x264) in MP4 and MKV, VP8 and VP9
+in WebM and MKV (not in Windows or cross-compiled builds), AAC, Opus, FLAC and PCM audio, PNG, JPEG,
+GIF and WebP images. The default -hwaccel auto selects the CPU or GPU (NVDEC, VA-API,
+VideoToolbox) by codec, thread count and estimated work.
+
+The commands below are Retina's own tools for agents (from Retina 0.7): keyframes and crops of
+what changed (analyze), contact sheets, audio measurements, render QA and simple edits.
+Exit status for them: 0 success, 1 the run failed, 2 the arguments were wrong, 3 `qa` found a
+FAIL. With --json a failure is also printed on stdout as {\"error\": \"...\"}.";
+
+const ANALYZE_HELP: &str = "Output, in <OUT>:
+  manifest.json   events (exact ms, bounding box, kind), images (file name, kind, event,
+                  tokens), stutters, token estimate. Printed to stdout with --json.
+                  Image files are in the directory the manifest names as out_dir.
+  sheet_NN_<kind>.png           overview with times burned in: shots, slides, timeline,
+                                states or transcript (open first; listed in read_first)
+  NNN_crop_e<id>_<t>ms.png      changed regions at native resolution
+  NNN_keyframe_<t>ms.png        a whole frame, when an event needs its context
+
+Use one --out directory per video and per run: a new run removes the images of the
+previous one in the same directory.
+
+Profiles (--profile):
+  auto       measure the video and choose one of the four below (default)
+  ui         screen recordings, app and browser captures
+  talk       presentations: one tile per slide or shot after it settled, the opening
+             and its title first
+  gameplay   game capture: larger margins around changes, more context frames
+  general    anything else
+
+Examples:
+  retina analyze gameplay.mp4 --out out --json --brief
+  retina analyze screen.mp4 --out final --json --brief --final-state
+  retina analyze e2e-run.webm --out out --profile ui --budget-tokens 8000
+  retina analyze flythrough.mp4 --out out --motion";
+
+const SHEET_HELP: &str = "One image instead of many: the tiles are evenly spaced in time over the window, left to
+right, top to bottom.
+
+Examples:
+  retina sheet trailer.mp4 --out overview.png --json
+  retina sheet capture.mp4 --window 2.3..2.6 --crop 1100,560,320,260 --max-tiles 16 --out popin.png
+  retina sheet demo.mp4 --window 30..60 --cols 2 --rows 2 --out late.png";
+
+const AUDIO_HELP: &str = "Output: codec, sample_rate, channels, duration_s, rms_db, peak_db, silent_pct, is_muted,
+clipping_count, silences [[start_s, end_s]], active_segments [[start_s, end_s]], peaks
+[{t_s, db}]. With --wav, a 16-bit PCM WAV file (decoded natively, no FFmpeg).
+
+Examples:
+  retina audio video.mp4 --json
+  retina audio video.mp4 --wav speech.wav --rate 16000 --mono      ready for Whisper
+  retina audio narration.wav --silence-db -45 --min-silence 0.5 --json";
+
+const QA_HELP: &str = "Checks, each reported with start_s and end_s:
+  black_gap / black_start / black_end / all_black   unexpected black (fail if >= 3 s mid-video)
+  freeze / judder                                   repeated frames while the picture moves
+  flash                                             a one- or two-frame glitch unlike its neighbours
+  no_audio / muted_audio / audio_clipping / audio_gap
+  duration_mismatch                                 audio and video lengths differ (fail if >= 1 s)
+  audio_offset                                      the audio track starts > 40 ms before or after the first frame
+  decode_error                                      frames that do not decode
+
+With --json --brief, repeat_frames contains [first,end) pairs, optionally followed by
+a stride for a regular sequence of single repeats. Frames start at zero. repeat_s gives
+the corresponding time spans in seconds. For a stride, divide each frame ID by fps.
+black and freeze contain [first,end,start_s,end_s]. All ends are exclusive.
+
+Exit status: 0 PASS or WARN, 3 FAIL, 1 the check could not run, 2 bad arguments.
+
+Examples:
+  retina qa render.mp4 --json --brief
+  retina qa screencast.mp4 --no-audio
+  retina qa final.mp4 --require-audio && upload final.mp4";
+
+const TRIM_HELP: &str = "Video packets are copied where possible. An H.264 cut needing hidden references
+re-encodes only the pictures outside its whole GOPs (video_mode: smart). The audio starts on
+the sample and ends on it (edit lengths are counted in 1/720000 s: 15 to a 48 kHz sample).
+--audio auto copies the source track when the cut keeps all of it and otherwise writes the cut's
+samples as FLAC, lossless for the decoded samples (audio_mode: copied or flac); --audio opus and
+--audio pcm on request.
+--snap-keyframe starts on that key frame instead, for players without edit lists.
+
+The cut holds the frames that start at or after --start and before --end. A time within
+half a millisecond of a frame's start means that frame, so the start_s and end_s that
+`analyze` and `inspect` print cut exactly the frames they describe. Frame numbers
+(--start-frame, --end-frame; the end is excluded) are exact at any frame spacing.
+
+Examples:
+  retina trim talk.mp4 --start 12.5 --end 47 -o part.mp4 --json
+  retina trim run.mp4 --start-frame 827 --end-frame 829 -o flash.mp4     an event's frame_range
+  retina clip run.mp4 --end 10 -o first10s.mp4";
+
+const CONCAT_HELP: &str = "Clips must share codec, size, pixel aspect ratio and orientation. Match them with
+`retina convert`. H.264 clips with different parameter sets are copied into one avc3 track;
+H.264 clips with hidden pictures re-encode the video (video_mode: reencoded).
+
+The sound of every clip (silence for clips without audio) is decoded onto one sample timeline
+and written once as FLAC, lossless for that timeline (resampling to a common rate and downmixing
+come first), which Chromium and Firefox play: about 6 MB a minute for stereo speech and music.
+--audio opus writes 48 kHz Opus (small, lossy); --audio pcm writes 48 kHz 16-bit PCM
+(11.5 MB a minute, not played by Firefox).
+
+The JSON field `audio_mode` is `flac`, `opus`, `pcm` or `none` (no audio in the video spans).
+Check `notes` for details. If a codec failure prevents audio preservation, concat stops with
+an error. To intentionally drop audio, run `retina mux --strip-audio` on the affected inputs
+first.
+
+Example:
+  retina concat intro.mp4 scene1.mp4 outro.mp4 -o final.mp4 --json";
+
+const MUX_HELP: &str = "The video is copied. The audio is cut to the length of the video: an MP4/M4A/MOV track that
+fits whole is copied (PCM and ALAC excepted), anything else (WAV, MP3, FLAC, OGG, a longer
+track) is written as FLAC (lossless for the decoded samples; 32-bit and float PCM rounded to
+24 bits), every sample of a file that fits kept. An MP3's encoder
+delay and padding (LAME tag) are removed first. --audio-mode opus or pcm on request (48 kHz).
+
+Examples:
+  retina mux render.mp4 --audio narration.wav -o final.mp4 --json
+  retina mux capture.mp4 --strip-audio -o silent.mp4";
+
+const CONVERT_HELP: &str = "Examples:
+  retina convert demo.mp4 --width 1280 -o demo720.mp4
+  retina convert demo.mp4 --fps 30 --speed 2 -o fast.mp4
+  retina convert demo.mp4 --width 480 --fps 12 -o demo.gif
+  retina convert demo.mp4 -o demo.webp";
+
+const BURN_HELP: &str = "Subtitles are drawn at the bottom, centred, white on a dark box, with the bundled DejaVu
+Sans Mono font, left to right, for the time of each output frame. The font covers Latin, Greek,
+Cyrillic, Armenian and Georgian; text with a character it lacks (Chinese, Japanese, Korean,
+emoji, ...) or in a right-to-left script is refused before anything is written, naming the
+character, its code point and its cue. The audio is copied when the source track fits the
+video whole, FLAC otherwise.
+
+Examples:
+  retina burn talk.mp4 --srt talk.srt -o subtitled.mp4 --json
+  retina burn demo.mp4 --watermark \"retina demo\" --position tr -o marked.mp4
+  retina burn demo.mp4 --watermark logo.png --opacity 0.5 -o branded.mp4";
+
+const INFO_HELP: &str = "Reads the index and measures the audio; no video frame is decoded. retina_budget is the
+limit `analyze` starts with, worked out before the video is analyzed: --budget-tokens when
+given (at least 800), otherwise 4000 tokens plus 60 per second (at most 12000), held to the
+cost of one frame per second when that is less and never under 800. `analyze` raises a
+default limit when the manifest text alone needs more (its notes say so, and
+tokens.budget_effective is the limit it used); with a --budget-tokens that is too small it
+stops and names the budget to ask for. retina_budget_basis says which of these applies.
+
+Examples:
+  retina info video.mp4 --json
+  retina info video.mp4 --cost-model fixed --budget-tokens 8000";
+
+const INSPECT_HELP: &str = "Output, in <OUT>: inspect_f<frame>_<t>ms.png and inspect.json (printed with --json).
+Each image reports its difference to the previous one, so repeated frames are visible.
+
+A time that Retina printed (t_s, start_s) selects the frame it was printed for: a time
+within half a millisecond of a frame's start means that frame. Frame numbers (--frame,
+--frames <first>..<end>, the end excluded) are exact at any frame spacing. --window
+<start>..<end> is half-open too: it stops before the frame that starts at <end>, so the
+window one command prints is the same frames in `sheet` and `trim`.
+
+Examples:
+  retina inspect video.mp4 --at 12.4 --out zoom --json
+  retina inspect video.mp4 --at 12.4 --crop 800,400,320,160 --scale 2 --out zoom
+  retina inspect video.mp4 --frame 744 --crop 800,400,320,160 --out zoom
+  retina inspect video.mp4 --window 12.2..12.6 --crop 800,400,320,160 --out zoom --json
+  retina inspect video.mp4 --frames 732..756 --stats-only --json";
+
+#[derive(Parser)]
+#[command(name = "retina", version, about = ABOUT, long_about = LONG_ABOUT)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Find what changed in a video; write keyframes, native-resolution crops and manifest.json.
+    #[command(after_help = ANALYZE_HELP)]
+    Analyze {
+        /// Video file (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// Directory for the images and manifest.json (created if missing).
+        #[arg(long, default_value = "retina_out")]
+        out: PathBuf,
+        /// Upper limit for the images plus the manifest text, in estimated model tokens,
+        /// used as given. Default: 4000 plus 60 per second of video, at most 12000, and no
+        /// more than one frame per second of the video would cost (at least 800).
+        #[arg(long)]
+        budget_tokens: Option<u32>,
+        /// Kind of video: auto, ui, talk, gameplay or general.
+        #[arg(long, default_value = "auto")]
+        profile: String,
+        /// How much to read: auto (key frames only from 15 minutes on, unless --motion or
+        /// --profile ui/gameplay; every frame below), full (every frame: events, exact cuts,
+        /// stutters; minutes on a long video) or keys.
+        #[arg(long, default_value = "auto")]
+        scan: String,
+        /// Use the motion estimator: slower, for moving-camera footage where the default
+        /// selector sees the whole picture change.
+        #[arg(long)]
+        motion: bool,
+        /// How the model prices images: pixel (Claude-like), fixed (Gemini-like), patch or qwen4.
+        #[arg(long, default_value = "pixel")]
+        cost_model: String,
+        /// Also write the audio track as 16-bit PCM WAV (for speech-to-text).
+        #[arg(long)]
+        extract_wav: Option<PathBuf>,
+        /// Print recommended file names, times, gap counts and warnings. The complete
+        /// manifest remains in the output directory. Requires --json.
+        #[arg(long, requires = "json")]
+        brief: bool,
+        /// Return the last displayed frame up to 1024 px and flag changes after settling.
+        /// Writes only last.png. Requires --brief --json.
+        #[arg(long,requires="brief",conflicts_with_all=["budget_tokens","motion","extract_wav"])]
+        final_state: bool,
+        /// Print the manifest as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure the audio track (loudness, silences, active segments, peaks, clipping); write it as WAV.
+    #[command(after_help = AUDIO_HELP)]
+    Audio {
+        /// Video or audio file (MP4, MOV, M4A, WAV, MP3, FLAC, OGG).
+        input: PathBuf,
+        /// Write the audio as 16-bit PCM WAV here.
+        #[arg(long)]
+        wav: Option<PathBuf>,
+        /// Resample the WAV to this rate (16000 for Whisper).
+        #[arg(long)]
+        rate: Option<u32>,
+        /// Mix the WAV down to one channel.
+        #[arg(long)]
+        mono: bool,
+        /// Level below which audio counts as silence, dBFS.
+        #[arg(long, default_value_t = -50.0, allow_hyphen_values = true)]
+        silence_db: f64,
+        /// Shortest silence reported, seconds.
+        #[arg(long, default_value_t = 0.3)]
+        min_silence: f64,
+        /// Print the result as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Automated QA of a rendered or edited video: PASS, WARN or FAIL with timed issues.
+    #[command(after_help = QA_HELP)]
+    Qa {
+        /// Video file (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// A missing audio track is a failure, not a warning.
+        #[arg(long)]
+        require_audio: bool,
+        /// The video is meant to be silent: skip the audio checks.
+        #[arg(long, conflicts_with = "require_audio")]
+        no_audio: bool,
+        /// Report timed issue codes, repeat frames, freezes, black and silence spans without images.
+        #[arg(long, requires = "json")]
+        brief: bool,
+        /// Print the verdict as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cut a clip to the frame, copying video packets where possible.
+    #[command(visible_alias = "clip", after_help = TRIM_HELP)]
+    Trim {
+        /// Input video (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// Start, seconds from the first frame.
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
+        /// End, seconds from the first frame (default: the end).
+        #[arg(long)]
+        end: Option<f64>,
+        /// Start on this frame number instead of a time (the first of a `frame_range`). Exact.
+        #[arg(long, conflicts_with = "start")]
+        start_frame: Option<usize>,
+        /// Stop before this frame number instead of a time (the second of a `frame_range`).
+        #[arg(long, conflicts_with = "end")]
+        end_frame: Option<usize>,
+        /// Start on the key frame at or before --start instead (no hidden frames).
+        #[arg(long)]
+        snap_keyframe: bool,
+        /// Audio: auto copies a source track the cut keeps whole and otherwise writes FLAC (lossless
+        /// for the decoded samples); flac always; opus (small, lossy) or pcm (16-bit, large, not played by Firefox) on request.
+        #[arg(long, visible_alias = "audio-mode", default_value = "auto", value_parser = AUDIO_MODES)]
+        audio: String,
+        /// Output MP4.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Print the result as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join compatible clips on one video and audio timeline.
+    #[command(after_help = CONCAT_HELP)]
+    Concat {
+        /// Two or more MP4 clips, in order.
+        #[arg(required = true, num_args = 2..)]
+        clips: Vec<PathBuf>,
+        /// Audio: auto and flac write the joined sound once as FLAC (lossless for the decoded,
+        /// placed samples); opus (small, lossy) or
+        /// pcm (16-bit, large, not played by Firefox) on request.
+        #[arg(long, visible_alias = "audio-mode", default_value = "auto", value_parser = AUDIO_MODES)]
+        audio: String,
+        /// Output MP4.
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add, replace or remove the audio track; the video is copied.
+    #[command(after_help = MUX_HELP)]
+    Mux {
+        /// Input video (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// Audio to put in: an MP4/M4A/MOV, WAV, MP3, FLAC or OGG file (see --audio-mode).
+        #[arg(long)]
+        audio: Option<PathBuf>,
+        /// Remove the audio track.
+        #[arg(long)]
+        strip_audio: bool,
+        /// How the audio is written: auto copies an MP4/MOV track that fits the video whole and
+        /// otherwise writes FLAC (lossless for the decoded samples); flac always; opus (small,
+        /// lossy) or pcm on request.
+        #[arg(long, default_value = "auto", value_parser = AUDIO_MODES)]
+        audio_mode: String,
+        /// Opus bit rate in bits per second (6000-510000), with --audio-mode opus.
+        #[arg(long, default_value_t = 128_000, value_parser = clap::value_parser!(i32).range(6_000..=510_000))]
+        bitrate: i32,
+        /// Output MP4.
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Re-encode: resize, change frame rate or speed; write H.264 MP4, GIF or WebP.
+    #[command(after_help = CONVERT_HELP)]
+    Convert {
+        /// Input video (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// Output: .mp4, .gif or .webp.
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Output width in pixels (height follows the aspect ratio unless given).
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        /// Output frame rate (default: the input's; at most 15 for GIF and WebP).
+        #[arg(long)]
+        fps: Option<f64>,
+        /// Playback speed: 2 is twice as fast, 0.5 half as fast. The audio is dropped when it is not 1.
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        /// H.264 quantiser, 0-51: lower is better and bigger.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u8).range(0..=51))]
+        qp: u8,
+        /// Leave the audio out.
+        #[arg(long)]
+        no_audio: bool,
+        /// Audio: auto copies a source track that fits the video whole and otherwise writes
+        /// FLAC (lossless for the decoded samples); flac always; opus or pcm on request.
+        #[arg(long, visible_alias = "audio-mode", default_value = "auto", value_parser = AUDIO_MODES, conflicts_with = "no_audio")]
+        audio: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Burn SRT subtitles and/or a text or PNG watermark into the picture (H.264 MP4 out).
+    #[command(after_help = BURN_HELP)]
+    Burn {
+        /// Input video (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// SubRip subtitles to burn in.
+        #[arg(long)]
+        srt: Option<PathBuf>,
+        /// Watermark: a PNG file, or text.
+        #[arg(long)]
+        watermark: Option<String>,
+        /// Watermark position: tl, tr, bl, br or center.
+        #[arg(long, default_value = "br")]
+        position: String,
+        /// Watermark opacity, 0-1.
+        #[arg(long, default_value_t = 0.7)]
+        opacity: f32,
+        /// H.264 quantiser, 0-51: lower is better and bigger.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u8).range(0..=51))]
+        qp: u8,
+        /// Audio: auto copies a source track that fits the video whole and otherwise writes
+        /// FLAC (lossless for the decoded samples); flac always; opus or pcm on request.
+        #[arg(long, visible_alias = "audio-mode", default_value = "auto", value_parser = AUDIO_MODES)]
+        audio: String,
+        /// Output MP4.
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export exact frames, or a region of them, at native resolution.
+    #[command(after_help = INSPECT_HELP)]
+    Inspect {
+        /// Video file (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// A moment, in seconds from the first frame (a t_s or start_s that Retina printed
+        /// selects the frame it was printed for).
+        #[arg(long)]
+        at: Option<f64>,
+        /// A moment as a frame number (the `frame` fields; the first frame is 0). Exact.
+        #[arg(long, conflicts_with = "at")]
+        frame: Option<u32>,
+        /// A time range in seconds, as <start>..<end>; every frame in it, up to --max-frames.
+        #[arg(long)]
+        window: Option<String>,
+        /// A range of frame numbers, as <first>..<end> with the end excluded (the
+        /// `frame_range` fields); every frame in it, up to --max-frames.
+        #[arg(long, conflicts_with = "window")]
+        frames: Option<String>,
+        /// Region in source pixels as x,y,width,height (the manifest's bbox_xywh).
+        #[arg(long)]
+        crop: Option<String>,
+        /// Directory for the images and inspect.json (created if missing).
+        #[arg(long, default_value = "retina_inspect")]
+        out: PathBuf,
+        /// Enlarge (or shrink) the exported images; 2 doubles small text. Images are limited
+        /// to 8000 px on the long edge.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        /// Most frames exported from a --window; a longer window is sampled evenly in time.
+        #[arg(long, default_value_t = 8)]
+        max_frames: usize,
+        /// Measure every frame of the --window and write no image: where the picture jumped,
+        /// where a new colour appeared, which frames repeat. For finding a moment.
+        #[arg(long)]
+        stats_only: bool,
+        /// With --stats-only: how many frames to single out.
+        #[arg(long, default_value_t = 12)]
+        top: usize,
+        /// With --stats-only: also print the measurements of every frame.
+        #[arg(long)]
+        per_frame: bool,
+        /// How the model prices images: pixel, fixed, patch or qwen4.
+        #[arg(long, default_value = "pixel")]
+        cost_model: String,
+        /// Print the index as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Many moments of a time range in one image, each tile with its time burned in.
+    #[command(after_help = SHEET_HELP)]
+    Sheet {
+        /// Video file (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// The image to write (.png), or a directory to write sheet.png into.
+        #[arg(long, default_value = "retina_sheet.png")]
+        out: PathBuf,
+        /// A time range in seconds, as <start>..<end> (default: the whole video).
+        #[arg(long)]
+        window: Option<String>,
+        /// A range of frame numbers, as <first>..<end> with the end excluded.
+        #[arg(long, conflicts_with = "window")]
+        frames: Option<String>,
+        /// Show only this region, as x,y,width,height in source pixels.
+        #[arg(long)]
+        crop: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        cols: usize,
+        #[arg(long, default_value_t = 3)]
+        rows: usize,
+        /// Number of tiles, evenly spaced in time (default: cols x rows; more adds rows).
+        #[arg(long)]
+        max_tiles: Option<usize>,
+        /// How the model prices images: pixel, fixed, patch or qwen4.
+        #[arg(long, default_value = "pixel")]
+        cost_model: String,
+        /// Print the tile times as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Duration, frame rate, size, codec, and what one frame per second would cost in tokens.
+    #[command(after_help = INFO_HELP)]
+    Info {
+        /// Video file (MP4, MOV, WebM or MKV).
+        video: PathBuf,
+        /// How the model prices images: pixel, fixed, patch or qwen4.
+        #[arg(long, default_value = "pixel")]
+        cost_model: String,
+        /// The budget to compare against (default: what `analyze` would use).
+        #[arg(long)]
+        budget_tokens: Option<u32>,
+        /// List every audio silence and active span (default: the 8 longest of each, their
+        /// counts and the silent share).
+        #[arg(long)]
+        audio_lists: bool,
+        /// Print the facts as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate the video fixture used by the cross-platform smoke tests.
+    #[command(hide = true)]
+    Gen {
+        #[arg(long, value_parser = ["g1"])]
+        scenario: String,
+        #[arg(long)]
+        seed: u64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+fn cost_model(s: &str) -> Result<Profile> {
+    Profile::parse(s).context("--cost-model must be pixel, fixed, patch or qwen4")
+}
+
+/// glibc gives each thread its own malloc arena, and frees a large block (a 12 MB 4K frame) by
+/// giving its pages back to the kernel: every new frame then page-faults its memory in again
+/// (2.4 million faults for 900 4K frames, 3.6 s of system time). One arena that keeps freed
+/// blocks (up to 2 GiB), and serves blocks up to 32 MiB from its heap, reuses them (0.3 million).
+fn tune_malloc() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets allocator parameters; called before any thread starts.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, i32::MAX);
+    }
+}
+
+fn main() {
+    tune_malloc();
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--internal-av1-worker") {
+        std::process::exit(retina::media::codec::run_av1_worker());
+    }
+    retina::media::codec::set_av1_worker_self();
+    // The shared worker threads start now, while the process is small: started lazily after
+    // large buffers, under an address-space limit (ulimit -v), creating them can fail, and
+    // rayon then panics. Fewer threads are tried before none.
+    // glibc reserves 64 MiB of address space for each thread's malloc arena: under a limit
+    // that would leave nothing for the audio and video buffers, so the threads share one.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if retina::media::address_space_left().is_some() {
+        // SAFETY: mallopt only changes allocator tuning; called before any other thread exists.
+        unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
+    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    while rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().is_err() && threads > 1 {
+        threads /= 2;
+    }
+    // FFmpeg-compatible front end: `retina -i in ... out`, `retina probe ...`, or the binary
+    // called as `ffmpeg` / `ffprobe` (a symlink).
+    let argv: Vec<String> = std::env::args().collect();
+    let prog = std::path::Path::new(argv.first().map(String::as_str).unwrap_or("retina")).file_stem().and_then(|s| s.to_str()).unwrap_or("retina").to_string();
+    let rest = &argv[1.min(argv.len())..];
+    if prog == "ffprobe" {
+        std::process::exit(retina::ff::probe::main(rest));
+    }
+    if prog == "ffmpeg" {
+        std::process::exit(retina::ff::run::main(rest));
+    }
+    match rest.first().map(String::as_str) {
+        Some("probe" | "ffprobe") => std::process::exit(retina::ff::probe::main(&rest[1..])),
+        Some("ffmpeg") => std::process::exit(retina::ff::run::main(&rest[1..])),
+        _ if retina::ff::is_ffmpeg_argv(rest) => std::process::exit(retina::ff::run::main(rest)),
+        _ => {}
+    }
+    // With --json a caller parses stdout, so a failure is reported there as JSON too.
+    let json = std::env::args().any(|a| a == "--json");
+    if let Err(e) = run(parse(json)) {
+        if json {
+            let mut v = serde_json::json!({"error": format!("{e:#}")});
+            // A file this build cannot read natively: say what was found, so that an agent can
+            // convert it instead of retrying.
+            if let Some(u) = e.chain().find_map(|c| c.downcast_ref::<retina::media::mp4::Unsupported>()) {
+                v["unsupported"] = serde_json::json!({"kind": u.what, "detected": u.detected});
+            }
+            // Text the burn font cannot draw: the first such character, and where it is.
+            if let Some(g) = e.chain().find_map(|c| c.downcast_ref::<retina::edit::MissingGlyph>()) {
+                let cp = format!("U+{:04X}", g.ch as u32);
+                v["unsupported"] = serde_json::json!({
+                    "kind": "glyph",
+                    "detected": cp,
+                    "code_point": cp,
+                    "character": g.ch.to_string(),
+                    "in": if g.cue.is_some() { "subtitle" } else { "watermark" },
+                    "cue": g.cue.map(|c| c.0),
+                    "cue_start_s": g.cue.map(|c| (c.1 * 1000.0).round() / 1000.0),
+                });
+            }
+            println!("{v}");
+        }
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+/// Parse the command line. A usage error is exit status 2; with `--json` it is also reported
+/// on stdout as JSON, like every other failure. `--help` and `--version` print as usual.
+fn parse(json: bool) -> Cli {
+    use clap::error::ErrorKind;
+    match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) => e.exit(),
+        Err(e) => {
+            if json {
+                let text = e.render().to_string();
+                let first = text.lines().next().unwrap_or("invalid arguments").trim_start_matches("error: ").to_string();
+                println!("{}", serde_json::json!({"error": first, "usage": true}));
+            }
+            e.exit()
+        }
+    }
+}
+
+/// Values of `--audio` / `--audio-mode` on the editing commands.
+const AUDIO_MODES: [&str; 4] = retina::edit::AudioMode::NAMES;
+
+fn print_edit(m: &serde_json::Value, json: bool) {
+    if json {
+        println!("{m}");
+    } else {
+        println!(
+            "{}\n  {}x{} @ {} fps, {} s, {} frames, {} bytes{} ({} ms)",
+            m["output"].as_str().unwrap_or(""),
+            m["width"],
+            m["height"],
+            m["fps"],
+            m["duration_s"],
+            m["frames"],
+            m["size_bytes"],
+            match m["audio_mode"].as_str() {
+                Some(a) => format!(", audio {a}"),
+                None => String::new(),
+            },
+            m["elapsed_ms"]
+        );
+        for n in m["notes"].as_array().into_iter().flatten() {
+            println!("  note: {}", n.as_str().unwrap_or(""));
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
+        Cmd::Sheet { video, out, window, frames, crop, cols, rows, max_tiles, cost_model: cm, json } => {
+            let window = window.as_deref().map(product::parse_window).transpose()?;
+            let frames = frames.as_deref().map(product::parse_frames).transpose()?;
+            let crop = crop.as_deref().map(product::parse_crop).transpose()?;
+            let m = product::sheet(&product::SheetOpts { video, out, window, frames, crop, cols, rows, max_tiles, cost: cost_model(&cm)? })?;
+            if json {
+                println!("{m}")
+            } else {
+                print!("{}", product::sheet_text(&m))
+            }
+        }
+        Cmd::Analyze { video, out, budget_tokens, profile, scan, motion, cost_model: cm, extract_wav, brief, final_state, json } => {
+            let content = Content::parse(&profile).context("--profile must be auto, ui, talk, gameplay or general")?;
+            let scan = retina::digest::ScanMode::parse(&scan).context("--scan must be auto, full or keys")?;
+            let analyze = if final_state {
+                retina::digest::analyze_final
+            } else if brief {
+                product::analyze_brief
+            } else {
+                product::analyze
+            };
+            let m = analyze(&product::AnalyzeOpts {
+                video,
+                out,
+                budget: budget_tokens,
+                content,
+                motion,
+                cost: cost_model(&cm)?,
+                extract_wav,
+                tuning: Default::default(),
+                scan,
+            })?;
+            if json {
+                println!("{m}")
+            } else {
+                print!("{}", product::analyze_text(&m))
+            }
+        }
+        Cmd::Inspect { video, at, frame, window, frames, crop, out, scale, max_frames, stats_only, top, per_frame, cost_model: cm, json } => {
+            let window = window.as_deref().map(product::parse_window).transpose()?;
+            let frames = frames.as_deref().map(product::parse_frames).transpose()?;
+            let crop = crop.as_deref().map(product::parse_crop).transpose()?;
+            let m = product::inspect(&product::InspectOpts {
+                video,
+                out,
+                at,
+                window,
+                at_frame: frame,
+                frames,
+                crop,
+                scale,
+                max_frames,
+                cost: cost_model(&cm)?,
+                stats_only,
+                top,
+                per_frame,
+            })?;
+            if json {
+                println!("{m}")
+            } else {
+                print!("{}", product::inspect_text(&m))
+            }
+        }
+        Cmd::Audio { input, wav, rate, mono, silence_db, min_silence, json } => {
+            let m = product::audio(&product::AudioCmdOpts { input, wav, rate, mono, silence_db, min_silence_s: min_silence })?;
+            if json {
+                println!("{m}")
+            } else {
+                print!("{}", product::audio_text(&m))
+            }
+        }
+        Cmd::Qa { video, require_audio, no_audio, brief, json } => {
+            let qa = if brief { retina::qa::qa_brief } else { retina::qa::qa };
+            let m = qa(&retina::qa::QaOpts { video, require_audio, no_audio })?;
+            if json {
+                println!("{m}")
+            } else {
+                print!("{}", retina::qa::qa_text(&m))
+            }
+            let code = retina::qa::exit_code(&m);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Cmd::Trim { video, start, end, start_frame, end_frame, snap_keyframe, audio, out, json } => {
+            let audio = retina::edit::AudioMode::parse(&audio)?;
+            let m = retina::edit::trim(&retina::edit::TrimOpts {
+                input: video,
+                out,
+                start,
+                end,
+                start_frame,
+                end_frame,
+                snap: snap_keyframe,
+                audio,
+                edit_list_only: false,
+            })?;
+            print_edit(&m, json);
+        }
+        Cmd::Concat { clips, out, json, audio } => {
+            let audio = retina::edit::AudioMode::parse(&audio)?;
+            print_edit(&retina::edit::concat(&retina::edit::ConcatOpts { inputs: clips, out, audio })?, json)
+        }
+        Cmd::Mux { video, audio, strip_audio, audio_mode, bitrate, out, json } => {
+            let audio_mode = retina::edit::AudioMode::parse(&audio_mode)?;
+            print_edit(
+                &retina::edit::mux_cmd(&retina::edit::MuxOpts {
+                    video,
+                    audio,
+                    strip_audio,
+                    out,
+                    bitrate,
+                    audio_mode,
+                    whole_audio: false,
+                    metadata: vec![],
+                    mdta: false,
+                })?,
+                json,
+            )
+        }
+        Cmd::Convert { video, out, width, height, fps, speed, qp, no_audio, audio, json } => {
+            let audio = retina::edit::AudioMode::parse(&audio)?;
+            print_edit(&retina::edit::convert(&retina::edit::ConvertOpts { input: video, out, width, height, fps, speed, qp, no_audio, audio })?, json)
+        }
+        Cmd::Burn { video, srt, watermark, position, opacity, qp, audio, out, json } => {
+            let audio = retina::edit::AudioMode::parse(&audio)?;
+            print_edit(&retina::edit::burn(&retina::edit::BurnOpts { input: video, out, srt, watermark, position, opacity, qp, audio })?, json)
+        }
+        Cmd::Info { video, cost_model: cm, budget_tokens, audio_lists, json } => {
+            let m = product::info(&video, cost_model(&cm)?, budget_tokens, audio_lists)?;
+            if json {
+                println!("{m}")
+            } else {
+                print!("{}", product::info_text(&m))
+            }
+        }
+        Cmd::Gen { scenario, seed, out } => {
+            gen::generate(&scenario, seed, &out)?;
+        }
+    }
+    Ok(())
+}

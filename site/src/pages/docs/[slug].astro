@@ -1,0 +1,58 @@
+---
+import { base } from '../../../urls.mjs';
+import Layout from '../../components/Layout.astro';
+import Search from '../../components/Search.astro';
+import { pages } from '../../documents';
+import { render } from '../../render';
+import '../../styles/docs.css';
+
+export function getStaticPaths() {
+  return pages.map((page, index) => ({ params: { slug: page.slug }, props: { page, index } }));
+}
+const { page, index } = Astro.props;
+const { html, headings } = render(page.body);
+const markdown = `docs/${page.slug}.md`;
+const next = pages[index + 1];
+---
+<Layout title={`${page.title} — Retina docs`} description={page.description} markdown={markdown}>
+  <div class="docs">
+    <aside>
+      <Search />
+      <details id="sections" open>
+        <summary>Documentation</summary>
+        <nav aria-label="Documentation">
+          {pages.map(item => <a href={base + item.url} aria-current={page.slug === item.slug ? 'page' : undefined}>{item.title}</a>)}
+        </nav>
+      </details>
+      <script is:inline>
+        const sections = document.getElementById('sections');
+        const compact = matchMedia('(max-width: 820px)');
+        function adjust() { sections.open = !compact.matches; }
+        compact.onchange = adjust;
+        adjust();
+      </script>
+    </aside>
+    <article>
+      <div class="doc-head">
+        <span class="label">Retina / Docs</span>
+        <a href={base + markdown}>Markdown</a>
+      </div>
+      <h1>{page.title}</h1>
+      <p class="description">{page.description}</p>
+      {headings.length > 6 && (
+        <details class="jump">
+          <summary>On this page</summary>
+          <nav aria-label="Jump to section">
+            {headings.map(item => <a href={'#' + item.id}>{item.title}</a>)}
+          </nav>
+        </details>
+      )}
+      <div class="prose" set:html={html}></div>
+      {next && <a class="next" href={base + next.url}>Next: {next.title} →</a>}
+    </article>
+    <nav class="toc" aria-label="On this page">
+      <h2>On this page</h2>
+      {headings.map(item => <a href={'#' + item.id}>{item.title}</a>)}
+    </nav>
+  </div>
+</Layout>

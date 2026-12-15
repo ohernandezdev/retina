@@ -1,0 +1,126 @@
+---
+import { base, releases, site } from '../../urls.mjs';
+import { glibc } from '../facts';
+const agents = [
+  { id: 'claude', name: 'Claude Code', dir: '.claude', uri: 'claude-cli://open?q=' },
+  { id: 'codex', name: 'Codex', dir: '.agents', uri: 'codex://new?prompt=' },
+  { id: 'cursor', name: 'Cursor', dir: '.cursor', uri: 'cursor://anysphere.cursor-deeplink/prompt?text=' },
+  { id: 'copilot', name: 'GitHub Copilot', dir: '.copilot', uri: 'vscode://GitHub.Copilot-Chat/chat?prompt=' },
+  { id: 'other', name: 'Other', dir: '.agents', uri: '' },
+];
+const systems = ['Linux', 'macOS', 'Windows'];
+---
+<section id="install" aria-label="Install Retina" data-base={base} data-site={site}>
+  <h2>Install Retina</h2>
+  <div class="choices">
+    <label>Agent
+      <select id="agent">
+        {agents.map(agent => <option value={agent.id} data-dir={agent.dir} data-uri={agent.uri}>{agent.name}</option>)}
+      </select>
+    </label>
+    <label>System
+      <select id="system">
+        <option disabled selected value="">Choose OS</option>
+        {systems.map(system => <option>{system}</option>)}
+      </select>
+    </label>
+  </div>
+  <div class="prompt">
+    <details id="preview">
+      <summary>Review prompt</summary>
+      <code id="prompt">Choose the computer where your agent runs.</code>
+    </details>
+    <button class="action primary" data-copy disabled>Copy prompt</button>
+    <a id="open-agent" class="action" hidden></a>
+  </div>
+  <p id="instructions">Choose your desktop system. Nothing installs here.</p>
+  <details>
+    <summary>What gets installed?</summary>
+    <p>The installer downloads the latest <a href={releases}>release</a>, checks its SHA-256 checksum, then installs the binary and the bundled skill. It stops if either destination already exists.</p>
+    <p id="destinations" hidden>Binary: <code id="binary"></code><br/>Skill: <code id="skill"></code></p>
+    <p>Linux x86-64 (glibc {glibc}), macOS on Intel or Apple Silicon, or Windows x86-64. Add the binary’s folder to PATH if needed, then restart your agent. For Other, check that it reads <code>~/.agents/skills</code>.</p>
+    <a id="installer" href={base + 'install.sh'}>Installer source</a>
+  </details>
+  <noscript><a href={base + 'docs/start/'}>Install manually</a></noscript>
+</section>
+
+<script is:inline>
+  const { site, base } = document.getElementById('install').dataset;
+  const agent = document.querySelector('#agent');
+  const system = document.querySelector('#system');
+  const link = document.querySelector('#open-agent');
+  const button = document.querySelector('#install [data-copy]');
+  const preview = document.getElementById('preview');
+  const narrow = matchMedia('(max-width: 600px)');
+  preview.open = !narrow.matches;
+  narrow.onchange = () => { preview.open = !narrow.matches; };
+  const mobile = /Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (!mobile) {
+    if (/Win/.test(navigator.platform)) system.value = 'Windows';
+    else if (/Mac/.test(navigator.platform)) system.value = 'macOS';
+    else if (/Linux/.test(navigator.platform)) system.value = 'Linux';
+  }
+  function update() {
+    if (!system.value) return;
+    const selected = agent.selectedOptions[0];
+    const { uri, dir } = selected.dataset;
+    const windows = system.value === 'Windows';
+    const file = windows ? 'install.ps1' : 'install.sh';
+    const command = windows ? 'in PowerShell:\n.\\install.ps1' : 'in a shell:\nsh install.sh';
+    const skill = agent.value === 'other' ? 'agent' : selected.text;
+    const prompt = `Install Retina and its ${skill} skill on ${system.value}. Download ${site}${file} to a fresh folder. Show me the script. Only with my approval, run ${command} ${agent.value}`;
+    document.getElementById('prompt').textContent = prompt;
+    button.disabled = false;
+    button.textContent = 'Copy prompt';
+    link.hidden = !uri || mobile;
+    if (link.hidden) link.removeAttribute('href');
+    else link.href = uri + encodeURIComponent(prompt);
+    const copilot = agent.value === 'copilot';
+    link.textContent = copilot ? 'Open in VS Code' : `Add to ${selected.text}`;
+    const open = copilot ? 'open Copilot Chat in VS Code' : `open the prompt in ${selected.text}`;
+    document.getElementById('instructions').textContent =
+      `Copy to paste in chat${link.hidden ? '' : `, or ${open}`}. Nothing installs here.`;
+    document.getElementById('destinations').hidden = false;
+    document.getElementById('binary').textContent = windows ? '%LOCALAPPDATA%\\Programs\\retina\\retina.exe' : '~/.local/bin/retina';
+    document.getElementById('skill').textContent = `~/${dir}/skills/retina/SKILL.md`;
+    document.querySelector('#installer').href = base + file;
+  }
+  agent.onchange = system.onchange = update;
+  update();
+</script>
+
+<style>
+  section { margin-top: 28px; }
+  h2 { font: 700 19px var(--mono); letter-spacing: -.045em; margin-bottom: 12px; }
+  .choices { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
+  label { font-size: 13px; font-weight: 600; color: var(--muted); min-width: 0; }
+  select { display: block; width: 100%; background: var(--paper); color: var(--ink); margin-top: 3px; padding-inline: 10px; }
+  .prompt { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+  #preview { width: 100%; }
+  #preview summary { display: none; }
+  .prompt code {
+    display: block; width: 100%; font-size: 13px; line-height: 1.5; padding: 12px 14px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 7px; color: var(--ink); white-space: pre-wrap;
+  }
+  .action { flex: auto; }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  p, details { font-size: 14px; color: var(--muted); line-height: 1.5; }
+  p { margin-top: 10px; }
+  summary { font-weight: 600; color: var(--ink); min-height: 44px; padding-block: 10px; }
+  details p { margin: 0 0 10px; }
+  @media (min-width: 601px) {
+    #preview { min-height: 104px; }
+  }
+  @media (max-width: 600px) {
+    section { margin-top: 20px; }
+    .choices { gap: 8px; }
+    .action { font-size: 14px; padding-inline: 9px; }
+    .prompt { margin-top: 0; row-gap: 0; }
+    #preview summary { display: list-item; }
+    #preview[open] { margin-bottom: 10px; }
+    #instructions { min-height: 3em; }
+    .prompt code { padding: 10px; }
+    select { padding-inline: 5px; }
+  }
+</style>

@@ -1,0 +1,2 @@
+https://github.com/ittiam-systems/libhevc 65a2fb5573a848fee460540a3b025c88657cfb87
+Decoder sources for x86-64 (sources.json, the list CMake builds on Linux x86-64) and AArch64 (sources_aarch64.json: the extra files CMake builds on AArch64, NEON assembly and intrinsics).

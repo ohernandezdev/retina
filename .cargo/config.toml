@@ -1,0 +1,9 @@
+# OpenH264 is C++. Its build links no C++ runtime (empty CXXSTDLIB); crates/retina/build.rs
+# links libstdc++ statically instead, so the binary needs nothing beyond the C library.
+[env]
+CXXSTDLIB = ""
+
+# Windows: link the C runtime statically (no VCRUNTIME140.dll / Visual C++ Redistributable
+# needed). libopus and the cc-built C/C++ code follow this flag (/MT).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

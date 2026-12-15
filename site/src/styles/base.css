@@ -1,0 +1,98 @@
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 100 800;
+  font-display: optional;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+}
+:root {
+  color-scheme: light;
+  --paper: #f5f3ee;
+  --ink: #17171a;
+  --panel: #fff;
+  --muted: #58564f;
+  --line: #d4d0c7;
+  --accent: #b32f08;
+  --green: #16733a;
+  --orange: #e8410f;
+  --mono: "JetBrains Mono", monospace;
+  font-family: Arial, Helvetica, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
+  scroll-padding-top: 20px;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #17171a;
+  --panel: #222225;
+  --ink: #f5f3ee;
+  --muted: #c2bfb6;
+  --line: #444449;
+  --accent: #ff865e;
+  --green: #69d693;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    color-scheme: dark;
+    --paper: #17171a;
+    --panel: #222225;
+    --ink: #f5f3ee;
+    --muted: #c2bfb6;
+    --line: #444449;
+    --accent: #ff865e;
+    --green: #69d693;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body, h1, h2, h3, p, figure, pre { margin: 0; }
+body { font-size: 17px; line-height: 1.55; }
+h1, h2, h3 { line-height: 1.1; letter-spacing: -.045em; text-wrap: balance; }
+h2 { font-size: clamp(30px, 3.4vw, 48px); }
+h3 { font-size: 23px; letter-spacing: -.025em; }
+a { color: inherit; text-underline-offset: .2em; text-decoration-thickness: 1px; }
+a:hover, summary:hover { color: var(--accent); }
+button, select, input { font: inherit; color: inherit; }
+button, select, summary { cursor: pointer; }
+button { background: none; border: 0; padding: 0; }
+button, .action, select {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 44px; font-weight: 600; font-size: 15px; text-decoration: none;
+}
+.action, select { border-radius: 7px; border: 1px solid var(--line); padding: 8px 14px; }
+.action:hover, select:hover { border-color: var(--ink); }
+.primary { color: var(--paper); background: var(--ink); border-color: var(--ink); }
+.primary:hover { background: var(--accent); border-color: var(--accent); color: var(--paper); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+img { display: block; max-width: 100%; }
+code, pre, kbd, .mono, .brand, .label { font-family: var(--mono); }
+code { font-size: .89em; overflow-wrap: anywhere; }
+.label { color: var(--accent); text-transform: uppercase; letter-spacing: .09em; font-size: 13px; font-weight: 700; }
+.wrap { width: min(1200px, 90%); margin-inline: auto; }
+header { border-bottom: 1px solid var(--line); }
+.top, footer nav { display: flex; align-items: center; gap: 30px; font-size: 15px; font-weight: 600; }
+.top { height: 72px; }
+.top a, footer nav a { text-decoration: none; display: flex; align-items: center; min-height: 44px; }
+.top a span { margin-left: 4px; }
+.brand { margin-right: auto; font-size: 26px; font-weight: 800; letter-spacing: -.06em; gap: 10px; }
+#theme { width: 44px; margin-inline: -12px; }
+#theme:hover, button:not(.action):hover { color: var(--accent); }
+footer { border-top: 1px solid var(--line); padding-block: 24px 48px; font-size: 14px; color: var(--muted); }
+footer nav { color: var(--ink); flex-wrap: wrap; gap: 0 24px; margin-bottom: 12px; }
+.skip, .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.skip:focus { width: auto; height: auto; top: 8px; left: 8px; padding: 12px; background: var(--panel); clip-path: none; z-index: 10; }
+.snippet { display: flex; align-items: start; gap: 16px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.snippet pre { min-width: 0; flex: 1; margin-block: 10px; white-space: pre-wrap; line-height: 1.48; }
+.snippet code { font-size: 14px; }
+.snippet code span { white-space: nowrap; }
+.snippet button { font: 600 13px var(--mono); color: var(--accent); min-width: 54px; }
+.snippet button:hover { text-decoration: underline; }
+@media (max-width: 640px) {
+  body { font-size: 16px; }
+  .top { height: 60px; gap: 18px; font-size: 14px; }
+  .brand { font-size: 22px; gap: 7px; }
+  .brand img { width: 26px; height: 26px; }
+  .benchmark { display: none !important; }
+  .snippet { padding: 6px 10px; gap: 6px; }
+  .snippet code { font-size: 13px; }
+  footer nav { gap: 0 16px; font-size: 14px; }
+}

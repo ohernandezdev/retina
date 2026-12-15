@@ -1,0 +1,2610 @@
+# Conformance corpus: FFmpeg/ffprobe command lines as agents wrote them.
+#
+# Rows marked `# verbatim` are copied from the FFmpeg arm of the dev benchmark
+# (docs/BENCHMARK.md). Only the input name (`video.webm` -> `{in}`), output paths and times that fall outside
+# the 6 s excerpts were changed; option values, filter chains and quoting are the agents' own.
+# The other rows come from output comparisons against FFmpeg 8.0.1 and from the agent
+# task table (rows 1-14, see docs/bench/compat-fast.md).
+#
+# Fields: id, row (task-table row), cmd ({in} and {in2} are clips), clips (optional: which
+# clips; default one clip chosen by the id, all clips in --release), check (files, stdout,
+# log:<filter>), tol (psnr dB, time s, rel, max_err, samples, frames, ignore, ignore_keys),
+# setup (an ffmpeg command run in both arms first, to make inputs), max_ratio. Size-cut outputs
+# (-fs) may use frames_rel (frame-count tolerance as a fraction) and max_bytes (Retina's file at most).
+
+# ------------------------------------------------------------------ 1 understand (probe)
+
+[[case]]
+id = "probe-duration-csv"  # verbatim, 29 uses
+row = 1
+cmd = "ffprobe -v error -show_entries format=duration -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-video-facts-csv"  # verbatim
+row = 1
+cmd = "ffprobe -v error -show_entries format=duration:stream=codec_type,width,height,avg_frame_rate -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-codec-facts-csv"  # verbatim
+row = 1
+cmd = "ffprobe -v error -show_entries format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-rfr-csv"  # verbatim
+row = 1
+cmd = "ffprobe -v error -show_entries format=duration:stream=width,height,r_frame_rate -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-start-times-csv"  # verbatim
+row = 1
+cmd = "ffprobe -v error -show_entries stream=codec_type,start_time,duration -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-compact"  # verbatim
+row = 1
+cmd = "ffprobe -v error -show_entries stream=codec_type,start_time,duration:format=duration -of compact {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-size-select"  # verbatim
+row = 1
+cmd = "ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-plain-duration"  # verbatim
+row = 1
+cmd = "ffprobe -v error -show_entries format=duration {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-streams-json"
+row = 1
+cmd = "ffprobe -v error -show_streams -show_format -of json {in}"
+check = ["stdout"]
+tol = { time = 0.0015, ignore = ["probe_score", "bit_rate", "\\.tags\\.", "\\.disposition\\.", "codec_tag", "extradata", "nb_read", "start_pts", "duration_ts", "refs", "closed_captions", "film_grain", "has_b_frames", "level", "chroma_location", "field_order", "is_avc", "nal_length", "bits_per", "initial_padding", "id$", "\\.size$", "time_base", "color_", "side_data", "coded_width", "coded_height", "view_"] }
+
+[[case]]
+id = "probe-count-frames-json"
+row = 1
+cmd = "ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames,r_frame_rate,width,height -of json {in}"
+check = ["stdout"]
+tol = { time = 0.0015 }
+
+[[case]]
+id = "probe-packets-pts"  # verbatim (piped to sort/awk by the agent)
+row = 1
+cmd = "ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-packets-keyframes"  # FFmpeg guide recipe
+row = 1
+cmd = "ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-audio-packets"  # verbatim
+row = 1
+cmd = "ffprobe -v error -select_streams a:0 -show_entries packet=pts_time,duration_time -of csv=p=0 {in}"
+check = ["stdout"]
+clips = ["food24", "iceland", "flamingos", "h264_1080"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "probe-frames-json"  # timeline
+row = 1
+cmd = "ffprobe -v error -select_streams v:0 -show_entries frame=pts_time,key_frame,width,height -read_intervals %+1 -of json {in}"
+check = ["stdout"]
+tol = { time = 0.0015 }
+
+[[case]]
+id = "probe-default-format"  # plain ffprobe sections
+row = 1
+cmd = "ffprobe -v error -show_format {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015, ignore_lines = "^(TAG:|probe_score=|bit_rate=)" }
+
+# ------------------------------------------------------------------ 3 video as LLM context
+
+[[case]]
+id = "sheet-every-step"  # verbatim, the winning recipe (31 + 26 uses)
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.5)',scale=400:-2,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6,tile=4x4:padding=4:margin=4\" -fps_mode vfr -frames:v 1 -update 1 sheet.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "sheet-scale320-step"  # verbatim shape: scale=320 + select + tile + drawtext pts
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.4)',scale=320:-2,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6,tile=4x4:padding=4:margin=4\" -fps_mode vfr -frames:v 1 -update 1 s.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "sheet-no-text"  # same chain without drawtext: pixels comparable to the oracle
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.5)',scale=400:-2,tile=4x4:padding=4:margin=4\" -fps_mode vfr -frames:v 1 -update 1 sheet.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "sheet-window-ss"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -ss 1.5 -i {in} -t 0.6 -vf \"scale=400:-2,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6,tile=4x2\" -frames:v 1 w.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "sheet-fps-crop-expr"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -ss 1 -t 4 -i {in} -vf \"fps=2,crop=iw*0.5:ih*0.7:0:ih*0.1,scale=400:-2,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6,tile=4x4:padding=4:margin=4\" -frames:v 1 -update 1 w.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "sheet-fps-tile"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -ss 0 -t 6 -i {in} -vf \"fps=1,scale=400:-2,tile=3x2\" -frames:v 1 -update 1 a.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "sheet-select-n"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vf \"select='between(n,20,27)',scale=320:-2,tile=4x2\" -fps_mode vfr -frames:v 1 w.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "sheet-select-eq"  # verbatim
+row = 3
+cmd = "ffmpeg -v error -y -i {in} -vf \"select='eq(n,0)+eq(n,37)',scale=480:-2,tile=2x1\" -frames:v 1 s.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "sheet-not-mod"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -ss 1 -t 2 -i {in} -vf \"select='not(mod(n\\,8))',scale=480:-2,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.6,tile=4x4\" -fps_mode vfr -frames:v 1 -update 1 -copyts w.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "sheet-between-t"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"select='between(t,1.5,2.3)+between(t,3.7,4.55)',scale=300:-2,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=18:fontcolor=white:box=1:boxcolor=black@0.6,tile=5x5:padding=3:margin=3\" -fps_mode vfr -frames:v 1 -update 1 w.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "frame-crop"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -ss 2.5 -i {in} -frames:v 1 -vf \"crop=1000:500:2000:0\" c.png"
+tol = { psnr = 38 }
+clips = ["food24", "o95i0rBLUsI", "traffic42", "surf25", "skiing18"]
+
+[[case]]
+id = "frame-crop-expr-scale"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -ss 3 -i {in} -frames:v 1 -vf \"crop=iw/4:ih/2:iw*3/4:ih/4,scale=800:-2\" c.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "frame-scale1600"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -ss 2 -i {in} -frames:v 1 -vf \"scale=1600:-2\" e.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "frame-first"  # verbatim
+row = 3
+cmd = "ffmpeg -hide_banner -v error -i {in} -frames:v 1 -vf \"scale=1600:-2\" first.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "frame-native"  # frame family
+row = 3
+cmd = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 1 frame.png"
+tol = { psnr = 38 }
+
+[[case]]
+id = "frame-jpg"  # most common still-frame shape in agent logs
+row = 3
+cmd = "ffmpeg -v error -y -ss 1 -i {in} -frames:v 1 -q:v 2 frame.jpg"
+tol = { psnr = 30 }
+
+[[case]]
+id = "frames-fps-seq"
+row = 3
+cmd = "ffmpeg -v error -i {in} -vf fps=1,scale=320:-2 i%03d.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "frame-rgb24-raw"  # raw pixel pipe
+row = 3
+cmd = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 1 -vf scale=320:-2 -f rawvideo -pix_fmt rgb24 frame.rgb"
+check = ["raw"]
+deviation = "pixel values in RGB: FFmpeg's default yuv->rgb path comes out about 2 levels darker than its own accurate_rnd+full_chroma_int+full_chroma_inp (40 dB apart); Retina rounds exactly and has no bias against that one (40-43 dB)"
+deviation_limit = { raw_psnr = 36 }
+
+# ---------------------------------------------------------- hardware decoding (-hwaccel)
+# The same recipes with FFmpeg's hardware decoding options: both arms decode on the GPU where
+# they can (`auto`) or on the CPU (`none`); the result must match the oracle either way.
+# H.264, HEVC, VP9 (and VP8) and AV1 clips. Retina's pictures are the same on every backend
+# (bit-exact decoders); the oracle's are not: FFmpeg downloads NV12 from the GPU and converts
+# it to RGB on another path than its CPU decoder's yuv420p (41.6 dB between the two for a
+# 4K VP9 frame), so the rows decoded on the GPU by the oracle have a lower bound.
+
+[[case]]
+id = "hw-sheet-auto"
+row = 3
+cmd = "ffmpeg -hide_banner -v error -hwaccel auto -an -i {in} -vf \"select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.5)',scale=320:-2,tile=4x4:padding=4:margin=4\" -fps_mode vfr -frames:v 1 -update 1 sheet.png"
+tol = { psnr = 34 }
+clips = ["food24", "traffic42", "h264_1080", "hevc_1080", "skiing18", "iceland"]
+
+[[case]]
+id = "hw-sheet-none"
+row = 3
+cmd = "ffmpeg -hide_banner -v error -hwaccel none -an -i {in} -vf \"select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,0.5)',scale=320:-2,tile=4x4:padding=4:margin=4\" -fps_mode vfr -frames:v 1 -update 1 sheet.png"
+tol = { psnr = 34 }
+clips = ["food24", "traffic42", "h264_1080", "hevc_1080", "skiing18", "iceland"]
+
+[[case]]
+id = "hw-frame-auto"
+row = 3
+cmd = "ffmpeg -hide_banner -v error -hwaccel auto -ss 2.5 -i {in} -frames:v 1 f.png"
+tol = { psnr = 40 }
+clips = ["food24", "traffic42", "h264_1080", "hevc_1080", "phone_rot90"]
+
+[[case]]
+id = "hw-frame-none"
+row = 3
+cmd = "ffmpeg -hide_banner -v error -hwaccel none -ss 2.5 -i {in} -frames:v 1 f.png"
+tol = { psnr = 45 }
+clips = ["food24", "traffic42", "h264_1080", "hevc_1080", "phone_rot90"]
+
+[[case]]
+id = "hw-scdet-auto"
+row = 2
+cmd = "ffmpeg -hide_banner -hwaccel auto -an -i {in} -vf \"scale=480:-2,scdet=threshold=10\" -f null -"
+check = ["log:scdet"]
+tol = { time = 0.002, rel = 0.05 }
+clips = ["food24", "traffic42", "h264_1080", "hevc_1080"]
+
+[[case]]
+id = "hw-cuda-pipeline"  # FFmpeg's GPU pipeline: frames stay on the GPU, scale_cuda, hwdownload
+row = 3
+cmd = "ffmpeg -hide_banner -v error -hwaccel cuda -hwaccel_output_format cuda -an -i {in} -vf \"select='not(mod(n\\,30))',scale_cuda=320:180,hwdownload,format=nv12,tile=4x2\" -fps_mode vfr -frames:v 1 -update 1 s.png"
+tol = { psnr = 30 }
+clips = ["food24", "h264_1080", "hevc_1080"]
+
+# ------------------------------------------------------------------ 2 find events
+
+[[case]]
+id = "scdet-null"  # verbatim, 16 uses
+row = 2
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"scale=480:-2,scdet=threshold=10\" -f null -"
+check = ["log:scdet"]
+tol = { time = 0.002, rel = 0.05 }
+clips = ["food24", "traffic42", "surf25", "4k-coast13", "h264_1080"]
+
+[[case]]
+id = "scene-scores-every-frame"  # select's score of every frame, 6 decimals, exact (8-bit and 10-bit sources)
+row = 2
+cmd = "ffmpeg -v error -an -i {in} -vf \"select='gte(scene,0)',metadata=print:key=lavfi.scene_score:file=-\" -f null -"
+check = ["stdout"]
+clips = ["food24", "traffic42", "surf25", "4k-coast13", "h264_1080", "hevc_1080"]
+
+[[case]]
+id = "scene-sheet-4k"  # the per-shot sheet the agents build (select on scene straight from the decoder)
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"select='eq(n\\,0)+gt(scene\\,0.1)',scale=320:-2,tile=6x6\" -frames:v 1 -update 1 s.png"
+clips = ["food24", "traffic42", "flamingos", "h264_1080"]
+tol = { psnr = 34 }
+
+[[case]]
+id = "sheet-drawtext-then-fps"  # fps after scale,drawtext (frames fps drops are not decoded or drawn on)
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"scale=400:-2,drawtext=text='%{pts\\:hms}':x=6:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black,fps=2,tile=4x3\" -frames:v 1 -update 1 s.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "sheet-drawtext-n-then-fps"  # drawtext numbers every frame it gets, so fps is not planned through it
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"scale=400:-2,drawtext=text='%{n}':x=6:y=6:fontsize=20:fontcolor=white:box=1:boxcolor=black,fps=2,tile=4x3\" -frames:v 1 -update 1 s.png"
+tol = { psnr = 20 }
+
+[[case]]
+id = "crop-t-then-select-n"  # select on n after a crop that moves with t
+row = 3
+cmd = "ffmpeg -hide_banner -v error -an -i {in} -vf \"crop=iw/2:ih/2:t*40:0,select='not(mod(n\\,9))',scale=320:-2,tile=4x4\" -frames:v 1 -update 1 s.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "scene-showinfo"  # verbatim
+row = 2
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"scale=480:-2,select='gt(scene,0.25)+eq(n,0)',showinfo\" -f null -"
+check = ["log:Parsed_showinfo_2"]
+tol = { time = 0.002, ignore_keys = ["pos", "checksum", "plane_checksum", "mean", "stdev", "iskey", "type", "fmt", "sar", "s", "duration", "duration_time", "i", "cl", "color_range", "color_space", "color_primaries", "color_transfer", "color_trc", "crop"] }
+clips = ["food24", "traffic42", "surf25", "4k-coast13", "h264_1080"]
+
+[[case]]
+id = "showinfo-plain"  # showinfo n/pts/pts_time lines
+row = 2
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"select='not(mod(n\\,10))',showinfo\" -f null -"
+check = ["log:Parsed_showinfo_1"]
+tol = { time = 0.002, ignore_keys = ["pos", "checksum", "plane_checksum", "mean", "stdev", "iskey", "type", "fmt", "sar", "s", "duration", "duration_time", "i", "cl", "color_range", "color_space", "color_primaries", "color_transfer", "color_trc", "crop"] }
+
+[[case]]
+id = "blackdetect"  # verbatim
+row = 2
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"scale=320:-2,blackdetect=d=0:pix_th=0.1\" -f null -"
+check = ["log:blackdetect"]
+tol = { time = 0.002 }
+clips = ["coast_black_tail", "4k-coast13", "food24"]
+
+[[case]]
+id = "scdet-blackdetect"  # verbatim
+row = 2
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"scale=480:-2,scdet=threshold=8,blackdetect=d=0.02:pix_th=0.1\" -f null -"
+check = ["log:scdet", "log:blackdetect"]
+tol = { time = 0.002, rel = 0.05 }
+clips = ["food24", "traffic42", "surf25", "4k-coast13", "h264_1080"]
+
+[[case]]
+id = "glitch-trio"  # verbatim
+row = 2
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"scale=480:-2,scdet=threshold=8,freezedetect=n=-50dB:d=0.2,blackdetect=d=0.02:pix_th=0.15\" -f null -"
+check = ["log:scdet", "log:freezedetect", "log:blackdetect"]
+tol = { time = 0.002, rel = 0.05 }
+clips = ["freeze_h264", "coast_black_tail", "food24", "traffic42"]
+
+[[case]]
+id = "signalstats-yavg"  # verbatim
+row = 2
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"scale=160:90,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=y.txt\" -f null -"
+check = ["files"]
+tol = { rel = 0.01, time = 0.002 }
+
+# ------------------------------------------------------------------ 5 measure audio
+
+[[case]]
+id = "volumedetect"  # verbatim
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af volumedetect -f null -"
+check = ["log:Parsed_volumedetect_0"]
+clips = ["food24", "iceland", "flamingos", "traffic42", "h264_1080", "audio_wav"]
+tol = { rel = 0.002, ignore_keys = [] }
+
+[[case]]
+id = "silencedetect"  # verbatim
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af silencedetect=n=-50dB:d=0.3 -f null -"
+check = ["log:silencedetect"]
+clips = ["iceland", "food24", "flamingos", "traffic42", "audio_wav"]
+tol = { time = 0.002 }
+
+[[case]]
+id = "volume-silence"  # verbatim
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"volumedetect,silencedetect=n=-35dB:d=0.3\" -f null -"
+check = ["log:Parsed_volumedetect_0", "log:silencedetect"]
+clips = ["food24", "iceland", "flamingos", "traffic42"]
+tol = { time = 0.002, rel = 0.002 }
+
+[[case]]
+id = "astats-rms-file"  # verbatim
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"asetnsamples=n=2400:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+check = ["files"]
+clips = ["food24", "iceland", "flamingos"]
+tol = { rel = 0.001, time = 0.001 }
+
+[[case]]
+id = "ebur128"
+row = 5
+cmd = "ffmpeg -hide_banner -nostats -vn -i {in} -af ebur128 -f null -"
+check = ["log:Parsed_ebur128_0"]
+clips = ["food24", "iceland", "flamingos", "audio_wav", "audio_f32", "h264_1080"]
+# The running LRA follows FFmpeg's histogram rules, not matched yet (the final value is).
+tol = { rel = 0.0001, abs = 0.05, time = 0.000001, floor = -100 }
+# The Opus clips decode about 1e-4 apart (FFmpeg's own decoder vs libopus): one display step of 0.1.
+tol_clip = { food24 = { abs = 0.11 }, iceland = { abs = 0.11 }, flamingos = { abs = 0.11 } }
+
+[[case]]
+id = "astats-log"  # the level summary agents read
+row = 5
+cmd = "ffmpeg -hide_banner -nostats -vn -i {in} -af astats -f null -"
+check = ["log:Parsed_astats_0"]
+clips = ["food24", "audio_wav", "audio_f32", "h264_1080", "iceland"]
+tol = { rel = 0.000001, abs = 0.0000011 }
+# Lossy sources: the decoders differ by about 1e-7, which moves the last printed digit and the
+# smallest non-zero sample (Dynamic range); exact on the WAV clips.
+tol_clip = { food24 = { rel = 0.0005, ignore_keys = ["range"] }, h264_1080 = { rel = 0.0005, ignore_keys = ["range"] }, iceland = { rel = 0.0005, ignore_keys = ["range"] } }
+
+[[case]]
+id = "astats-frames-file"  # astats per decoded frame (frame sizes and pts as FFmpeg's), every key
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"astats=metadata=1:reset=1,ametadata=print:file=stats.txt\" -f null -"
+check = ["files"]
+# Every key: bit depth and dynamic range read the decoder's last bits, so lossless sources only
+# (the RMS rows below cover the Opus clips).
+clips = ["audio_wav", "audio_f32"]
+tol = { rel = 0.000001, abs = 0.0000011, time = 0.000001 }
+
+[[case]]
+id = "astats-rms-4800"  # verbatim, n=4800
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"asetnsamples=n=4800:p=0,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=rms.txt\" -f null -"
+check = ["files"]
+clips = ["food24", "audio_wav"]
+tol = { rel = 0.001, time = 0.000001 }
+
+[[case]]
+id = "ebur128-momentary-file"  # verbatim
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"ebur128=metadata=1,ametadata=print:key=lavfi.r128.M:file=loud.txt\" -f null -"
+check = ["files"]
+clips = ["food24", "h264_1080", "audio_wav"]
+tol = { rel = 0.002, time = 0.000001, floor = -100 }
+
+[[case]]
+id = "ebur128-peak"  # true peak
+row = 5
+cmd = "ffmpeg -hide_banner -nostats -vn -i {in} -af ebur128=peak=true -f null -"
+check = ["log:Parsed_ebur128_0"]
+clips = ["food24", "iceland", "flamingos", "audio_wav", "audio_f32", "h264_1080"]
+tol = { rel = 0.0001, abs = 0.05, time = 0.000001, floor = -100 }
+# The Opus clips decode about 1e-4 apart (FFmpeg's own decoder vs libopus): one display step of 0.1.
+tol_clip = { food24 = { abs = 0.11 }, iceland = { abs = 0.11 }, flamingos = { abs = 0.11 } }
+
+[[case]]
+id = "ebur128-44k"  # a 44.1 kHz stream: FFmpeg resamples it to 48 kHz for the meter
+row = 5
+cmd = "ffmpeg -hide_banner -nostats -vn -i {in} -af \"aresample=44100,ebur128=peak=sample\" -f null -"
+check = ["log:Parsed_ebur128_1"]
+clips = ["audio_wav", "audio_f32", "food24"]
+tol = { rel = 0.0001, abs = 0.05, time = 0.000001, floor = -100 }
+tol_clip = { food24 = { abs = 0.11 } }
+
+[[case]]
+id = "silence-voiceband"  # verbatim
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af \"highpass=f=300,lowpass=f=3400,silencedetect=n=-45dB:d=0.3\" -f null -"
+check = ["log:silencedetect"]
+clips = ["iceland", "food24", "audio_wav"]
+tol = { time = 0.002 }
+
+[[case]]
+id = "volumedetect-ss"  # verbatim (time inside the excerpt)
+row = 5
+cmd = "ffmpeg -hide_banner -vn -ss 2 -i {in} -af volumedetect -f null -"
+check = ["log:Parsed_volumedetect_0"]
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { rel = 0.002 }
+
+[[case]]
+id = "silencedetect-mono"
+row = 5
+cmd = "ffmpeg -hide_banner -vn -i {in} -af silencedetect=n=-30dB:d=0.2:m=1 -f null -"
+check = ["log:silencedetect"]
+clips = ["iceland", "food24", "audio_wav"]
+tol = { time = 0.002 }
+
+[[case]]
+id = "loudnorm-measure-json"  # pass one of two-pass loudnorm: the JSON agents parse
+row = 5
+cmd = "ffmpeg -hide_banner -nostats -i {in} -af loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json -f null -"
+check = ["json:stderr"]
+clips = ["food24", "h264_1080", "audio_wav", "audio_f32"]
+tol = { rel = 0.002, abs = 0.011 }
+
+[[case]]
+id = "waveform-png"
+row = 5
+cmd = "ffmpeg -v error -y -i {in} -filter_complex showwavespic=s=640x240 -frames:v 1 wave.png"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { psnr = 99 }
+
+[[case]]
+id = "waveform-split"
+row = 5
+cmd = "ffmpeg -v error -y -i {in} -filter_complex \"showwavespic=s=1024x200:split_channels=1:colors=white\" -frames:v 1 wave.png"
+clips = ["food24", "audio_wav"]
+tol = { psnr = 99 }
+
+[[case]]
+id = "waveform-log-peak"
+row = 5
+cmd = "ffmpeg -v error -y -i {in} -filter_complex \"showwavespic=s=800x200:scale=log:filter=peak:colors=0x3399ff|0xff9933\" -frames:v 1 wave.png"
+clips = ["food24", "audio_wav"]
+tol = { psnr = 99 }
+
+# ------------------------------------------------------------------ 4 audio for STT
+
+[[case]]
+id = "stt-wav-16k-mono"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -ar 16000 -ac 1 o.wav"
+clips = ["food24", "iceland", "h264_1080", "audio_wav"]
+tol = { max_err = 0.02, samples = 400 }
+
+[[case]]
+id = "stt-wav-pcm"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -c:a pcm_s16le voice.wav"
+clips = ["food24", "iceland", "h264_1080"]
+tol = { max_err = 0.002, samples = 400 }
+
+[[case]]
+id = "stt-af-aresample"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -af aresample=16000 -ac 1 o.wav"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "stt-trim-16k"
+row = 4
+cmd = "ffmpeg -v error -y -ss 1 -t 3 -i {in} -vn -ar 16000 -ac 1 o.wav"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { max_err = 0.002, samples = 16 }
+
+[[case]]
+id = "stt-22k-mono"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -ar 22050 -ac 1 o.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "stt-8k-pcm"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -ac 1 -ar 8000 -c:a pcm_s16le o.wav"
+clips = ["food24", "h264_1080"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "stt-mono-48k"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -ac 1 mono.wav"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "stt-voiceband-16k"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"highpass=f=200,lowpass=f=3000\" -ar 16000 -ac 1 o.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "stt-f32-16k"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -ar 16000 -ac 1 -c:a pcm_f32le o.wav"
+clips = ["food24", "h264_1080"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "stt-sample-fmt-s16"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -ar 16000 -ac 1 -sample_fmt s16 o.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "stt-flac-16k"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -ar 16000 -ac 1 -c:a flac o.flac"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "extract-flac"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -c:a flac voice.flac"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "extract-opus"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -c:a libopus -b:a 64k voice.opus"
+clips = ["food24", "audio_wav"]
+# Two libopus builds (FFmpeg's, Retina's) encode alike but not bit for bit: about 19 dB apart.
+tol = { snr = 15, samples = 0 }
+
+[[case]]
+id = "extract-aac-m4a"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -c:a aac -b:a 128k voice.m4a"
+clips = ["food24", "audio_wav", "h264_1080"]
+# FFmpeg's AAC encoder and VisualOn's: each about 28 dB from the source at 128k, ~22 dB apart.
+tol = { snr = 15, samples = 0 }
+
+[[case]]
+id = "extract-aac-adts"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -c:a aac -b:a 192k voice.aac"
+clips = ["food24", "audio_wav"]
+tol = { snr = 15, samples = 0 }
+
+[[case]]
+id = "extract-wav-s24"
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -c:a pcm_s24le -ar 48000 voice.wav"
+clips = ["food24", "audio_wav", "audio_f32"]
+tol = { max_err = 0.0000001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+# ------------------------------------------------------------------ 6 edit
+
+[[case]]
+id = "edit-ss-t-x264"  # verbatim
+row = 6
+cmd = "ffmpeg -hide_banner -v error -ss 1 -i {in} -t 2 -c:v libx264 -crf 16 -pix_fmt yuv420p -c:a aac -b:a 192k answer.mp4"
+tol = { psnr = 34, max_err = 0.5, samples = 4096 }
+
+[[case]]
+id = "edit-trim-frames"  # verbatim
+row = 6
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vf \"trim=start_frame=30:end_frame=90,setpts=PTS-STARTPTS\" -an -c:v libx264 -crf 16 -pix_fmt yuv420p answer.mp4"
+tol = { psnr = 34 }
+
+[[case]]
+id = "edit-trim-atrim"  # verbatim
+row = 6
+cmd = "ffmpeg -hide_banner -v error -i {in} -vf \"trim=start=1.0:end=2.0,setpts=PTS-STARTPTS\" -af \"atrim=start=1:end=2,asetpts=PTS-STARTPTS\" -c:v libx264 -crf 16 -pix_fmt yuv420p -c:a aac -b:a 192k -y answer.mp4"
+clips = ["food24", "iceland", "h264_1080"]
+tol = { psnr = 34, max_err = 0.5, samples = 4096 }
+
+[[case]]
+id = "edit-copy-remux"
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -c copy oremux.mp4"
+clips = ["h264_1080", "hevc_1080"]
+tol = { psnr = 60, max_err = 0.0 }
+
+[[case]]
+id = "edit-copy-cut"  # common agent shape
+row = 6
+cmd = "ffmpeg -v error -y -ss 1 -i {in} -t 3 -c copy cut.mp4"
+clips = ["h264_1080"]
+check = ["files", "codecs"]
+tol = { psnr = 60, frames = 2, samples = 4096, max_err = 1.0 }
+
+[[case]]
+id = "edit-concat-demuxer"
+row = 6
+setup = "ffmpeg -v error -y -i {in} -t 2 -c:v libx264 -c:a aac a.mp4"
+files = { "list.txt" = "file 'a.mp4'\nfile 'a.mp4'\n" }
+cmd = "ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy ocat.mp4"
+clips = ["h264_1080"]
+check = ["files", "codecs"]
+tol = { psnr = 60, samples = 4096, max_err = 0.1, frames = 1 }
+
+[[case]]
+id = "edit-strip-audio"
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -c copy -an omute.mp4"
+clips = ["h264_1080"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "edit-ss-t-preset-medium"  # verbatim
+row = 6
+cmd = "ffmpeg -hide_banner -v error -ss 1.0 -i {in} -t 1.0 -c:v libx264 -crf 16 -preset medium -pix_fmt yuv420p -c:a aac -b:a 192k -y answer.mp4"
+clips = ["food24", "h264_1080", "iceland"]
+tol = { psnr = 34, max_err = 0.5, samples = 4096 }
+
+[[case]]
+id = "edit-trim-frames-atrim"  # verbatim (frame range plus the matching sound)
+row = 6
+cmd = "ffmpeg -hide_banner -v error -y -i {in} -vf \"trim=start_frame=24:end_frame=96,setpts=PTS-STARTPTS\" -af \"atrim=start=1.0:end=4.0,asetpts=PTS-STARTPTS\" -c:v libx264 -crf 16 -pix_fmt yuv420p -c:a aac -b:a 192k answer.mp4"
+clips = ["food24", "h264_1080"]
+tol = { psnr = 34, max_err = 0.5, samples = 4096 }
+
+[[case]]
+id = "edit-ss-to-copy"  # common agent shape: input -ss/-to with stream copy
+row = 6
+cmd = "ffmpeg -v error -y -ss 1 -to 4 -i {in} -c copy cut2.mp4"
+clips = ["h264_1080"]
+check = ["files", "codecs"]
+tol = { psnr = 60, frames = 2, samples = 4096, max_err = 1.0 }
+
+[[case]]
+id = "edit-output-ss-t-video"  # output -ss + -t, video only, re-encoded to MP4 (frame count and timeline)
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -ss 1.5 -t 1 -an -c:v libx264 -crf 20 out.mp4"
+clips = ["food24", "h264_1080", "hevc_1080"]
+tol = { psnr = 32, frames = 0 }
+
+[[case]]
+id = "edit-output-ss-start"  # output -ss to MP4: the file starts at 0, not at the -ss time
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -ss 2.04 -t 2 out.mp4"
+clips = ["food24", "flamingos", "traffic42"]
+tol = { psnr = 32, frames = 1, samples = 4096, max_err = 0.5, start = 0.0005 }
+
+[[case]]
+id = "edit-output-ss-start-copyts"  # output -ss with -copyts: FFmpeg still subtracts the output start
+row = 6
+cmd = "ffmpeg -v error -y -copyts -i {in} -ss 1.04 -t 1 -an -c:v libx264 -crf 20 out.mp4"
+clips = ["food24", "h264_1080"]
+tol = { psnr = 32, frames = 1, start = 0.0005 }
+
+[[case]]
+id = "edit-output-ss-t"  # output-side seek (decode then cut)
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -ss 1 -t 2 -c:v libx264 -crf 20 -c:a aac out.mp4"
+clips = ["food24", "h264_1080"]
+tol = { psnr = 32, max_err = 0.5, samples = 4096, frames = 1 }
+
+# Seek paths against FFmpeg's frame choice. The setup makes two lossless clips where frame n is
+# grey 4n (one frame off fails the PSNR): seek.webm with an Opus track that starts 7 ms before
+# the video, and a video-only seekv.webm that starts at 7 ms. Times sit just after or before a
+# frame start, where a wrong start_time, an input duration not counted from the first frame,
+# or an output limit not on the encoder's ticks picks a different frame.
+
+[[case]]
+id = "seek-in-ss-t-opus-start"  # input -ss just after a frame in a file whose Opus track starts 7 ms before the video (FFmpeg's start_time is the earliest track)
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -ss 1.670 -t 0.846 -i seek.webm -an -c:v libx264 -qp 0 -pix_fmt yuv420p o.mp4"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "seek-in-ss-to-first-frame"  # input -to: the duration counts from the first frame kept, not up to -to
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -ss 1.670 -to 2.505 -i seek.webm -an -c:v libx264 -qp 0 -pix_fmt yuv420p o.mkv"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "seek-in-ss-t-video-only"  # input -ss/-t on a video-only file that starts at 7 ms
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -ss 1.643 -t 0.846 -i seekv.webm -an -c:v libx264 -qp 0 -pix_fmt yuv420p o.mp4"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "seek-out-ss-t-mkv"  # output -ss/-t to Matroska: the encoder stops at -t on its 1/rate ticks
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -i seek.webm -ss 1.677 -t 0.846 -an -c:v libx264 -qp 0 -pix_fmt yuv420p o.mkv"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "seek-out-ss-to-mp4"  # output -ss/-to: the recording time is -to minus -ss, on the encoder's ticks
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -i seek.webm -ss 1.643 -to 2.477 -an -c:v libx264 -qp 0 -pix_fmt yuv420p o.mp4"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "seek-in-ss-out-t-png"  # input -ss, output -t to an image sequence (CFR: the first frame repeats into tick 0)
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -ss 1.650 -i seek.webm -t 0.846 -an f%03d.png"
+clips = ["food24"]
+tol = { psnr = 45 }  # PNG: FFmpeg and Retina round YUV->RGB 1 level apart (48 dB); a frame off is about 35 dB
+
+[[case]]
+id = "seek-copyts-in-ss-to-png"  # input -ss with -copyts, output -to on the absolute timeline, image sequence
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -ss 1.660 -copyts -i seek.webm -to 2.494 -an f%03d.png"
+clips = ["food24"]
+tol = { psnr = 45 }  # PNG: FFmpeg and Retina round YUV->RGB 1 level apart (48 dB); a frame off is about 35 dB
+
+[[case]]
+id = "seek-copyts-out-ss-to"  # -copyts with output -ss/-to (absolute times)
+row = 6
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -y -copyts -i seekv.webm -ss 1.650 -to 2.484 -an -c:v libx264 -qp 0 -pix_fmt yuv420p o.mp4"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "metadata-print-stdout"  # file=- is standard output (an agent's scdet/signalstats pipe)
+row = 2
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -i seek.webm -vf \"signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-\" -f null -"
+clips = ["food24"]
+check = ["stdout"]
+
+[[case]]
+id = "ametadata-print-stdout"  # file=- is standard output, audio
+row = 5
+setup = "ffmpeg -v error -y -f lavfi -i \"color=black:s=64x64:r=24000/1001:d=3,format=gray,geq=lum='N*4',format=yuv420p\" -f lavfi -i sine=f=440:r=48000:d=3 -map 0:v -map 1:a -t 2.6 -c:v libvpx-vp9 -lossless 1 -c:a libopus seek.webm -map 0:v -t 2.6 -c:v libvpx-vp9 -lossless 1 -output_ts_offset 0.007 seekv.webm"
+cmd = "ffmpeg -v error -i seek.webm -vn -af \"astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.Peak_level:file=-\" -f null -"
+clips = ["food24"]
+check = ["stdout"]
+tol = { rel = 0.0001 }
+
+[[case]]
+id = "edit-concat-reencode"  # concat demuxer, re-encoded
+row = 6
+setup = "ffmpeg -v error -y -i {in} -t 2 -c:v libx264 -c:a aac a.mp4"
+files = { "list.txt" = "file 'a.mp4'\nfile 'a.mp4'\n" }
+cmd = "ffmpeg -v error -y -f concat -safe 0 -i list.txt -c:v libx264 -crf 20 -c:a aac ocat.mp4"
+clips = ["h264_1080", "food24"]
+tol = { psnr = 32, samples = 4096, max_err = 1.0, frames = 1 }
+
+[[case]]
+id = "edit-map-copy"  # explicit maps with stream copy
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -map 0:v:0 -map 0:a:0 -c copy mapped.mp4"
+clips = ["h264_1080", "hevc_1080"]
+tol = { psnr = 60, max_err = 0.0 }
+
+[[case]]
+id = "edit-replace-audio-shortest"  # picture of one file, sound of another, the shorter wins
+row = 6
+setup = "ffmpeg -v error -y -i {in} -t 3 -vn -c:a pcm_s16le voice.wav"
+cmd = "ffmpeg -v error -y -i {in} -i voice.wav -map 0:v:0 -map 1:a:0 -c:v libx264 -crf 20 -c:a aac -shortest dub.mp4"
+clips = ["h264_1080", "food24"]
+tol = { psnr = 32, max_err = 0.5, samples = 4096, frames = 2 }
+
+[[case]]
+id = "edit-metadata-title"  # retitle while re-encoding
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -t 2 -metadata title=Demo -metadata comment=retina -c:v libx264 -crf 20 -c:a aac titled.mp4"
+clips = ["h264_1080"]
+tol = { psnr = 32, max_err = 0.5, samples = 4096 }
+
+# ------------------------------------------------------------------ 7 aspect
+
+[[case]]
+id = "aspect-pad-vertical"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=1080:-2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black\" -an -frames:v 30 -c:v libx264 -crf 18 v.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "aspect-crop-square"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"crop=ih:ih,scale=720:720\" -an -frames:v 30 -c:v libx264 -crf 18 sq.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "aspect-resize-copy-audio"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf scale=320:-2 -c:a copy osmall.mp4"
+clips = ["h264_1080"]
+tol = { psnr = 32, max_err = 0.0 }
+
+[[case]]
+id = "geom-letterbox"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1\" -an -frames:v 30 -c:v libx264 -crf 18 lb.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-pad-border-white"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,pad=iw+40:ih+40:20:20:color=white\" -an -frames:v 30 -c:v libx264 -crf 18 border.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-pad-square-max"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,pad='max(iw,ih)':'max(iw,ih)':(ow-iw)/2:(oh-ih)/2\" -an -frames:v 30 -c:v libx264 -crf 18 sqpad.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-transpose-clock"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,transpose=1\" -an -frames:v 30 -c:v libx264 -crf 18 tclock.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-transpose-cclock-png"  # transpose is exact; scale to 480 px alone is 39.7 dB on train12
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=480:-2,transpose=cclock\" -frames:v 1 tcc.png"
+tol = { psnr = 34 }
+
+[[case]]
+id = "geom-hflip-vflip"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,hflip,vflip\" -an -frames:v 30 -c:v libx264 -crf 18 flip.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-rotate-90"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,rotate=PI/2:ow=ih:oh=iw\" -an -frames:v 30 -c:v libx264 -crf 18 rot90.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-rotate-15deg"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,rotate=15*PI/180\" -an -frames:v 30 -c:v libx264 -crf 18 rot15.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-rotate-rotw"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=480:-2,rotate=0.3:ow='rotw(0.3)':oh='roth(0.3)':c=white\" -an -frames:v 30 -c:v libx264 -crf 18 rotw.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-scale-lanczos"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf scale=640:-2:flags=lanczos -an -frames:v 30 -c:v libx264 -crf 18 lz.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-setdar"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:360,setdar=16/9\" -an -frames:v 30 -c:v libx264 -crf 18 dar.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "geom-thumb-fit-pad-png"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:-1:-1:color=black\" -frames:v 1 thumb.png"
+tol = { psnr = 40 }
+
+# ------------------------------------------------------------------ 8 overlay
+
+[[case]]
+id = "overlay-drawtext"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -vf \"drawtext=text=QA:x=w-tw-12:y=h-th-12:fontsize=48:fontcolor=white\" -an -frames:v 30 -c:v libx264 -crf 18 oburn.mp4"
+tol = { psnr = 26 }
+
+[[case]]
+id = "overlay-drawbox"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -vf drawbox=10:10:100:100:red -an -frames:v 30 -c:v libx264 -crf 18 box.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-video-pip"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[1:v]scale=640:-2[v];[0:v][v]overlay=W-w-20:20\" -an -frames:v 30 -c:v libx264 -crf 18 oov.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-logo-png-alpha"
+row = 8
+setup = "ffmpeg -v error -y -f lavfi -i color=c=red@0.6:s=240x120:d=0.04,format=rgba -vf drawbox=20:20:80:80:white@0.9:t=fill -frames:v 1 logo.png"
+cmd = "ffmpeg -v error -y -i {in} -i logo.png -filter_complex \"overlay=W-w-10:10\" -an -frames:v 30 -c:v libx264 -crf 18 wm.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-logo-scaled-center"
+row = 8
+setup = "ffmpeg -v error -y -f lavfi -i color=c=red@0.6:s=240x120:d=0.04,format=rgba -vf drawbox=20:20:80:80:white@0.9:t=fill -frames:v 1 logo.png"
+cmd = "ffmpeg -v error -y -i {in} -i logo.png -filter_complex \"[1:v]scale=iw*2:-1[l];[0:v][l]overlay=(W-w)/2:(H-h)/2\" -an -frames:v 30 -c:v libx264 -crf 18 wmc.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-pip-enable-between"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[1:v]scale=320:-2[v];[0:v][v]overlay=10:10:enable='between(t,1,3)'\" -an -c:v libx264 -crf 18 pipen.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-pip-shortest"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[1:v]trim=0:2,setpts=PTS-STARTPTS,scale=320:-2[v];[0:v][v]overlay=main_w-overlay_w-10:main_h-overlay_h-10:shortest=1\" -an -c:v libx264 -crf 18 pipsh.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-pip-eof-pass"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[1:v]trim=0:2,setpts=PTS-STARTPTS,scale=320:-2[v];[0:v][v]overlay=10:10:eof_action=pass\" -an -c:v libx264 -crf 18 pippass.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-moving-x"
+row = 8
+setup = "ffmpeg -v error -y -f lavfi -i color=c=red@0.6:s=240x120:d=0.04,format=rgba -vf drawbox=20:20:80:80:white@0.9:t=fill -frames:v 1 logo.png"
+cmd = "ffmpeg -v error -y -i {in} -i logo.png -filter_complex \"[0:v][1:v]overlay=x='t*200':y=40\" -an -frames:v 30 -c:v libx264 -crf 18 mv.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-color-canvas"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -filter_complex \"color=c=black:s=1280x720:d=2[bg];[0:v]scale=640:-2[v];[bg][v]overlay=(W-w)/2:(H-h)/2:shortest=1\" -an -c:v libx264 -crf 18 canvas.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-drawbox-band"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -vf \"drawbox=x=0:y=ih-80:w=iw:h=80:color=black@0.5:t=fill\" -an -frames:v 30 -c:v libx264 -crf 18 band.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-drawbox-enable"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -vf \"drawbox=x=40:y=40:w=200:h=120:color=yellow:t=6:enable='between(t,1,2)'\" -an -c:v libx264 -crf 18 boxen.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "overlay-drawtext-box-center"
+row = 8
+cmd = "ffmpeg -v error -y -i {in} -vf \"drawtext=text='Hello World':fontsize=40:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=8:x=(w-text_w)/2:y=h-th-40\" -an -frames:v 30 -c:v libx264 -crf 18 dtbox.mp4"
+tol = { psnr = 26 }
+
+[[case]]
+id = "overlay-drawtext-textfile"
+row = 8
+files = { "label.txt" = "Chapter 1: the coast\n" }
+cmd = "ffmpeg -v error -y -i {in} -vf \"drawtext=textfile=label.txt:fontsize=32:fontcolor=yellow:x=20:y=20\" -an -frames:v 30 -c:v libx264 -crf 18 dtfile.mp4"
+tol = { psnr = 26 }
+
+[[case]]
+id = "overlay-subtitles-srt"
+row = 8
+files = { "sub.srt" = "1\n00:00:00,500 --> 00:00:02,000\nHello from the subtitles\n\n2\n00:00:02,500 --> 00:00:04,000\nSecond line here\nand a third one\n" }
+cmd = "ffmpeg -v error -y -i {in} -vf subtitles=sub.srt -an -t 4 -c:v libx264 -crf 18 subs.mp4"
+tol = { psnr = 26 }
+
+[[case]]
+id = "overlay-subtitles-force-style"
+row = 8
+files = { "sub.srt" = "1\n00:00:00,500 --> 00:00:02,000\nHello from the subtitles\n\n2\n00:00:02,500 --> 00:00:04,000\nSecond line here\nand a third one\n" }
+cmd = "ffmpeg -v error -y -i {in} -vf \"subtitles=sub.srt:force_style='FontSize=24,Outline=2'\" -an -t 4 -c:v libx264 -crf 18 subfs.mp4"
+tol = { psnr = 26 }
+
+[[case]]
+id = "overlay-ass"
+row = 8
+files = { "sub.ass" = "[Script Info]\nScriptType: v4.00+\nPlayResX: 384\nPlayResY: 288\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.50,0:00:03.00,Default,,0,0,0,,Burned {\\i1}ASS{\\i0} caption\n" }
+cmd = "ffmpeg -v error -y -i {in} -vf ass=sub.ass -an -t 3 -c:v libx264 -crf 18 ass.mp4"
+tol = { psnr = 26 }
+
+# ------------------------------------------------------------------ 9 encode a render
+
+[[case]]
+id = "encode-png-seq"  # HyperFrames-style render
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 30 f_%04d.png"
+cmd = "ffmpeg -v error -y -framerate 30 -i f_%04d.png -c:v libx264 -pix_fmt yuv420p seq.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-png-seq-crf"
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 30 f_%04d.png"
+cmd = "ffmpeg -v error -y -framerate 30 -i f_%04d.png -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p -movflags +faststart seq.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-jpg-seq-start-number"  # numbered JPEGs that start at 5
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 30 -start_number 5 -q:v 3 f_%04d.jpg"
+cmd = "ffmpeg -v error -y -framerate 24 -start_number 5 -i f_%04d.jpg -c:v libx264 -pix_fmt yuv420p seq.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-glob"  # -pattern_type glob
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 30 f_%04d.png"
+cmd = "ffmpeg -v error -y -framerate 30 -pattern_type glob -i f_*.png -c:v libx264 -pix_fmt yuv420p g.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-image2pipe-mjpeg"  # HyperFrames' JPEG frames on a pipe (here a file of them)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 30 -c:v mjpeg -q:v 3 -f image2pipe frames.mjpeg"
+cmd = "ffmpeg -v error -y -f image2pipe -vcodec mjpeg -framerate 30 -i frames.mjpeg -c:v libx264 -crf 18 -pix_fmt yuv420p pipe.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-rawvideo-rgba"  # raw RGBA frames of a known size (HyperFrames' raw mode)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:360 -frames:v 30 -pix_fmt rgba -f rawvideo frames.rgba"
+cmd = "ffmpeg -v error -y -f rawvideo -pix_fmt rgba -s 640x360 -framerate 30 -i frames.rgba -c:v libx264 -crf 18 -pix_fmt yuv420p raw.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-hyperframes-render"  # HyperFrames' render step, its argv as it builds it
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 30 -c:v mjpeg -q:v 3 -f image2pipe frames.mjpeg"
+cmd = "ffmpeg -f image2pipe -vcodec mjpeg -framerate 30 -i frames.mjpeg -r 30 -c:v libx264 -preset medium -threads 4 -crf 18 -bf 0 -x264-params aq-mode=3:aq-strength=0.8:deblock=1,1:colorprim=bt709:transfer=bt709:colormatrix=bt709 -colorspace:v bt709 -color_primaries:v bt709 -color_trc:v bt709 -color_range tv -vf scale=in_color_matrix=bt601:in_range=pc:flags=neighbor+accurate_rnd,format=gbrp,scale=out_color_matrix=bt709:out_range=tv:flags=neighbor,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv -video_track_timescale 90000 -pix_fmt yuv420p -avoid_negative_ts make_zero -metadata hyperframes_renderer=hyperframes -metadata hyperframes_version=0.0 -movflags +use_metadata_tags -v error -y render.mp4"
+tol = { psnr = 32 }
+
+[[case]]
+id = "encode-bitrate-capped"  # a bit rate with a cap (streaming renders)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 60 f_%04d.png"
+cmd = "ffmpeg -v error -y -framerate 30 -i f_%04d.png -c:v libx264 -b:v 1500k -maxrate 1500k -bufsize 3000k -pix_fmt yuv420p br.mp4"
+tol = { psnr = 28 }
+
+[[case]]
+id = "encode-gop-profile-faststart"  # key frame interval, profile, fast start
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 60 f_%04d.png"
+cmd = "ffmpeg -v error -y -framerate 30 -i f_%04d.png -c:v libx264 -preset fast -crf 20 -g 30 -profile:v high -pix_fmt yuv420p -movflags +faststart gop.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-seq-webm"  # a render to WebM/VP9
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 30 f_%04d.png"
+cmd = "ffmpeg -v error -y -framerate 30 -i f_%04d.png -c:v libvpx-vp9 -crf 32 -b:v 0 -deadline realtime -cpu-used 8 seq.webm"
+tol = { psnr = 30 }
+
+[[case]]
+id = "encode-seq-with-audio"  # frames plus a soundtrack, cut to the shorter
+row = 9
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 60 f_%04d.png"
+cmd = "ffmpeg -v error -y -framerate 30 -i f_%04d.png -i {in} -map 0:v -map 1:a -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest av.mp4"
+clips = ["food24", "h264_1080"]
+tol = { psnr = 30, max_err = 0.5, samples = 4096 }
+
+# ------------------------------------------------------------------ 10 compose
+
+[[case]]
+id = "compose-hstack"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360[a];[1:v]scale=640:360[b];[a][b]hstack\" -an -frames:v 30 -c:v libx264 -crf 18 pair.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-concat-filter"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,setsar=1[a];[1:v]scale=640:360,setsar=1[b];[a][b]concat=n=2:v=1:a=0\" -an -c:v libx264 -crf 18 cat.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-vstack"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360[a];[1:v]scale=640:360[b];[a][b]vstack\" -an -frames:v 30 -c:v libx264 -crf 18 vs.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-hstack-3"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -filter_complex \"[0:v]scale=320:180,split=3[a][b][c];[b]hflip[b2];[c]vflip[c2];[a][b2][c2]hstack=inputs=3\" -an -frames:v 30 -c:v libx264 -crf 18 hs3.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-xstack-2x2"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=480:270,split[a][b];[1:v]scale=480:270,split[c][d];[a][b][c][d]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0\" -an -frames:v 30 -c:v libx264 -crf 18 xs.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-xstack-grid"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=480:270,split[a][b];[1:v]scale=480:270,split[c][d];[a][b][c][d]xstack=inputs=4:grid=2x2\" -an -frames:v 30 -c:v libx264 -crf 18 xg.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-hstack-png"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=320:-2[a];[1:v]hflip,scale=320:-2[b];[a][b]hstack\" -frames:v 1 pair.png"
+tol = { psnr = 40 }
+
+[[case]]
+id = "compose-concat-av"
+row = 10
+clips = ["food24", "h264_1080"]
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,setsar=1[v0];[1:v]scale=640:360,setsar=1[v1];[v0][0:a][v1][1:a]concat=n=2:v=1:a=1[v][a]\" -map \"[v]\" -map \"[a]\" -c:v libx264 -crf 18 -c:a aac cav.mp4"
+tol = { psnr = 30, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "compose-loop-still"
+row = 10
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 1 still.png"
+cmd = "ffmpeg -v error -y -loop 1 -i still.png -t 3 -c:v libx264 -pix_fmt yuv420p slide.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-loop-still-framerate"
+row = 10
+setup = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -frames:v 1 still.png"
+cmd = "ffmpeg -v error -y -loop 1 -framerate 30 -i still.png -t 2 -vf \"scale=640:-2,format=yuv420p\" -c:v libx264 -crf 20 slide30.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-lavfi-color"
+row = 10
+cmd = "ffmpeg -v error -y -f lavfi -i color=c=blue:s=640x360:d=2 -c:v libx264 -pix_fmt yuv420p blue.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-color-title-concat"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -filter_complex \"color=c=black:s=640x360:d=1:r=30[c];[0:v]scale=640:360,fps=30,setsar=1[v];[c][v]concat=n=2:v=1:a=0\" -an -c:v libx264 -crf 18 title.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "compose-loop-filter"
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,loop=loop=2:size=15:start=0\" -an -frames:v 90 -c:v libx264 -crf 18 lp.mp4"
+tol = { psnr = 30 }
+
+# ------------------------------------------------------------------ 11 transitions / pace
+
+[[case]]
+id = "pace-speed2"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf setpts=PTS/2 -af atempo=2 ofast.mp4"
+clips = ["food24", "h264_1080"]
+tol = { psnr = 32, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "pace-fade"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"fade=t=in:st=0:d=1,fade=t=out:st=4:d=1\" -an -c:v libx264 -crf 18 fade.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-xfade"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,fps=30,format=yuv420p[a];[1:v]scale=640:360,fps=30,format=yuv420p[b];[a][b]xfade=transition=fade:duration=1:offset=2\" -an -c:v libx264 -crf 18 xf.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-fade-frames"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,fade=in:0:30\" -an -frames:v 45 -c:v libx264 -crf 18 ff.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-fade-white-out"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,fade=t=out:st=1:d=1:color=white\" -an -t 2.5 -c:v libx264 -crf 18 fw.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-xfade-wipeleft"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,fps=30,format=yuv420p[a];[1:v]hflip,scale=640:360,fps=30,format=yuv420p[b];[a][b]xfade=transition=wipeleft:duration=1:offset=1\" -an -t 3 -c:v libx264 -crf 18 xwl.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-xfade-slideleft"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,fps=30,format=yuv420p[a];[1:v]vflip,scale=640:360,fps=30,format=yuv420p[b];[a][b]xfade=transition=slideleft:duration=1:offset=1\" -an -t 3 -c:v libx264 -crf 18 xsl.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-xfade-dissolve"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,fps=30,format=yuv420p[a];[1:v]hflip,scale=640:360,fps=30,format=yuv420p[b];[a][b]xfade=transition=dissolve:duration=1:offset=1\" -an -t 3 -c:v libx264 -crf 18 xds.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-xfade-fadeblack"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,fps=30,format=yuv420p[a];[1:v]hflip,scale=640:360,fps=30,format=yuv420p[b];[a][b]xfade=transition=fadeblack:duration=1:offset=1\" -an -t 3 -c:v libx264 -crf 18 xfb.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-xfade-circleopen"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:v]scale=640:360,fps=30,format=yuv420p[a];[1:v]hflip,scale=640:360,fps=30,format=yuv420p[b];[a][b]xfade=transition=circleopen:duration=1:offset=1\" -an -t 3 -c:v libx264 -crf 18 xco.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-setpts-slow"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,setpts=2*PTS\" -an -t 2 -c:v libx264 -crf 18 slow.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-setpts-fast"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,setpts=0.5*PTS\" -an -c:v libx264 -crf 18 fast.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-fps-15"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"fps=15,scale=640:-2\" -an -c:v libx264 -crf 18 f15.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-output-r"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf scale=640:-2 -r 10 -an -c:v libx264 -crf 18 r10.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-reverse"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"trim=0:2,setpts=PTS-STARTPTS,scale=640:-2,reverse\" -an -c:v libx264 -crf 18 rev.mp4"
+tol = { psnr = 30 }
+
+[[case]]
+id = "pace-tpad-freeze"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vf \"trim=0:1,setpts=PTS-STARTPTS,scale=640:-2,fps=30,tpad=stop_mode=clone:stop_duration=1\" -an -c:v libx264 -crf 18 tpad.mp4"
+tol = { psnr = 30 }
+
+# ------------------------------------------------------------------ 12 normalise / mix audio
+
+[[case]]
+id = "audio-loudnorm"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af loudnorm=I=-16 norm.wav"
+clips = ["food24", "iceland", "audio_wav", "audio_f32"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 }, iceland = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-volume"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af volume=0.5 half.wav"
+clips = ["food24", "iceland", "audio_wav"]
+tol = { max_err = 0.002, samples = 400 }
+
+[[case]]
+id = "audio-amix"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex amix=inputs=2:duration=shortest -vn mix.wav"
+clips = ["food24"]
+tol = { max_err = 0.01, samples = 2048 }
+
+[[case]]
+id = "audio-loudnorm-2pass"  # pass two with the measured values: linear normalisation
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-27.2:measured_TP=-14.4:measured_LRA=5.3:measured_thresh=-37.7:offset=0.7:linear=true:print_format=summary -ar 48000 norm.wav"
+clips = ["food24", "audio_wav", "audio_f32"]
+tol = { max_err = 0.0001, samples = 0 }
+# +11.2 dB of linear gain scales the Opus decoders' 1e-3 difference.
+tol_clip = { food24 = { max_err = 0.005 } }
+
+[[case]]
+id = "audio-loudnorm-2pass-dynamic"  # measured values that do not allow linear: dynamic with them
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-27.2:measured_TP=-8.4:measured_LRA=5.3:measured_thresh=-37.7:offset=0.7:linear=true -ar 48000 norm.wav"
+clips = ["food24", "audio_wav", "audio_f32"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "loudnorm-pass2-json"  # pass two's report
+row = 12
+cmd = "ffmpeg -hide_banner -nostats -i {in} -af loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-27.2:measured_TP=-14.4:measured_LRA=5.3:measured_thresh=-37.7:offset=0.7:linear=true:print_format=json -f null -"
+check = ["json:stderr"]
+clips = ["food24", "audio_wav", "audio_f32"]
+tol = { rel = 0.002, abs = 0.011 }
+
+[[case]]
+id = "audio-loudnorm-music"  # normalise music for a render
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af loudnorm=I=-14:TP=-1:LRA=11 -ar 48000 music.wav"
+clips = ["food24", "h264_1080"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "audio-volume-db"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af volume=-6dB quiet.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-volume-expr"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"volume='if(lt(t,2),0.3,1)':eval=frame\" v.wav"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-amix-weights"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:a][1:a]amix=inputs=2:duration=first:weights='1 0.3'\" -vn mix.wav"
+clips = ["food24"]
+clip2 = "iceland"
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-amix-longest"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[1:a]atrim=end=2[s];[0:a][s]amix=inputs=2:normalize=1\" -vn mix.wav"
+clips = ["food24"]
+clip2 = "iceland"
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-duck"  # music ducked under voice, then mixed
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:a]asplit=2[v][sc];[1:a][sc]sidechaincompress=threshold=0.05:ratio=8:attack=5:release=300[duck];[v][duck]amix=inputs=2:duration=first\" -vn mix.wav"
+clips = ["food24"]
+clip2 = "iceland"
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-amerge"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:a][1:a]amerge=inputs=2,pan=stereo|c0<c0+c2|c1<c1+c3\" -vn m.wav"
+clips = ["food24"]
+clip2 = "iceland"
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-pan-mono"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"pan=mono|c0=0.5*c0+0.5*c1\" mono.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-pan-swap"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"pan=stereo|c0=c1|c1=c0\" swap.wav"
+clips = ["food24"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-adelay"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af adelay=500|500 late.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-adelay-all"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af adelay=delays=250:all=1 late.wav"
+clips = ["food24"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-apad"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af apad=pad_dur=2 padded.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-apad-t"  # endless padding cut by -t
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af apad -t 10 padded.wav"
+clips = ["food24"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-eq-bass"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"bass=g=6,treble=g=-3,equalizer=f=1000:t=q:w=1:g=-4\" eq.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-atrim-asetpts"  # verbatim chain, audio part
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"atrim=start=1:end=3,asetpts=PTS-STARTPTS\" cut.wav"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-mix-voice-music"  # music (48 kHz stereo) with a voice track (44.1 kHz mono): lavfi converts to the first input
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 4 -ac 1 -ar 44100 voice.wav"
+cmd = "ffmpeg -v error -y -i {in} -i voice.wav -filter_complex \"[0:a][1:a]amix=inputs=2:duration=first:weights='0.4 1'\" -vn mix.wav"
+clips = ["audio_wav", "food24"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-mix-voice-first"
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 4 -ac 1 -ar 44100 voice.wav"
+# dropout_transition=0: FFmpeg's own output varies from run to run in the fade after an input
+# ends (its threads hand amix frames in varying sizes), so the row takes the immediate switch.
+cmd = "ffmpeg -v error -y -i voice.wav -i {in} -filter_complex \"[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=0\" -vn mix.wav"
+clips = ["audio_wav", "food24"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-duck-voice"  # music ducked under a 44.1 kHz mono voice, then mixed
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 4 -ac 1 -ar 44100 voice.wav"
+cmd = "ffmpeg -v error -y -i {in} -i voice.wav -filter_complex \"[1:a]asplit=2[sc][v];[0:a][sc]sidechaincompress=threshold=0.03:ratio=10:attack=10:release=400[m];[m][v]amix=inputs=2:duration=first\" -vn duck.wav"
+clips = ["audio_wav", "food24"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-amerge-rates"
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 4 -ac 1 -ar 44100 voice.wav"
+cmd = "ffmpeg -v error -y -i {in} -i voice.wav -filter_complex \"[0:a][1:a]amerge=inputs=2\" -vn m.wav"
+clips = ["audio_wav"]
+tol = { max_err = 0.0001, samples = 0 }
+
+[[case]]
+id = "audio-apad-amix-shortest"  # an endless apad into amix=shortest
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 2 short.wav"
+cmd = "ffmpeg -v error -y -i short.wav -i {in} -filter_complex \"[0:a]apad[a];[a][1:a]amix=inputs=2:duration=shortest\" -vn mix.wav"
+clips = ["audio_wav", "food24"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "audio-pan-lfe"  # LFE followed by a sign in a pan expression
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 3 -af \"pan=5.1|c0=c0|c1=c1|c2=c0|c3=c1|c4=c0|c5=c1\" six.wav"
+cmd = "ffmpeg -v error -y -i six.wav -af \"pan=stereo|c0<FL+0.7*FC+0.5*LFE+0.7*BL|c1<FR+0.7*FC+0.5*LFE-0.2*BR\" down.wav"
+clips = ["audio_wav"]
+tol = { max_err = 0.00004, samples = 0 }
+
+[[case]]
+id = "extract-flac-24bit-source"  # a 24-bit FLAC stays 24-bit
+row = 4
+setup = "ffmpeg -v error -y -i {in} -t 4 -c:a flac -sample_fmt s32 in24.flac"
+cmd = "ffmpeg -v error -y -i in24.flac -af volume=0.5 -c:a flac out.flac"
+clips = ["audio_f32", "food24"]
+tol = { max_err = 0.0000002, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+# ------------------------------------------------------------------ 11 transitions / pace (audio half; family B owns atempo)
+
+[[case]]
+id = "pace-afade"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"afade=t=in:st=0:d=1,afade=t=out:st=4:d=1\" faded.wav"
+clips = ["food24", "audio_wav", "h264_1080"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "pace-afade-curve"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vn -af \"afade=t=out:st=3:d=2:curve=exp\" faded.wav"
+clips = ["food24", "audio_wav"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "pace-acrossfade"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -i {in2} -filter_complex \"[0:a][1:a]acrossfade=d=1:c1=tri:c2=tri\" -vn x.wav"
+clips = ["food24"]
+clip2 = "iceland"
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "pace-acrossfade-rates"  # a 44.1 kHz mono clip after a 48 kHz stereo one
+row = 11
+setup = "ffmpeg -v error -y -i {in} -t 4 -ac 1 -ar 44100 voice.wav"
+cmd = "ffmpeg -v error -y -i {in} -i voice.wav -filter_complex \"[0:a][1:a]acrossfade=d=0.5:c1=qsin:c2=qsin\" -vn x.wav"
+clips = ["audio_wav", "food24"]
+tol = { max_err = 0.0001, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "pace-acrossfade-short"  # a second clip shorter than the fade: FFmpeg 8 does not fade
+row = 11
+setup = "ffmpeg -v error -y -i {in} -ss 1 -t 0.5 tail.wav"
+cmd = "ffmpeg -v error -y -i {in} -i tail.wav -filter_complex \"[0:a][1:a]acrossfade=d=1:o=0\" -vn x.wav"
+clips = ["audio_wav", "food24"]
+tol = { max_err = 0.00004, samples = 0 }
+tol_clip = { food24 = { max_err = 0.002 } }
+
+[[case]]
+id = "pace-atempo2"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vn -af atempo=2 fast.wav"
+clips = ["audio_wav", "audio_f32", "food24"]
+tol = { max_err = 0.002, samples = 0 }
+# FFmpeg's AAC and Opus decoders differ from Retina's by about 1e-6: enough to move a WSOLA splice.
+tol_clip = { food24 = { env_db = 1.5 }, h264_1080 = { env_db = 1.5, samples = 512 } }
+
+[[case]]
+id = "pace-atempo-chain"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vn -af atempo=2,atempo=1.5 fast.wav"
+clips = ["audio_wav", "audio_f32", "food24"]
+tol = { max_err = 0.002, samples = 0 }
+# FFmpeg's AAC and Opus decoders differ from Retina's by about 1e-6: enough to move a WSOLA splice.
+tol_clip = { food24 = { env_db = 1.5 }, h264_1080 = { env_db = 1.5, samples = 512 } }
+
+[[case]]
+id = "pace-atempo-slow"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vn -af atempo=0.8 slow.wav"
+clips = ["audio_wav", "audio_f32", "food24"]
+tol = { max_err = 0.002, samples = 0 }
+# FFmpeg's AAC and Opus decoders differ from Retina's by about 1e-6: enough to move a WSOLA splice.
+tol_clip = { food24 = { env_db = 1.5 }, h264_1080 = { env_db = 1.5, samples = 512 } }
+
+[[case]]
+id = "pace-atempo-125"
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vn -af atempo=1.25 fast.wav"
+clips = ["audio_wav", "audio_f32", "food24"]
+tol = { max_err = 0.002, samples = 0 }
+# FFmpeg's AAC and Opus decoders differ from Retina's by about 1e-6: enough to move a WSOLA splice.
+tol_clip = { food24 = { env_db = 1.5 }, h264_1080 = { env_db = 1.5, samples = 512 } }
+
+[[case]]
+id = "pace-speed2-flac"  # 2x with pitch kept, lossless audio in MP4 so samples compare (picture: family D's setpts rows)
+row = 11
+cmd = "ffmpeg -v error -y -i {in} -vn -af atempo=2 -c:a flac ofast.mp4"
+clips = ["food24", "h264_1080"]
+tol = { psnr = 32, max_err = 0.002, samples = 0 }
+
+# ------------------------------------------------------------------ 13 export
+
+[[case]]
+id = "export-gif"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf fps=5,scale=320:-2 o.gif"
+tol = { psnr = 22 }
+deviation = "Without palettegen, FFmpeg's GIF encoder maps to a fixed 3-3-2 palette (about 21 dB from the source on skiing18); retina picks a palette per frame (about 39 dB), so the two differ where colours are subtle"
+deviation_limit = { psnr_chroma = 20 }
+
+[[case]]
+id = "export-gif-palette"  # FFmpeg guide recipe
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf \"fps=12,scale=480:-2:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse\" out.gif"
+tol = { psnr = 22 }
+
+[[case]]
+id = "export-webp"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf fps=5,scale=320:-2 o.webp"
+tol = { psnr = 28 }
+
+[[case]]
+id = "export-mp4-x264"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 3 -vf scale=320:-2,fps=15 -c:v libx264 -c:a libopus o.mp4"
+clips = ["food24", "iceland", "h264_1080"]
+tol = { psnr = 32, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "export-webm-vp9"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -c:a libopus a.webm"
+tol = { psnr = 30, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "export-gif-palette-diff-bayer"  # palette options agents tune
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf \"fps=10,scale=320:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3\" -loop 0 o.gif"
+tol = { psnr = 22 }
+
+[[case]]
+id = "export-thumbnail-filter"  # the most representative frame
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -vf thumbnail,scale=320:-2 -frames:v 1 thumb.png"
+tol = { psnr = 30 }
+
+[[case]]
+id = "export-thumb-jpg"  # a poster frame
+row = 13
+cmd = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 1 -q:v 2 thumb.jpg"
+tol = { psnr = 30 }
+
+[[case]]
+id = "export-webm-vp9-crf"  # the WebM recipe in FFmpeg's VP9 guide
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf scale=640:-2 -c:v libvpx-vp9 -crf 30 -b:v 0 -row-mt 1 -c:a libopus -b:a 96k out.webm"
+tol = { psnr = 30, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "export-webm-vp8"  # VP8 for old players
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf scale=640:-2 -c:v libvpx -b:v 1M -c:a libopus out8.webm"
+tol = { psnr = 28, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "export-mkv-h264"  # Matroska with H.264 and Opus
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf scale=640:-2 -c:v libx264 -crf 20 -c:a libopus out.mkv"
+tol = { psnr = 30, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "export-720p-faststart"  # the web-delivery recipe
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 3 -vf scale=-2:720 -c:v libx264 -preset veryfast -crf 23 -c:a aac -b:a 128k -movflags +faststart web.mp4"
+clips = ["food24", "h264_1080", "iceland"]
+tol = { psnr = 30, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "export-size-limit"  # -fs: stop at a file size
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -an -vf scale=640:-2 -c:v libx264 -crf 23 -fs 300k small.mp4"
+deviation = "FFmpeg overshoots -fs by the frames x264 still holds when the muxer sees the size and by the packet that crossed it (94 frames, 530 kB for 300k here); retina keeps only the packets that fit under the limit, at any CPU count (the file is the limit plus the MP4 index)"
+# Over a third of FFmpeg's pictures, each as close as everywhere else, in at most max_bytes.
+deviation_limit = { frames_rel = 0.65 }
+tol = { psnr = 30, max_bytes = 302000 }
+
+[[case]]
+id = "export-map-metadata"  # explicit maps and a title
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -map 0:v:0 -map 0:a:0? -metadata title=Demo -c:v libx264 -crf 22 -c:a aac out.mp4"
+tol = { psnr = 30, max_err = 0.5, samples = 8192 }
+
+# ------------------------------------------------------------------ 14 QA a render
+
+[[case]]
+id = "qa-blackdetect-astats"
+row = 14
+cmd = "ffmpeg -hide_banner -i {in} -vf blackdetect -af astats -f null -"
+check = ["log:blackdetect"]
+empty_ok = "no clip has 2 s of black (the default d): both must print no line"
+clips = ["coast_black_tail", "food24", "h264_1080"]
+tol = { time = 0.002 }
+
+[[case]]
+id = "qa-framemd5"
+row = 14
+cmd = "ffmpeg -v error -y -i {in} -map 0:v -f framemd5 md5.txt"
+clips = ["h264_1080", "iceland"]
+check = ["files"]
+tol = { ignore_lines = "^#software" }
+
+[[case]]
+id = "qa-framemd5-pix-10le"  # -pix_fmt on framemd5 (was ignored): 8-bit source widened to 10 bits
+row = 14
+cmd = "ffmpeg -v error -y -i {in} -map 0:v -frames:v 12 -pix_fmt yuv420p10le -f framemd5 md5.txt"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { ignore_lines = "^#software" }
+
+[[case]]
+id = "qa-framemd5-pix-nv12"  # -pix_fmt nv12 (semi-planar, the GPU pipelines' layout)
+row = 14
+cmd = "ffmpeg -v error -y -i {in} -map 0:v -frames:v 12 -pix_fmt nv12 -f framemd5 md5.txt"
+clips = ["skiing18"]
+check = ["files"]
+tol = { ignore_lines = "^#software" }
+
+[[case]]
+id = "qa-framemd5-pix-yuvj420p"  # -pix_fmt yuvj420p: limited range widened as swscale does
+row = 14
+cmd = "ffmpeg -v error -y -i {in} -map 0:v -frames:v 12 -pix_fmt yuvj420p -f framemd5 md5.txt"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { ignore_lines = "^#software" }
+
+[[case]]
+id = "qa-raw-pix-yuv444p"  # -pix_fmt yuv444p: chroma upsampled (bicubic) to the luma grid
+row = 14
+cmd = "ffmpeg -v error -y -i {in} -map 0:v -frames:v 6 -pix_fmt yuv444p -f rawvideo o.yuv"
+clips = ["h264_1080"]
+check = ["raw"]
+tol = { raw_max_err = 1, raw_frac = 0.02 }
+
+[[case]]
+id = "qa-png-pix-gray"  # -pix_fmt gray on a PNG
+row = 14
+cmd = "ffmpeg -v error -y -ss 1 -i {in} -frames:v 1 -update 1 -pix_fmt gray g.png"
+clips = ["skiing18"]
+check = ["files", "codecs"]
+tol = { psnr = 40 }
+
+[[case]]
+id = "qa-pix-unknown"  # a pixel format FFmpeg does not know fails in both
+row = 14
+cmd = "ffmpeg -v error -y -i {in} -frames:v 1 -pix_fmt yuv42p -an -f framemd5 md5.txt"
+clips = ["h264_1080"]
+expect_fail = { ffmpeg = [234], retina = [1], says = "yuv42p" }
+
+[[case]]
+id = "edit-acopy-reencode-cut"  # -c:a copy beside a re-encoded video, with a cut (was refused)
+row = 6
+cmd = "ffmpeg -v error -y -ss 2 -i {in} -t 3 -c:v libx264 -crf 20 -c:a copy out.mp4"
+clips = ["h264_1080"]
+check = ["files", "codecs"]
+tol = { psnr = 32, samples = 4096, max_err = 1.0, frames = 1 }
+
+[[case]]
+id = "qa-count-frames"  # verbatim
+row = 14
+cmd = "ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames,duration -of csv=p=0 {in}"
+check = ["stdout"]
+tol = { csv_time = true, time = 0.0015 }
+
+[[case]]
+id = "qa-freezedetect"
+row = 14
+cmd = "ffmpeg -hide_banner -an -i {in} -vf \"scale=320:-2,freezedetect=n=-60dB:d=0.5\" -f null -"
+check = ["log:freezedetect"]
+tol = { time = 0.002 }
+clips = ["freeze_h264", "iceland"]
+
+[[case]]
+id = "qa-psnr-ssim"  # rate-distortion check
+row = 14
+cmd = "ffmpeg -hide_banner -i {in} -i {in} -filter_complex \"[0:v]scale=320:-2[a];[1:v]scale=320:-2[b];[a][b]ssim\" -an -f null -"
+check = ["log:Parsed_ssim_2"]
+tol = { rel = 0.001 }
+
+[[case]]
+id = "qa-psnr-stats"  # PSNR of a render against a reference, per-frame stats to a file
+row = 14
+cmd = "ffmpeg -hide_banner -i {in} -vf \"split[a][b];[b]hflip[c];[a][c]psnr=stats_file=psnr.txt\" -an -f null -"
+clips = ["h264_1080", "food24"]
+check = ["log:Parsed_psnr_2", "files"]
+tol = { rel = 0.001 }
+
+# ------------------------------------------------------------------ HyperFrames 0.10 render engine
+# Every argv HyperFrames runs through ffmpeg/ffprobe during a render (logged from real renders of
+# an example, 4K footage with music and captions, a GIF and a transparent WebM), as it builds
+# them. Paths are shortened; whitelists are formats both tools read.
+
+[[case]]
+id = "hf-ffmpeg-version"  # HyperFrames reads the release from the first line
+row = 9
+cmd = "ffmpeg -version"
+check = ["exit"]
+clips = ["food24"]
+
+[[case]]
+id = "hf-ffprobe-version"  # HyperFrames reads ffprobe's major release
+row = 9
+cmd = "ffprobe -version"
+check = ["exit"]
+clips = ["food24"]
+
+[[case]]
+id = "hf-encoders"  # HyperFrames looks for libx264 here
+row = 9
+cmd = "ffmpeg -hide_banner -encoders"
+check = ["exit"]
+clips = ["food24"]
+
+[[case]]
+id = "hf-demuxers"  # HyperFrames builds -format_whitelist from this list
+row = 9
+cmd = "ffprobe -hide_banner -demuxers"
+check = ["exit"]
+clips = ["food24"]
+
+[[case]]
+id = "hf-h-bsf-setts"  # HyperFrames probes the setts bitstream filter (absent: one-pass AAC)
+row = 9
+cmd = "ffmpeg -hide_banner -h bsf=setts"
+check = ["exit"]
+clips = ["food24"]
+
+[[case]]
+id = "hf-probe-whitelists"  # every HyperFrames ffprobe: whitelists and '--' before the path
+row = 1
+cmd = "ffprobe -v error -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -print_format json -show_format -show_streams -- {in}"
+check = ["stdout"]
+clips = ["food24", "h264_1080", "audio_wav"]
+tol = { time = 0.0015, ignore = ["probe_score", "bit_rate", "\\.tags\\.", "\\.disposition\\.", "codec_tag", "extradata", "nb_read", "start_pts", "duration_ts", "refs", "closed_captions", "film_grain", "has_b_frames", "level", "chroma_location", "field_order", "is_avc", "nal_length", "bits_per", "initial_padding", "id$", "\\.size$", "time_base", "color_", "side_data", "coded_width", "coded_height", "view_"] }
+
+[[case]]
+id = "hf-probe-keyframes"  # key frame times: -skip_frame nokey (FFmpeg 8's VP9 decoder ignores it)
+row = 1
+cmd = "ffprobe -v error -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time -of csv=p=0 -- {in}"
+check = ["stdout"]
+clips = ["food24", "traffic42", "skiing18"]
+tol = { time = 0.0015 }
+
+[[case]]
+id = "hf-probe-audio-tail"  # the audio frames of the last second
+row = 1
+cmd = "ffprobe -v error -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -read_intervals 4%+2147483647 -select_streams a:0 -show_entries frame=best_effort_timestamp_time,nb_samples -of csv=p=0 -- {in}"
+check = ["stdout"]
+clips = ["audio_wav"]
+tol = { time = 0.0015 }
+
+[[case]]
+id = "hf-alpha-probe-nut"  # one frame as raw video in NUT
+row = 9
+cmd = "ffmpeg -v error -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -c:v libvpx-vp9 -i {in} -frames:v 1 -vf scale=8:8 -an -c:v rawvideo -f nut frame.nut"
+clips = ["food24", "4k-coast13"]
+tol = { psnr = 25 }
+
+[[case]]
+id = "hf-alpha-probe-pixfmt"  # ffprobe of that NUT file
+row = 1
+setup = "ffmpeg -v error -y -i {in} -frames:v 1 -vf scale=8:8 -an -c:v rawvideo -f nut frame.nut"
+cmd = "ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt,width,height,codec_name -of json frame.nut"
+check = ["stdout"]
+clips = ["food24"]
+
+[[case]]
+id = "hf-extract-png"  # source frames as PNG (alpha unknown): settb, setpts on FR, fps start_time/round
+row = 9
+cmd = "ffmpeg -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -c:v libvpx-vp9 -noaccurate_seek -ss 0 -i {in} -t 2 -frames:v 60 -start_number 1 -vf \"tpad=stop_mode=clone:stop=1,settb=AVTB,setpts=if(isnan(FR)\\,PTS\\,(0+round((PTS*TB+0-0)*FR)/FR-0)/TB),settb=intb/2,setpts=PTS-lte(TB\\,0.001),fps=30:start_time=0:round=up,setparams=colorspace=smpte170m,setparams=color_primaries=bt709:color_trc=iec61966-2-1,scale=640:-2\" -q:v 0 -compression_level 1 -y frame_%05d.png"
+clips = ["food24"]
+tol = { psnr = 38 }
+
+[[case]]
+id = "hf-extract-jpg"  # source frames as JPEG at half size, full-range BT.601 for the browser
+row = 9
+cmd = "ffmpeg -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -c:v libvpx-vp9 -noaccurate_seek -ss 0 -i {in} -t 2 -frames:v 60 -start_number 1 -vf \"tpad=stop_mode=clone:stop=1,settb=AVTB,setpts=if(isnan(FR)\\,PTS\\,(0+round((PTS*TB+0-0)*FR)/FR-0)/TB),settb=intb/2,setpts=PTS-lte(TB\\,0.001),fps=30:start_time=0:round=up,setparams=colorspace=smpte170m,setparams=color_primaries=bt709:color_trc=iec61966-2-1,scale=w=iw/2:h=ih/2:flags=area+accurate_rnd,scale=flags=neighbor+accurate_rnd,format=gbrp,scale=out_color_matrix=bt601:out_range=pc:flags=neighbor,format=yuv420p\" -q:v 2 -y frame_%05d.jpg"
+clips = ["food24"]
+tol = { psnr = 32 }
+
+[[case]]
+id = "hf-audio-trim"  # a track cut to the film and made 48 kHz stereo 16-bit (atrim from -ss)
+row = 12
+cmd = "ffmpeg -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -ss 0 -t 3 -i {in} -vn -acodec pcm_s16le -ar 48000 -map 0:a:0 -ac 2 -y trimmed.wav"
+clips = ["food24", "iceland", "audio_wav"]
+tol = { max_err = 0.002, samples = 0 }
+
+[[case]]
+id = "hf-audio-mix-script"  # the mix graph from -filter_complex_script: apad bounded by asetpts=N/SR/TB and atrim
+row = 12
+files = { "graph.txt" = "[0:a]atrim=0:3,volume=0.8,adelay=0|0[a0];[a0]amix=inputs=1:duration=longest:dropout_transition=0:normalize=0[mixed];[mixed]volume=1,apad,asetpts=N/SR/TB,atrim=0:3[out]" }
+cmd = "ffmpeg -v error -i {in} -filter_complex_script graph.txt -map [out] -acodec pcm_f32le -ar 48000 -t 3 -y master-sum.wav"
+clips = ["audio_wav", "audio_f32"]
+tol = { max_err = 0.0000001, samples = 0 }
+
+[[case]]
+id = "hf-aac-one-pass"  # the soundtrack to AAC in one pass
+row = 12
+cmd = "ffmpeg -i {in} -af aresample=48000 -acodec aac -b:a 192k -y audio.m4a"
+clips = ["audio_wav"]
+tol = { max_err = 0.5, samples = 4096 }
+
+[[case]]
+id = "hf-audio-copy-m4a"  # the AAC track copied as is (an audio-only remux)
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 3 -vn -c:a aac -b:a 192k a.m4a"
+cmd = "ffmpeg -v error -i a.m4a -map 0:a:0 -c:a copy -y b.m4a"
+clips = ["audio_wav"]
+tol = { max_err = 0.0, samples = 0 }
+
+[[case]]
+id = "hf-audio-ebur128-peak"  # loudness and true peak of the delivery AAC
+row = 12
+setup = "ffmpeg -v error -y -i {in} -t 3 -vn -c:a aac -b:a 192k a.m4a"
+cmd = "ffmpeg -hide_banner -nostats -i a.m4a -map 0:a:0 -vn -af ebur128=peak=true -f null -"
+check = ["log:Parsed_ebur128_0"]
+clips = ["audio_wav"]
+tol = { rel = 0.0001, abs = 0.05, time = 0.000001, floor = -100 }
+
+[[case]]
+id = "hf-remux-faststart"  # the silent video remuxed with +faststart and HyperFrames' tags
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 2 -an -c:v libx264 -crf 20 v.mp4"
+cmd = "ffmpeg -i v.mp4 -c copy -movflags +faststart -metadata hyperframes_renderer=hyperframes -metadata hyperframes_version=0.0 -movflags +use_metadata_tags -r 30 -y out.mp4"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "hf-mux-copy"  # the silent video and the AAC soundtrack muxed by copy (every audio packet kept)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 2 -an -c:v libx264 -crf 20 v.mp4 -t 2 -vn -c:a aac -b:a 192k a.m4a"
+cmd = "ffmpeg -i v.mp4 -i a.m4a -c:v copy -c:a copy -movflags +faststart -metadata hyperframes_renderer=hyperframes -metadata hyperframes_version=0.0 -movflags +use_metadata_tags -r 30 -y out.mp4"
+clips = ["food24"]
+tol = { psnr = 60, max_err = 0.0, samples = 0 }
+
+[[case]]
+id = "hf-gif-palettegen"  # palette from captured PNG frames (-reinit_filter 0, stats_mode=diff)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 1 -vf scale=320:-2 -start_number 1 frame_%06d.png"
+cmd = "ffmpeg -y -xerror -framerate 30 -reinit_filter 0 -i frame_%06d.png -vf fps=30,palettegen=stats_mode=diff:reserve_transparent=1 gif-palette.png"
+check = ["files"]
+deviation = "the palette image differs in colour order (FFmpeg sorts its boxes another way); hf-gif-paletteuse compares the GIF made with it"
+deviation_limit = { psnr = 11, psnr_chroma = 20 }
+clips = ["food24"]
+
+[[case]]
+id = "hf-gif-paletteuse"  # the GIF: sierra2_4a dither, centisecond delays on the rounded time grid
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 1 -vf scale=320:-2 -start_number 1 frame_%06d.png -t 1 -vf scale=320:-2,palettegen=stats_mode=diff:reserve_transparent=1 -update 1 pal.png"
+cmd = "ffmpeg -y -xerror -framerate 30 -reinit_filter 0 -i frame_%06d.png -i pal.png -lavfi \"fps=30 [x]; [x][1:v] paletteuse=dither=sierra2_4a:alpha_threshold=128\" -loop 0 out.gif"
+clips = ["food24"]
+tol = { psnr = 26 }
+
+[[case]]
+id = "hf-webm-alpha"  # transparent WebM: VP9 with the alpha plane in BlockAdditions (colour compared here)
+row = 9
+setup = "ffmpeg -v error -y -f lavfi -i testsrc2=s=320x240:r=30:d=1 -vf \"format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=X*255/W\" -start_number 1 frame_%06d.png"
+cmd = "ffmpeg -xerror -framerate 30 -i frame_%06d.png -r 30 -c:v libvpx-vp9 -b:v 0 -crf 16 -deadline good -row-mt 1 -cpu-used 4 -auto-alt-ref 0 -metadata:s:v:0 alpha_mode=1 -pix_fmt yuva420p -avoid_negative_ts make_zero -metadata hyperframes_renderer=hyperframes -y out.webm"
+clips = ["food24"]
+tol = { psnr = 34 }
+
+[[case]]
+id = "hf-webm-alpha-decode"  # HyperFrames' post-render check: the alpha plane decoded with libvpx, as raw RGBA
+row = 9
+setup = "ffmpeg -v error -y -f lavfi -i testsrc2=s=64x48:r=30:d=1 -vf \"format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=X*255/W\" -c:v libvpx-vp9 -pix_fmt yuva420p -metadata:s:v:0 alpha_mode=1 a.webm"
+cmd = "ffmpeg -v error -c:v libvpx-vp9 -i a.webm -frames:v 3 -vf scale=8:8 -pix_fmt rgba -f rawvideo out.rgba"
+clips = ["food24"]
+check = ["raw"]
+deviation = "8x8 RGBA from 4:2:0 in one step: FFmpeg's default path skips every other chroma sample (34 levels from the mean of the full frame); Retina is within 24 levels of FFmpeg's full_chroma_inp result and keeps the alpha exactly"
+deviation_limit = { raw_psnr = 15 }
+
+[[case]]
+id = "hf2-extract-jpg-4k"  # HyperFrames' exact 4K footage extraction: expression scale to half size, BT.601 full-range JPEG at -q:v 2
+row = 9
+cmd = "ffmpeg -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -c:v libvpx-vp9 -noaccurate_seek -ss 0 -i {in} -t 2.0333 -frames:v 60 -start_number 1 -vf \"tpad=stop_mode=clone:stop=1,settb=AVTB,setpts=if(isnan(FR)\\,PTS\\,(0+round((PTS*TB+0-0)*FR)/FR-0)/TB),settb=intb/2,setpts=PTS-lte(TB\\,0.001),fps=30:start_time=0:round=up,setparams=colorspace=smpte170m,setparams=color_primaries=bt709:color_trc=iec61966-2-1,scale=w=if(lte(max(1920/iw\\,1080/ih)\\,0.5)\\,2*ceil(iw/pow(2\\,floor(log(1/max(1920/iw\\,1080/ih))/log(2)))/2)\\,iw):h=if(lte(max(1920/iw\\,1080/ih)\\,0.5)\\,2*ceil(ih/pow(2\\,floor(log(1/max(1920/iw\\,1080/ih))/log(2)))/2)\\,ih):flags=area+accurate_rnd,scale=flags=neighbor+accurate_rnd,format=gbrp,scale=out_color_matrix=bt601:out_range=pc:flags=neighbor,format=yuv420p\" -q:v 2 -y frame_%05d.jpg"
+clips = ["4k-coast13"]
+tol = { psnr = 38 }
+
+[[case]]
+id = "hf2-jpeg-qscale"  # -q:v N picks FFmpeg's mjpeg quantiser (the DQT and the size follow it)
+row = 9
+cmd = "ffmpeg -v error -i {in} -frames:v 3 -vf scale=640:-2 -q:v 5 -y q_%02d.jpg"
+clips = ["food24", "h264_1080"]
+tol = { psnr = 38 }
+
+[[case]]
+id = "hf2-alpha-decode-alpha"  # the alpha plane of a transparent WebM decoded with libvpx (alphaextract to gray PNG)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 1 -an -vf \"scale=320:-2,format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=X*255/W\" -c:v libvpx-vp9 -pix_fmt yuva420p -metadata:s:v:0 alpha_mode=1 a.webm"
+cmd = "ffmpeg -v error -c:v libvpx-vp9 -i a.webm -frames:v 3 -vf alphaextract -y a_%02d.png"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+[[case]]
+id = "hf2-alpha-decode-rgba-png"  # a transparent WebM's frames as RGBA PNG (HyperFrames' extraction format for alpha sources)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 1 -an -vf \"scale=320:-2,format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=X*255/W\" -c:v libvpx-vp9 -pix_fmt yuva420p -metadata:s:v:0 alpha_mode=1 a.webm"
+cmd = "ffmpeg -protocol_whitelist file -format_whitelist image2,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,png_pipe,jpeg_pipe -c:v libvpx-vp9 -noaccurate_seek -ss 0 -i a.webm -t 1 -frames:v 30 -start_number 1 -vf \"tpad=stop_mode=clone:stop=1,settb=AVTB,setpts=if(isnan(FR)\\,PTS\\,(0+round((PTS*TB+0-0)*FR)/FR-0)/TB),settb=intb/2,setpts=PTS-lte(TB\\,0.001),fps=30:start_time=0:round=up,setparams=colorspace=smpte170m,setparams=color_primaries=bt709:color_trc=iec61966-2-1\" -q:v 0 -compression_level 1 -y frame_%05d.png"
+clips = ["food24"]
+tol = { psnr = 38 }
+
+[[case]]
+id = "hf2-alpha-probe-nut-yuva"  # HyperFrames' alpha probe on a transparent WebM: the decoded frame as rawvideo NUT (yuva420p)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 1 -an -vf \"scale=320:-2,format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=X*255/W\" -c:v libvpx-vp9 -pix_fmt yuva420p -metadata:s:v:0 alpha_mode=1 a.webm"
+cmd = "ffmpeg -v error -c:v libvpx-vp9 -i a.webm -frames:v 1 -vf scale=8:8 -c:v rawvideo -f nut frame.nut"
+clips = ["food24"]
+deviation = "the pix_fmt (yuva420p) and the alpha are FFmpeg's; Retina holds yuva420p pictures as RGBA, so the 8x8 downscale runs in RGB and the colour of this probe frame differs (HyperFrames reads only its pix_fmt)"
+deviation_limit = { psnr = 35 }
+tol = { psnr = 38 }
+
+[[case]]
+id = "hf2-alpha-probe-pixfmt-yuva"  # ffprobe of a yuva420p NUT frame (FFmpeg-written): pix_fmt yuva420p tells HyperFrames the source has alpha
+row = 1
+setup = "ffmpeg -v error -y -f lavfi -i testsrc2=s=64x48:d=0.1 -vf format=yuva420p -frames:v 1 -c:v rawvideo -f nut frame.nut"
+cmd = "ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt,width,height,codec_name -of json frame.nut"
+check = ["stdout"]
+clips = ["food24"]
+
+[[case]]
+id = "hf2-alpha-opaque-vp9"  # -c:v libvpx-vp9 on a VP9 without alpha stays yuv420p (HyperFrames' footage path; -an: Retina's NUT holds video only)
+row = 9
+cmd = "ffmpeg -v error -c:v libvpx-vp9 -i {in} -an -frames:v 1 -vf scale=8:8 -c:v rawvideo -f nut frame.nut"
+clips = ["food24"]
+tol = { psnr = 38 }
+
+[[case]]
+id = "hf2-cropdetect"  # cropdetect on a letterboxed clip (what an agent runs before choosing a crop)
+row = 14
+setup = "ffmpeg -v error -y -i {in} -t 2 -an -vf \"scale=640:-2,pad=640:480:0:(oh-ih)/2:black\" -c:v libx264 -crf 16 lb.mp4"
+cmd = "ffmpeg -hide_banner -i lb.mp4 -vf cropdetect -f null -"
+check = ["log:Parsed_cropdetect_0"]
+clips = ["food24", "wildlife21"]
+
+[[case]]
+id = "hf2-cropdetect-opts"  # cropdetect with limit, round and reset
+row = 14
+setup = "ffmpeg -v error -y -i {in} -t 2 -an -vf \"scale=640:-2,pad=640:480:0:(oh-ih)/2:black\" -c:v libx264 -crf 16 lb.mp4"
+cmd = "ffmpeg -hide_banner -i lb.mp4 -vf \"cropdetect=limit=0.2:round=2:reset=10\" -f null -"
+check = ["log:Parsed_cropdetect_0"]
+clips = ["food24"]
+
+[[case]]
+id = "hf2-cropdetect-verbatim"  # cropdetect straight on a source with no borders, then its lavfi.cropdetect metadata printed
+row = 14
+cmd = "ffmpeg -hide_banner -i {in} -t 1 -vf \"cropdetect=skip=0,metadata=print:key=lavfi.cropdetect.w\" -f null -"
+check = ["log:Parsed_cropdetect_0"]
+clips = ["surf-2015", "h264_1080"]
+
+[[case]]
+id = "hf2-alpha-through-tpad"  # the alpha survives HyperFrames' extraction chain (tpad clone, settb, setpts, fps, setparams)
+row = 9
+setup = "ffmpeg -v error -y -i {in} -t 1 -an -vf \"scale=320:-2,format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=X*255/W\" -c:v libvpx-vp9 -pix_fmt yuva420p -metadata:s:v:0 alpha_mode=1 a.webm"
+cmd = "ffmpeg -v error -c:v libvpx-vp9 -noaccurate_seek -ss 0 -i a.webm -t 1 -frames:v 30 -start_number 1 -vf \"tpad=stop_mode=clone:stop=1,settb=AVTB,setpts=PTS-STARTPTS,settb=intb/2,fps=30:start_time=0:round=up,setparams=colorspace=smpte170m,alphaextract\" -y a_%03d.png"
+clips = ["food24"]
+tol = { psnr = 60 }
+
+# ---------------------------------------------------------- the summary of a file on stderr
+
+[[case]]
+id = "probe-bare"  # ffprobe FILE: the first thing people type
+row = 1
+cmd = "ffprobe {in}"
+clips = ["h264_1080", "hevc_1080", "phone_rot90", "wildlife2", "food24", "audio_wav"]
+check = ["banner"]
+
+[[case]]
+id = "input-no-output"  # ffmpeg -i FILE 2>&1 | grep Duration: exit status 1 in both
+row = 1
+cmd = "ffmpeg -hide_banner -i {in}"
+clips = ["wildlife2", "h264_1080", "phone_rot90"]
+expect_fail = { ffmpeg = [1], retina = [1], says = "At least one output file must be specified" }
+check = ["banner"]
+
+# ---------------------------------------------------------- RGB, RGBA and gray pictures
+
+[[case]]
+id = "rgb-raw-from-format"  # the raw output takes the graph's format with no -pix_fmt
+row = 3
+cmd = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 1 -vf scale=320:-2,format=rgb24 -f rawvideo o.rgb"
+clips = ["h264_1080"]
+check = ["raw"]
+deviation = "pixel values in RGB, as in frame-rgb24-raw: FFmpeg's default yuv->rgb path is about 2 levels darker than its own accurate one"
+deviation_limit = { raw_psnr = 38 }
+
+[[case]]
+id = "gray-raw-from-format"
+row = 3
+cmd = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 1 -vf scale=320:-2,format=gray -f rawvideo o.gray"
+clips = ["h264_1080"]
+check = ["raw"]
+deviation = "gray from limited-range luma: FFmpeg scales the 4K luma and widens its range in one step, Retina in two"
+deviation_limit = { raw_psnr = 42 }
+
+[[case]]
+id = "rgb-crop-odd"  # a screenshot cropped at an odd offset keeps every pixel
+row = 6
+setup = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 1 -vf scale=321:-1 shot.png"
+cmd = "ffmpeg -v error -y -i shot.png -vf crop=101:51:13:7 -f rawvideo o.rgb"
+clips = ["h264_1080"]
+check = ["raw"]
+
+[[case]]
+id = "rgba-geometry"  # a logo turned, flipped and padded keeps its colours and its alpha
+row = 8
+setup = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 1 -vf \"scale=160:-2,format=rgba,geq=r=r(X\\,Y):g=g(X\\,Y):b=b(X\\,Y):a=X*255/W\" logo.png"
+cmd = "ffmpeg -v error -y -i logo.png -vf \"hflip,transpose=1,pad=121:181:3:5:color=red@0.5,rotate=PI/7:c=none,drawbox=10:10:40:40:blue@0.4:t=fill,vflip\" -f rawvideo o.rgba"
+clips = ["h264_1080"]
+check = ["raw"]
+
+[[case]]
+id = "rgb-tile"  # a contact sheet of PNG captures
+row = 3
+setup = "ffmpeg -v error -y -ss 2 -i {in} -frames:v 4 -vf scale=161:-1 s_%d.png"
+cmd = "ffmpeg -v error -y -i s_%d.png -vf tile=2x2:padding=3:margin=5 -frames:v 1 -f rawvideo o.rgb"
+clips = ["h264_1080"]
+check = ["raw"]
+
+# ---------------------------------------------------------- options that change the file
+
+[[case]]
+id = "opt-aspect"
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vf scale=320:240,setsar=1 -an -c:v libx264 -aspect 16:9 out.mp4"
+clips = ["h264_1080"]
+check = ["probe:stream=sample_aspect_ratio,display_aspect_ratio"]
+
+[[case]]
+id = "opt-aspect-copy"
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -c copy -aspect 4:3 out.mp4"
+clips = ["h264_1080"]
+check = ["probe:stream=codec_type,sample_aspect_ratio,display_aspect_ratio"]
+
+[[case]]
+id = "opt-colorspace"  # converts the picture and tags it
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vf scale=320:-2 -an -c:v libx264 -crf 16 -colorspace smpte170m -color_range pc out.mp4"
+clips = ["h264_1080"]
+check = ["files", "probe:stream=color_space,color_range"]
+tol = { psnr = 34 }
+
+[[case]]
+id = "opt-force-key-expr"
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 3 -vf scale=320:-2 -an -c:v libx264 -preset veryfast -x264-params scenecut=0 -force_key_frames expr:gte(t,n_forced*0.5) out.mp4"
+clips = ["h264_1080"]
+check = ["probe:packet=flags"]
+
+[[case]]
+id = "opt-force-key-times-webm"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf scale=320:-2 -an -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -force_key_frames 0.5,1.2 out.webm"
+clips = ["h264_1080"]
+check = ["probe:packet=flags"]
+
+[[case]]
+id = "opt-x264-keyint"
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf scale=320:-2 -an -c:v libx264 -x264-params keyint=12:min-keyint=12:scenecut=0 out.mp4"
+clips = ["h264_1080"]
+check = ["probe:packet=flags"]
+
+[[case]]
+id = "opt-stream-tags"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vf scale=320:-2 -c:v libx264 -c:a aac -metadata title=T -metadata:s:a:0 language=spa -metadata:s:a:0 handler_name=Voz out.mp4"
+clips = ["h264_1080"]
+check = ["probe:stream_tags=language,handler_name:format_tags=title"]
+
+[[case]]
+id = "opt-source-tags"  # the source's title and languages are kept; nothing with -map_metadata -1
+row = 13
+setup = "ffmpeg -v error -y -i {in} -t 1 -c copy -metadata title=T -metadata artist=A -metadata:s:a language=fra tagged.mp4"
+cmd = "ffmpeg -v error -y -i tagged.mp4 -vf scale=320:-2 -c:v libx264 -c:a aac out.mp4"
+clips = ["h264_1080"]
+check = ["probe:stream_tags=language:format_tags=title,artist"]
+
+[[case]]
+id = "opt-map-metadata-none"
+row = 13
+setup = "ffmpeg -v error -y -i {in} -t 1 -c copy -metadata title=T -metadata:s:a language=fra tagged.mp4"
+cmd = "ffmpeg -v error -y -i tagged.mp4 -c copy -map_metadata -1 out.mp4"
+clips = ["h264_1080"]
+check = ["probe:stream_tags=language:format_tags=title"]
+
+[[case]]
+id = "opt-mp4-container"  # brand, codec tag and clock of the MP4
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 1 -an -c:v libx264 -vf scale=320:-2 -video_track_timescale 600 -tag:v avc3 -brand mp42 out.mp4"
+clips = ["h264_1080"]
+check = ["probe:stream=codec_tag_string,time_base,nb_frames,duration:format_tags=major_brand,compatible_brands"]
+
+[[case]]
+id = "opt-hevc-copy-tag"  # -tag:v hvc1 on a copy, for Apple players
+row = 13
+setup = "ffmpeg -v error -y -i {in} -t 2 -c copy -tag:v hev1 hev.mp4"
+cmd = "ffmpeg -v error -y -i hev.mp4 -c copy -tag:v hvc1 out.mp4"
+clips = ["hevc_1080"]
+check = ["codecs", "probe:stream=codec_tag_string"]
+
+[[case]]
+id = "psnr-shorter-input"  # the input that ends first repeats its last frame
+row = 14
+cmd = "ffmpeg -hide_banner -t 1 -i {in} -t 2 -i {in} -filter_complex \"[0:v]scale=320:-2[a];[1:v]scale=320:-2,hflip[b];[a][b]psnr=stats_file=psnr.txt\" -an -f null -"
+clips = ["h264_1080"]
+check = ["log:Parsed_psnr_3", "files"]
+tol = { rel = 0.001 }
+
+[[case]]
+id = "ssim-shortest"
+row = 14
+cmd = "ffmpeg -hide_banner -t 2 -i {in} -t 1 -i {in} -filter_complex \"[0:v]scale=320:-2[a];[1:v]scale=320:-2,hflip[b];[a][b]ssim=shortest=1\" -an -f null -"
+clips = ["h264_1080"]
+check = ["log:Parsed_ssim_3"]
+tol = { rel = 0.001 }
+
+[[case]]
+id = "stt-raw-pcm"  # what a speech model reads: headerless 16 kHz mono, without -map
+row = 4
+cmd = "ffmpeg -v error -i {in} -ac 1 -ar 16000 -f s16le out.raw"
+clips = ["audio_wav"]
+check = ["raw"]
+
+[[case]]
+id = "audio-delay-long"  # a delay of a minute
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -af \"adelay=60000|59000\" out.wav"
+clips = ["audio_wav"]
+check = ["files"]
+
+[[case]]
+id = "concat-silence-fill"  # the first segment's sound is shorter than its picture
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -i {in} -filter_complex \"[0:v]scale=320:-2,setpts=3*PTS[v];[1:v]scale=320:-2[w];[v][0:a][w][1:a]concat=n=2:v=1:a=1[o][a]\" -map \"[o]\" -map \"[a]\" -c:v libx264 -crf 18 -c:a flac out.mp4"
+clips = ["h264_1080"]
+check = ["files"]
+tol = { psnr = 30, max_err = 0.01, samples = 0 }  # two H.264 encoders; the sound is lossless
+
+[[case]]
+id = "eof-select-fps"  # fps fills up to the end of the stream, not of the last selected frame
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -t 3 -an -vf \"select=lt(n\\,10),scale=160:-2,fps=10\" -f rawvideo out.yuv"
+clips = ["h264_1080", "food24"]
+check = ["raw"]
+
+[[case]]
+id = "eof-sped-up"
+row = 6
+cmd = "ffmpeg -hide_banner -i {in} -an -vf \"select=not(mod(n\\,9)),setpts=0.5*PTS,fps=25,showinfo\" -f null -"
+clips = ["h264_1080"]
+check = ["log:Parsed_showinfo_3"]
+tol = { ignore_keys = ["type", "duration", "duration_time"] }  # Retina prints B pictures as P
+
+[[case]]
+id = "eof-tpad"  # both paddings around a selection
+row = 10
+cmd = "ffmpeg -hide_banner -ss 0.5 -i {in} -an -vf \"select=lt(n\\,10),tpad=start=3:start_mode=clone:stop=4:stop_mode=clone,fps=12,showinfo\" -f null -"
+clips = ["h264_1080"]
+check = ["log:Parsed_showinfo_3"]
+tol = { ignore_keys = ["type", "duration", "duration_time"] }  # Retina prints B pictures as P
+
+# ---------------------------------------------------------- option handling and output checks
+# `refuses`: FFmpeg runs it, Retina stops with exit 69, says this and writes nothing.
+
+[[case]]
+id = "spec-force-key-number"  # an option behind a stream number (was not applied)
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf scale=320:-2 -an -c:v libx264 -x264-params scenecut=0 -force_key_frames:0 0.5,1.2 out.mp4"
+clips = ["h264_1080"]
+check = ["probe:packet=flags"]
+
+[[case]]
+id = "spec-force-key-other-stream"  # v:1 is not the only video stream (was applied to it)
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 2 -vf scale=320:-2 -an -c:v libx264 -x264-params scenecut=0 -force_key_frames:v:1 0.5,1.2 out.mp4"
+clips = ["h264_1080"]
+check = ["probe:packet=flags"]
+
+[[case]]
+id = "copy-audio-first-tags"  # the order of the maps is the order of the tracks; s:0 is the sound
+row = 6
+setup = "ffmpeg -v error -y -i {in} -t 2 -c copy -metadata:s:v language=deu -metadata:s:a language=fra tagged.mp4"
+cmd = "ffmpeg -v error -y -i tagged.mp4 -map 0:a -map 0:v -c copy -metadata:s:0 language=spa out.mp4"
+clips = ["h264_1080"]
+check = ["codecs", "probe:stream=index,codec_type:stream_tags=language"]
+
+[[case]]
+id = "copy-audio-tag-by-number"
+row = 6
+setup = "ffmpeg -v error -y -i {in} -t 2 -c copy -metadata:s:v language=deu -metadata:s:a language=fra tagged.mp4"
+cmd = "ffmpeg -v error -y -i tagged.mp4 -map 0:a -c copy -metadata:s:0 language=spa out.mp4"
+clips = ["h264_1080"]
+check = ["codecs", "probe:stream=index,codec_type:stream_tags=language"]
+
+[[case]]
+id = "mkv-track-titles"  # a Matroska track's title comes along
+row = 13
+setup = "ffmpeg -v error -y -i {in} -t 1 -c copy -metadata:s:v title=Angle -metadata:s:a title=Speech titled.mkv"
+cmd = "ffmpeg -v error -y -i titled.mkv -vf scale=320:-2 -c:v libx264 -c:a libopus out.mkv"
+clips = ["h264_1080"]
+check = ["probe:stream=codec_type:stream_tags=title,language"]
+
+[[case]]
+id = "wav-tags"  # -metadata in a WAV (LIST INFO)
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vn -metadata title=Tour -metadata artist=Group -metadata comment=c -metadata date=2020 -metadata track=3/9 out.wav"
+clips = ["h264_1080"]
+check = ["probe:format_tags=title,artist,comment,date,track"]
+
+[[case]]
+id = "flac-tags"
+row = 13
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vn -metadata title=Tour -metadata artist=Group -metadata album_artist=All -metadata track=3/9 -metadata foo=bar out.flac"
+clips = ["h264_1080"]
+check = ["probe:format_tags=title,artist,album_artist,track,foo"]
+
+[[case]]
+id = "streams-map-all-copy"  # the remux that lost tracks
+row = 6
+setup = "ffmpeg -v error -y -i {in} -t 1 -map 0:v -map 0:a -map 0:a -c copy -metadata:s:a:1 language=spa two.mp4"
+cmd = "ffmpeg -v error -y -i two.mp4 -map 0 -c copy out.mp4"
+clips = ["h264_1080"]
+refuses = "stream #0:2, audio \\(aac, spa\\): only the first audio track"
+
+[[case]]
+id = "streams-second-audio"
+row = 4
+setup = "ffmpeg -v error -y -i {in} -t 1 -map 0:v -map 0:a -map 0:a -c copy two.mp4"
+cmd = "ffmpeg -v error -y -i two.mp4 -map 0:a:1 -ar 16000 -ac 1 out.wav"
+clips = ["h264_1080"]
+refuses = "only the first audio track of a file is read"
+
+[[case]]
+id = "streams-default-pick"  # the first stream of each kind is marked default: FFmpeg's choice too
+row = 6
+setup = "ffmpeg -v error -y -i {in} -t 1 -map 0:v -map 0:a -map 0:a -c copy two.mp4"
+cmd = "ffmpeg -v error -y -i two.mp4 -c copy out.mp4"
+clips = ["h264_1080"]
+check = ["codecs"]
+
+[[case]]
+id = "streams-subtitle-mkv"  # MKV takes a subtitle by itself
+row = 13
+files = { "s.srt" = "1\n00:00:00,100 --> 00:00:00,900\nhello\n" }
+setup = "ffmpeg -v error -y -i {in} -i s.srt -t 1 -map 0:v -map 0:a -map 1 -c:v copy -c:a copy -c:s srt subs.mkv"
+cmd = "ffmpeg -v error -y -i subs.mkv -vf scale=320:-2 -c:v libx264 -c:a libopus out.mkv"
+clips = ["h264_1080"]
+refuses = "stream #0:2, subtitle \\(subrip\\)"
+
+[[case]]
+id = "streams-cover"  # an MP3's cover goes into a FLAC
+row = 13
+setup = "sh -c 'ffmpeg -v error -y -i {in} -frames:v 1 -vf scale=64:-2 c.jpg && ffmpeg -v error -y -i {in} -i c.jpg -t 1 -map 0:a -map 1 -c:a libmp3lame -c:v copy song.mp3 && rm c.jpg'"
+cmd = "ffmpeg -v error -y -i song.mp3 out.flac"
+clips = ["h264_1080"]
+refuses = "stream #0:1, cover picture \\(mjpeg\\)"
+
+[[case]]
+id = "streams-complex-beside-map"  # an output of the graph without a name beside a -map (was lost)
+row = 10
+cmd = "ffmpeg -v error -y -i {in} -t 1 -filter_complex \"[0:v]scale=320:-2\" -map 0:a -c:v libx264 -crf 12 out.mp4"
+clips = ["h264_1080"]
+check = ["codecs", "files"]
+tol = { psnr = 34, max_err = 0.5, samples = 8192 }
+
+[[case]]
+id = "stdout-framemd5"  # a format to a pipe (a file called - was made)
+row = 13
+cmd = "ffmpeg -v error -i {in} -t 0.5 -vf scale=160:-2 -an -f framemd5 -"
+clips = ["h264_1080"]
+check = ["stdout"]
+tol = { ignore_lines = "^#software" }
+
+[[case]]
+id = "stdout-mp4"  # MP4 cannot go to a pipe in either
+row = 13
+cmd = "ffmpeg -v error -i {in} -t 0.5 -an -f mp4 -"
+clips = ["h264_1080"]
+expect_fail = { ffmpeg = [234], retina = [1], says = "does not support non seekable output" }
+
+[[case]]
+id = "overlay-yuva420p"  # format=yuva420p keeps the transparency (a black box before)
+row = 8
+setup = "ffmpeg -v error -y -f lavfi -i color=red:s=200x120:d=0.04 -frames:v 1 -vf \"format=rgba,geq=r=255:g='X':b='Y':a='if(lt(X,60),0,if(lt(X,120),128,255))'\" logo.png"
+cmd = "ffmpeg -v error -y -i {in} -i logo.png -filter_complex \"[1:v]format=yuva420p[l];[0:v][l]overlay=40:40,scale=640:-2\" -frames:v 1 -update 1 out.png"
+clips = ["h264_1080"]
+tol = { psnr = 38, psnr_chroma = 34 }
+
+[[case]]
+id = "webp-alpha"  # a transparent picture stays transparent
+row = 13
+setup = "ffmpeg -v error -y -f lavfi -i color=red:s=200x120:d=0.04 -frames:v 1 -vf \"format=rgba,geq=r=255:g='X':b='Y':a='if(lt(X,60),0,if(lt(X,120),128,255))'\" logo.png"
+cmd = "ffmpeg -v error -y -i logo.png -c:v libwebp -lossless 1 out.webp"
+clips = ["h264_1080"]
+check = ["codecs", "files", "probe:stream=pix_fmt,width,height"]
+tol = { psnr = 40 }
+
+[[case]]
+id = "drawtext-fontfile"  # the font that is asked for (Liberation Sans was drawn)
+row = 3
+files = { "t.txt" = "Retina 0.8 Gg\n" }
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf:textfile=t.txt:fontsize=40:fontcolor=white:x=20:y=20\" -frames:v 1 -update 1 out.png"
+clips = ["h264_1080"]
+tol = { psnr = 30 }
+
+[[case]]
+id = "subtitles-no-glyph"  # a character the font lacks (boxes before)
+row = 8
+files = { "s.srt" = "1\n00:00:00,000 --> 00:00:02,000\n你好\n" }
+cmd = "ffmpeg -v error -y -i {in} -t 0.2 -vf \"scale=640:-2,subtitles=s.srt\" -an -c:v libx264 out.mp4"
+clips = ["h264_1080"]
+refuses = "U\\+4F60\\), which the font Arial does not have"
+
+[[case]]
+id = "subtitles-tags-and-box"  # bold, position, colour and a box (were ignored)
+row = 8
+files = { "s.srt" = "1\n00:00:00,000 --> 00:00:02,000\n{\\an8}<i>Top</i> line\n" }
+cmd = "ffmpeg -v error -y -i {in} -vf \"scale=640:-2,subtitles=s.srt:force_style='BorderStyle=3,Outline=2,OutlineColour=&H00802000,FontSize=28'\" -frames:v 1 -update 1 out.png"
+clips = ["h264_1080"]
+tol = { psnr = 26, psnr_chroma = 30 }
+
+[[case]]
+id = "probe-level-number"  # -v 0: only the answer, nothing on stderr
+row = 1
+cmd = "ffprobe -v 0 -show_entries format=duration -of csv=p=0 {in}"
+clips = ["h264_1080"]
+check = ["stdout"]
+tol = { abs = 0.002 }
+
+[[case]]
+id = "probe-every-stream"  # subtitles and covers too, with their tags
+row = 1
+files = { "s.srt" = "1\n00:00:00,100 --> 00:00:00,900\nhello\n" }
+setup = "ffmpeg -v error -y -i {in} -i s.srt -t 1 -map 0:v -map 0:a -map 1 -c:v copy -c:a copy -c:s mov_text -metadata:s:s language=spa subs.mp4"
+cmd = "ffprobe -v error -show_entries stream=index,codec_name,codec_type:stream_tags=language,handler_name:format=nb_streams -of json subs.mp4"
+clips = ["h264_1080"]
+check = ["stdout"]
+
+[[case]]
+id = "loop-input"  # -stream_loop (was read and not applied)
+row = 10
+setup = "ffmpeg -v error -y -i {in} -t 1 -vf scale=320:-2 -c:v libx264 -c:a aac short.mp4"
+cmd = "ffmpeg -v error -y -stream_loop 2 -i short.mp4 -c:v libx264 -crf 12 -c:a aac out.mp4"
+clips = ["h264_1080"]
+tol = { psnr = 34, max_err = 0.6, samples = 8192 }
+
+[[case]]
+id = "music-under-copied-video"  # the most searched recipe: copy the picture, encode the new sound
+row = 12
+setup = "ffmpeg -v error -y -f lavfi -i sine=440:d=1 -c:a pcm_s16le tone.wav"
+cmd = "ffmpeg -v error -y -i {in} -stream_loop -1 -i tone.wav -map 0:v -map 1:a -c:v copy -c:a aac -shortest out.mp4"
+clips = ["h264_1080"]
+check = ["codecs", "files"]
+tol = { psnr = 60, max_err = 0.3, samples = 8192 }
+
+[[case]]
+id = "copy-video-filter-audio"
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -c:v copy -af volume=0.5 -c:a aac out.mp4"
+clips = ["h264_1080"]
+check = ["codecs", "files"]
+tol = { psnr = 60, max_err = 0.3, samples = 8192 }
+
+[[case]]
+id = "extract-audio-copy"  # -vn -c:a copy out.m4a
+row = 4
+cmd = "ffmpeg -v error -y -i {in} -vn -c:a copy out.m4a"
+clips = ["h264_1080"]
+check = ["codecs", "files"]
+tol = { max_err = 0.001, samples = 2048 }
+
+[[case]]
+id = "copy-to-mkv"
+row = 6
+cmd = "ffmpeg -v error -y -i {in} -c copy out.mkv"
+clips = ["h264_1080"]
+refuses = "stream copy into out.mkv is not supported"
+
+[[case]]
+id = "encoder-by-name"  # an encoder Retina does not have is named, not replaced by another
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 0.2 -an -c:v libx265 out.mp4"
+clips = ["h264_1080"]
+refuses = "video encoder 'libx265' is not available"
+
+[[case]]
+id = "preset-unknown"
+row = 9
+cmd = "ffmpeg -v error -y -i {in} -t 0.2 -an -c:v libx264 -preset bogus out.mp4"
+clips = ["h264_1080"]
+expect_fail = { ffmpeg = [234], retina = [1], says = "preset bogus" }
+check = ["exit"]
+
+[[case]]
+id = "pad-aspect"
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -vf scale=320:180,pad=aspect=1:y=-1 -frames:v 1 -update 1 out.png"
+clips = ["h264_1080"]
+tol = { psnr = 38, psnr_chroma = 34 }
+
+[[case]]
+id = "gif-diff-rectangle"  # the GIF recipe's options: stats_mode, diff_mode, bayer_scale
+row = 13
+setup = "ffmpeg -v error -y -i {in} -t 1 -vf \"fps=5,scale=160:-2:flags=accurate_rnd+full_chroma_int,palettegen=stats_mode=diff\" p.png"
+cmd = "ffmpeg -v error -y -i {in} -i p.png -t 1 -filter_complex \"[0:v]fps=5,scale=160:-2[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle\" out.gif"
+clips = ["h264_1080"]
+tol = { psnr = 28, psnr_chroma = 24 }
+
+[[case]]
+id = "shortest-apad-tpad"  # Padding on both streams ends with -shortest.
+row = 12
+cmd = "ffmpeg -v error -y -i {in} -vf scale=320:-2,tpad=stop_mode=clone:stop_duration=1 -af apad -shortest -c:v libx264 -crf 12 -c:a aac out.mp4"
+clips = ["h264_1080"]
+tol = { psnr = 34, max_err = 0.6, samples = 8192 }
+
+[[case]]
+id = "scale-in-range-alone"  # in_range=pc converts to the picture's own range (was only a tag)
+row = 7
+cmd = "ffmpeg -v error -y -i {in} -t 0.2 -vf scale=640:-2:in_range=pc -an -pix_fmt yuv420p -f rawvideo out.yuv"
+clips = ["h264_1080"]
+check = ["raw"]
+tol = { raw_psnr = 48 }
+
+[[case]]
+id = "audio-start-label"  # first_pts close to the start only renumbers it
+row = 5
+cmd = "ffmpeg -v error -y -i {in} -t 1 -vn -af aresample=first_pts=20,aresample=22050:osf=s16 out.wav"
+clips = ["h264_1080"]
+tol = { max_err = 0.001, samples = 0 }
+
+[[case]]
+id = "raw-ten-bits"  # raw bytes of a 10-bit source: not 8-bit ones in silence
+row = 14
+cmd = "ffmpeg -v error -y -i {in} -frames:v 1 -an -f rawvideo out.yuv"
+clips = ["traffic42"]
+refuses = "add -pix_fmt yuv420p"
+
+[[case]]
+id = "overlay-palette-png"  # a logo saved with a palette (pngquant), with its transparency
+row = 8
+setup = "ffmpeg -v error -y -f lavfi -i color=red:s=200x120:d=0.04 -frames:v 1 -filter_complex \"format=rgba,geq=r='X':g=40:b='2*Y':a='if(lt(X,60),0,255)',split[a][b];[a]palettegen[p];[b][p]paletteuse\" -c:v png logo.png"
+cmd = "ffmpeg -v error -y -i {in} -i logo.png -filter_complex \"overlay=40:40,scale=640:-2\" -frames:v 1 -update 1 out.png"
+clips = ["h264_1080"]
+tol = { psnr = 38, psnr_chroma = 34 }
