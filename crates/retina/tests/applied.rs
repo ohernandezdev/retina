@@ -78,7 +78,11 @@ fn a_logo_keeps_its_transparency_in_yuva420p() {
 fn pictures_keep_their_alpha_in_every_format_that_has_it() {
     let d = tmp("applied", "alpha");
     let src = logo(&d);
-    for (name, opts) in [("out.png", &[][..]), ("out.webm", &["-c:v", "libvpx-vp9", "-crf", "10"])] {
+    for (name, opts) in [
+        ("out.png", &[][..]),
+        #[cfg(retina_libvpx)]
+        ("out.webm", &["-c:v", "libvpx-vp9", "-crf", "10"]),
+    ] {
         ok(&d, &[&src[..], opts, &["-frames:v", "1", name]].concat());
         let decoder: &[&str] = if name.ends_with("webm") { &["-c:v", "libvpx-vp9"] } else { &[] };
         let b = ok(&d, &[decoder, &["-i", name, "-frames:v", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "-"]].concat());
@@ -98,6 +102,16 @@ fn pictures_keep_their_alpha_in_every_format_that_has_it() {
     // Without a palette of its own FFmpeg's GIF is opaque too.
     let b = write(&["-filter_complex", "split[a][b];[a]palettegen[p];[b][p]paletteuse"], "out.gif");
     assert!(b.windows(4).any(|w| w[..3] == [0x21, 0xF9, 4] && w[3] & 1 == 1), "{:x?}", &b[..40]);
+}
+
+#[cfg(not(retina_libvpx))]
+#[test]
+fn webm_encoding_names_the_missing_encoder() {
+    let d = tmp("applied", "no-libvpx");
+    let src = logo(&d);
+    for opts in [&[][..], &["-c:v", "libvpx-vp9"]] {
+        stops(&d, &[&src[..], opts, &["-frames:v", "1", "out.webm"]].concat(), 69, "VP8/VP9 encoding needs libvpx");
+    }
 }
 
 const FONT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/DejaVuSansMono.ttf");
@@ -425,7 +439,14 @@ fn probe(d: &Path, args: &[&str]) -> String {
 fn a_speed_change_is_in_every_container() {
     let d = tmp("applied", "speed");
     ok(&d, &["-f", "lavfi", "-i", "testsrc2=s=64x48:r=10:d=2", "in.mp4"]);
-    for out in ["out.mp4", "out.mkv", "out.webm", "out.gif", "out.nut"] {
+    for out in [
+        "out.mp4",
+        "out.mkv",
+        #[cfg(retina_libvpx)]
+        "out.webm",
+        "out.gif",
+        "out.nut",
+    ] {
         let frames = |args: &[&str]| {
             ok(&d, &[&["-y", "-i", "in.mp4"], args, &[out]].concat());
             if out == "out.gif" {

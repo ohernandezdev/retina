@@ -39,7 +39,10 @@ fn keeps(dir: &Path, args: &[&str], code: i32, says: &str) {
 fn clip(d: &Path) {
     let src = ["-y", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=1", "-f", "lavfi", "-i", "sine=d=1"];
     ok(d, &[&src[..], &["-c:v", "libx264", "-c:a", "aac", "in.mp4"]].concat());
+    #[cfg(retina_libvpx)]
     ok(d, &["-y", "-i", "in.mp4", "-c:v", "libvpx-vp9", "-c:a", "libopus", "in.webm"]);
+    #[cfg(not(retina_libvpx))]
+    std::fs::write(d.join("in.webm"), include_bytes!("fixtures/vp9_opus_ts0.1.webm")).unwrap();
     ok(d, &["-y", "-i", "in.mp4", "in.mkv"]);
 }
 
@@ -105,7 +108,10 @@ fn a_failed_job_keeps_the_file_that_was_there() {
         keeps(&d, &["-y", "-i", "gone.mp4", &name], 1, "No such file");
         let bad = if sound { ["-af", "atempo=0.001"] } else { ["-vf", "crop=9999:9999"] };
         keeps(&d, &[&["-y", "-i", "in.mp4"], alone, &bad[..], &[&name]].concat(), 1, "");
-        if !sound {
+        if e == "webm" && !cfg!(retina_libvpx) {
+            // The missing encoder stops the job before the sixth frame.
+            keeps(&d, &["-y", "-i", "in.mp4", &name], 69, "VP8/VP9 encoding needs libvpx");
+        } else if !sound {
             let late = ["-vf", "drawtext=text='%{eif\\:if(gt(n\\,5)\\,1/0\\,n)\\:q}'"];
             keeps(&d, &[&["-y", "-i", "in.mp4"], alone, &late, &[&name]].concat(), 1, "");
         }
@@ -168,6 +174,9 @@ fn a_pipe_gets_the_bytes() {
         (&["-frames:v", "1", "-f", "image2pipe", "-c:v", "png"], b"\x89PNG"),
         (&["-frames:v", "2", "-f", "image2pipe"], b"\xff\xd8\xff"),
         (&["-f", "image2", "-frames:v", "1", "-c:v", "bmp"], b"BM"),
+        #[cfg(not(retina_libvpx))]
+        (&["-vn", "-f", "webm"], b"\x1a\x45\xdf\xa3"),
+        #[cfg(retina_libvpx)]
         (&["-f", "webm"], b"\x1a\x45\xdf\xa3"),
         (&["-f", "matroska"], b"\x1a\x45\xdf\xa3"),
         (&["-f", "gif"], b"GIF89a"),
