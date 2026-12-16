@@ -123,6 +123,8 @@ Try your everyday FFmpeg command. [Tell us if Retina gets it wrong](https://gith
 
 [Reference](docs/REFERENCE.md) · [Six examples](docs/CASE_STUDIES.md) · [Method](docs/BENCHMARK.md) · [Every question](docs/benchmark/agent-r2-questions.md) · [Speed and memory](docs/bench/speed-final.md)
 
+The [Retina Motion roadmap](docs/retina-motion.md) proposes a motion analysis engine and an agent skill for reviewing recordings of interactive experiences and verifying fixes.
+
 ## Credits and licence
 
 Footage in the clip and stills: [Segovia Spain 4k Drone](https://www.youtube.com/watch?v=Xx-5LK-nin8) by dr0nArt3 · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Cut, scaled and labelled.
