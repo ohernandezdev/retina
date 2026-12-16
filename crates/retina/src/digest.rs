@@ -1804,8 +1804,9 @@ fn manifest(
             parts.push(plural(count(k), one, many));
         }
     }
-    if !prep.discontinuities.is_empty() {
-        parts.push(plural(prep.discontinuities.len(), "localized visual discontinuity", "localized visual discontinuities"));
+    let confirmed = prep.discontinuities.iter().filter(|c| c.geometry_confirmed).count();
+    if confirmed > 0 {
+        parts.push(plural(confirmed, "localized visual discontinuity", "localized visual discontinuities"));
     }
     if prep.sheets.iter().any(|s| s.kind == "text") {
         parts.push("changed text rows".into());
@@ -1953,21 +1954,25 @@ fn manifest(
         m["shots_total"] = json!(shots.len());
         m["shots_file"] = json!(SHOTS_FILE);
     }
-    if !prep.discontinuities.is_empty() {
+    for (confirmed, key, total_key) in
+        [(true, "visual_discontinuities", "visual_discontinuities_total"), (false, "localized_transitions", "localized_transitions_total")]
+    {
         let listed = if legend { 20 } else { 3 };
-        m["visual_discontinuities"] = json!(prep
-            .discontinuities
-            .iter()
-            .take(listed)
-            .map(|c| json!({
-                "transition": if c.abrupt { "cut" } else { "blend" },
-                "start_s": secs(src, c.start),
-                "end_s": end_secs(src, c.end),
-                "frame_range": [c.start, c.end + 1]
-            }))
-            .collect::<Vec<_>>());
-        if prep.discontinuities.len() > listed {
-            m["visual_discontinuities_total"] = json!(prep.discontinuities.len());
+        let changes = prep.discontinuities.iter().filter(|c| c.geometry_confirmed == confirmed);
+        let total = changes.clone().count();
+        if total > 0 {
+            m[key] = json!(changes
+                .take(listed)
+                .map(|c| json!({
+                    "transition": if c.abrupt { "cut" } else { "blend" },
+                    "start_s": secs(src, c.start),
+                    "end_s": end_secs(src, c.end),
+                    "frame_range": [c.start, c.end + 1]
+                }))
+                .collect::<Vec<_>>());
+        }
+        if total > listed {
+            m[total_key] = json!(total);
         }
     }
     if !audio.is_null() {
@@ -2779,6 +2784,7 @@ fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
     if plan.dropped > 0
         || prep.stutters.len() > m["stutters"].as_array().unwrap().len()
         || m.get("visual_discontinuities_total").is_some()
+        || m.get("localized_transitions_total").is_some()
         || prep.sheets.len() > m["sheets"].as_array().unwrap().len()
         || plan.events.len() > b["top_events"].as_array().unwrap().len()
         || m["coverage"]["recommended"]["gaps_total"].as_u64().unwrap_or(0) > 0
@@ -2824,7 +2830,17 @@ fn brief(m: &Value) -> Value {
         .filter_map(|i| i["tokens"].as_u64())
         .sum();
     out["image_tokens"] = json!(image_tokens);
-    for k in ["title_window", "coverage", "uncovered", "final_state", "stutter_totals", "visual_discontinuities", "visual_discontinuities_total"] {
+    for k in [
+        "title_window",
+        "coverage",
+        "uncovered",
+        "final_state",
+        "stutter_totals",
+        "visual_discontinuities",
+        "visual_discontinuities_total",
+        "localized_transitions",
+        "localized_transitions_total",
+    ] {
         if let Some(v) = m.get(k) {
             out[k] = v.clone();
         }
@@ -2922,6 +2938,9 @@ pub fn analyze_text(v: &Value) -> String {
     }
     for c in v["visual_discontinuities"].as_array().into_iter().flatten() {
         s += &format!("  visual discontinuity ({}) at {}s..{}s\n", c["transition"].as_str().unwrap_or(""), c["start_s"], c["end_s"]);
+    }
+    for c in v["localized_transitions"].as_array().into_iter().flatten() {
+        s += &format!("  localized {} at {}s..{}s\n", c["transition"].as_str().unwrap_or(""), c["start_s"], c["end_s"]);
     }
     let n = v["images"].as_array().map(|a| a.len()).unwrap_or(0) + v["sheets"].as_array().map(|a| a.len()).unwrap_or(0);
     s += &format!("{n} images in {} ({} ms); index: manifest.json\n", v["out_dir"].as_str().unwrap_or(""), v["elapsed_ms"]);

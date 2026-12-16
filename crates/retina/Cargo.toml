@@ -1,6 +1,6 @@
 [package]
 name = "retina"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 description = "FFmpeg's command line for AI agents: ffmpeg and ffprobe options, filters and log lines in one Rust binary that does not link or call FFmpeg."
 license = "MIT"

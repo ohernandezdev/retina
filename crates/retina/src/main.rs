@@ -43,7 +43,8 @@ FAIL. With --json a failure is also printed on stdout as {\"error\": \"...\"}.";
 const ANALYZE_HELP: &str = "Output, in <OUT>:
   manifest.json   events (exact ms, bounding box, kind), images (file name, kind, event,
                   tokens), stutters and their uncapped stutter_totals, token estimate.
-                  Full scans report localized cuts or blends in visual_discontinuities.
+                  Full scans report subject geometry changes in visual_discontinuities
+                  and other localized cuts or blends in localized_transitions.
                   Printed to stdout with --json.
                   Image files are in the directory the manifest names as out_dir.
   sheet_NN_<kind>.png           overview with times burned in: shots, slides, timeline,
@@ -88,7 +89,7 @@ Examples:
 const QA_HELP: &str = "Checks, each reported with start_s and end_s:
   black_gap / black_start / black_end / all_black   unexpected black (fail if >= 3 s mid-video)
   freeze / judder                                   repeated frames while the picture moves
-  visual_discontinuity                             part of the picture cuts or blends while nearby detail stays in place
+  visual_discontinuity                             a subject changes size or position through a cut or blend
   flash                                             a one- or two-frame glitch unlike its neighbours
   no_audio / muted_audio / audio_clipping / audio_gap
   duration_mismatch                                 audio and video lengths differ (fail if >= 1 s)

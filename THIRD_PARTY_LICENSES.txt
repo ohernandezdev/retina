@@ -9,7 +9,7 @@ section 3 every Rust crate compiled into the binary, with its own licence and no
 full (generated from the locked sources); section 4 the licence texts; sections 5 and 6 the
 copyright notices inside the source files that are compiled, with their terms (generated too).
 
-The component list is taken from the locked dependency graph (Cargo.lock) of retina 0.8.1,
+The component list is taken from the locked dependency graph (Cargo.lock) of retina 0.8.2,
 for all four release targets.
 
 Contents

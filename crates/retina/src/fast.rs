@@ -536,7 +536,7 @@ pub fn repeat_runs(delta: &[f32]) -> Vec<Repeat> {
 
 /// Luma changes retain their full weight, and a colour-only change can also rule out a repeat.
 pub(crate) fn frame_differences(a: [&[u8]; 3], b: [&[u8]; 3]) -> (f32, f32) {
-    let sad = |x: &[u8], y: &[u8]| x.iter().zip(y).map(|(p, q)| p.abs_diff(*q) as u64).sum::<u64>();
+    use crate::ff::filters::sad::sad;
     let dy = sad(a[0], b[0]);
     let n: usize = a.iter().map(|p| p.len()).sum();
     let combined = (dy + 2 * sad(a[1], b[1]) + 2 * sad(a[2], b[2])) as f32 / n.max(1) as f32;

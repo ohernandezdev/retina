@@ -8,7 +8,6 @@ use crate::media::audio;
 use crate::video;
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -75,19 +74,20 @@ fn motion_preserves_both_luma_and_colour_changes() {
     assert_eq!(differences(&black, &black).1, 0.0);
 }
 
-fn pass(src: &VideoSource) -> Result<Pass> {
+fn pass(video: &crate::media::decode::Video, src: &VideoSource) -> Result<Pass> {
     let (w, h) = fast::scan_size(src);
     let mut p = Pass { mean_y: vec![], top_y: vec![], max_c: vec![], delta: vec![], motion_delta: vec![], glitches: vec![], discontinuities: vec![] };
     let mut continuity = crate::continuity::Detector::new(w, h);
     // The last four frames, for flash detection.
-    let mut ring: VecDeque<Planes> = VecDeque::new();
+    let mut ring = std::collections::VecDeque::with_capacity(4);
     let diff = |a: &Planes, b: &Planes| differences(a, b).0;
-    video::decode_yuv(&src.path, w, h.max(2), None, |k, y, u, v| {
-        continuity.push(k, fast::time_of(src, k), y);
+    video::decode_yuv_owned_from(video, w, h, |k, frame| {
+        let (y, u, v) = (frame.y, frame.u, frame.v);
+        continuity.push(k, fast::time_of(src, k), &y);
         let n = y.len() as f32;
-        p.mean_y.push(y.iter().map(|&x| x as u32).sum::<u32>() as f32 / n);
         let mut hist = [0u32; 256];
         y.iter().for_each(|&x| hist[x as usize] += 1);
+        p.mean_y.push(hist.iter().enumerate().map(|(y, count)| y as u32 * count).sum::<u32>() as f32 / n);
         let mut acc = 0u32;
         let lim = (y.len() as f32 * 0.999) as u32;
         p.max_c.push(u.iter().chain(v.iter()).map(|&c| c.abs_diff(128)).max().unwrap_or(0));
@@ -99,28 +99,27 @@ fn pass(src: &VideoSource) -> Result<Pass> {
                 })
                 .unwrap_or(255) as u8,
         );
-        let cur = (y.to_vec(), u.to_vec(), v.to_vec());
-        let (delta, motion) = ring.back().map(|b| differences(b, &cur)).unwrap_or_default();
+        let cur = (y, u, v);
+        let (delta, motion) = ring.back().map(|(b, _)| differences(b, &cur)).unwrap_or_default();
         p.delta.push(delta);
         p.motion_delta.push(motion);
-        ring.push_back(cur);
-        if ring.len() > 4 {
+        if ring.len() == 4 {
             ring.pop_front();
         }
+        ring.push_back((cur, delta));
         // With frames a, b, c (and d): b is a flash when it differs from a and c, and a ~ c.
         // A two-frame flash: b and c differ from a and d, and a ~ d.
         let len = ring.len();
         if len >= 3 {
-            let (a, b, c) = (&ring[len - 3], &ring[len - 2], &ring[len - 1]);
-            let (ab, bc, ac) = (diff(a, b), diff(b, c), diff(a, c));
-            if ab > 18.0 && bc > 18.0 && ac < 0.3 * ab.min(bc) {
+            let ((a, _), (b, ab), (c, bc)) = (&ring[len - 3], &ring[len - 2], &ring[len - 1]);
+            if *ab > 18.0 && *bc > 18.0 && diff(a, c) < 0.3 * ab.min(*bc) {
                 p.glitches.push((k - 1, 1, mean_rgb(b)));
             }
         }
         if len >= 4 {
-            let (a, b, c, d) = (&ring[0], &ring[1], &ring[2], &ring[3]);
-            let (ab, cd, ad, bc) = (diff(a, b), diff(c, d), diff(a, d), diff(b, c));
-            if ab > 18.0 && cd > 18.0 && ad < 0.3 * ab.min(cd) && bc < 0.5 * ab.min(cd) && !p.glitches.iter().any(|g| g.0 + 1 >= k - 2) {
+            let ((a, _), (b, ab), (_, bc), (d, cd)) = (&ring[0], &ring[1], &ring[2], &ring[3]);
+            let edge = ab.min(*cd);
+            if edge > 18.0 && *bc < 0.5 * edge && diff(a, d) < 0.3 * edge && !p.glitches.iter().any(|g| g.0 + 1 >= k - 2) {
                 p.glitches.push((k - 2, 2, mean_rgb(b)));
             }
         }
@@ -213,7 +212,7 @@ pub fn qa_brief(o: &QaOpts) -> Result<Value> {
 
 fn report(o: &QaOpts, brief: bool) -> Result<Value> {
     let t0 = Instant::now();
-    let video = crate::media::decode::Video::open(&o.video)?;
+    let mut video = crate::media::decode::Video::open(&o.video)?;
     let (src, meta) = video::source_of(&video, &o.video);
     let dur = fast::time_of(&src, src.frames());
     // A demuxer that converts each edit to whole media ticks can drift
@@ -230,8 +229,10 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
     }
     let drift = worst as f64 / (media * movie) as f64;
     let clock_drift = drift > 0.000001 && worst * 2 > movie;
-    drop(video);
-    let (p, audio_res) = rayon::join(|| pass(&src), || if o.no_audio { Ok(None) } else { audio::measure_file(&o.video, &Default::default()) });
+    // Keep thumbnail read-ahead modest while decoding jobs in parallel.
+    video.mapped_buffer = Some(16 << 20);
+    let (p, audio_res) =
+        if o.no_audio { (pass(&video, &src), Ok(None)) } else { rayon::join(|| pass(&video, &src), || audio::measure_file(&o.video, &Default::default())) };
     let p = p?;
     let n = p.mean_y.len();
     let fps = src.fps;
@@ -358,14 +359,14 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
         });
     }
 
-    for change in &p.discontinuities {
+    for change in p.discontinuities.iter().filter(|change| change.geometry_confirmed) {
         let transition = if change.abrupt { "a cut" } else { "a short blend" };
         issues.push(Issue {
             sev: Sev::Warn,
             kind: "visual_discontinuity",
             start: t(change.start as usize),
             end: t(change.end as usize + 1),
-            msg: format!("part of the picture changes through {transition} while background detail stays in place"),
+            msg: format!("a subject changes size or position through {transition} while background detail stays in place"),
         });
     }
 

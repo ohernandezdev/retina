@@ -74,6 +74,8 @@ pub struct Video {
     /// 8 bits (the CPU decoders always do): for a consumer that reads the samples themselves
     /// (the scene score, as FFmpeg's select computes it on 10-bit pictures). Needs `hi_ok`.
     pub hi_hw: bool,
+    /// Optional smaller queue for mapped frames waiting behind the current decode job.
+    pub(crate) mapped_buffer: Option<usize>,
     /// Sample index -> display index (`None`: hidden by the edit list).
     sample_disp: Vec<Option<usize>>,
     /// Where decoding can start, ascending: key frames a fresh decoder can start on without
@@ -188,6 +190,7 @@ impl Video {
             reads: std::sync::atomic::AtomicU8::new(3),
             hi_ok: false,
             hi_hw: false,
+            mapped_buffer: None,
             width,
             height,
             codec,
@@ -577,6 +580,7 @@ impl Video {
         // instead (below): every core can work on a GOP of its own, and a run blocks only when
         // its frames would push the buffer past the budget while an earlier run is consumed.
         let in_flight = if held > 0 { (budget.min(1_500_000_000) / per_job).clamp(2, threads * 2) } else { threads * 2 };
+        let queue_budget = self.mapped_buffer.map_or(budget, |limit| limit.min(budget));
         // Bytes of decoded frames waiting for the consumer.
         let used = AtomicUsize::new(0);
 
@@ -650,7 +654,7 @@ impl Video {
                                     ready.notify_all();
                                     // Wait while the buffer is over budget, unless the consumer is
                                     // on this run (it must always progress).
-                                    while j != g.1 && used.load(Ordering::SeqCst) > budget && !abort.load(Ordering::SeqCst) {
+                                    while j != g.1 && used.load(Ordering::SeqCst) > queue_budget && !abort.load(Ordering::SeqCst) {
                                         g = ready.wait(g).unwrap();
                                     }
                                 }

@@ -394,73 +394,89 @@ fn area_taps(n: usize, m: usize) -> Vec<(usize, Vec<u32>)> {
 
 /// Area-downscale (or upscale by replication) one plane to `dw × dh`.
 pub fn scale_plane(src: &[u8], sw: usize, sh: usize, stride: usize, dw: usize, dh: usize) -> Vec<u8> {
-    if sw == dw && sh == dh {
-        let mut o = Vec::with_capacity(dw * dh);
-        for r in 0..sh {
-            o.extend_from_slice(&src[r * stride..r * stride + sw]);
+    AreaScale::new(sw, sh, dw, dh).apply(src, stride)
+}
+
+struct AreaScale {
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    horizontal: Vec<(usize, Vec<u32>)>,
+    vertical: Vec<(usize, Vec<u32>)>,
+    used_rows: Vec<bool>,
+}
+
+impl AreaScale {
+    fn new(sw: usize, sh: usize, dw: usize, dh: usize) -> Self {
+        let mut plan = Self { sw, sh, dw, dh, horizontal: vec![], vertical: vec![], used_rows: vec![] };
+        if sw == dw && sh == dh {
+            return plan;
         }
-        return o;
-    }
-    let hx = area_taps(sw, dw);
-    // Vertical weights at 14 bits so that the sums stay in u32.
-    let vy: Vec<(usize, Vec<u32>)> = area_taps(sh, dh)
-        .into_iter()
-        .map(|(f, w)| {
-            let mut w: Vec<u32> = w.iter().map(|x| (x + 2) >> 2).collect();
-            let s: u32 = w.iter().sum();
-            let big = w.iter().enumerate().max_by_key(|(_, v)| **v).map(|(k, _)| k).unwrap_or(0);
-            w[big] = (w[big] as i64 + 16384 - s as i64) as u32;
-            (f, w)
-        })
-        .collect();
-    // Horizontal pass, only on the source rows the output uses; results at 8.8 fixed point.
-    let mut tmp = vec![0u32; dw * sh];
-    let mut used = vec![false; sh];
-    for (first, w) in &vy {
-        for k in 0..w.len() {
-            used[first + k] = true;
-        }
-    }
-    let flat: Vec<(usize, usize, usize)> = {
-        let mut off = 0;
-        hx.iter()
+        plan.horizontal = area_taps(sw, dw);
+        // Vertical weights at 14 bits so that the sums stay in u32.
+        plan.vertical = area_taps(sh, dh)
+            .into_iter()
             .map(|(f, w)| {
-                let r = (*f, off, w.len());
-                off += w.len();
-                r
+                let mut w: Vec<u32> = w.iter().map(|x| (x + 2) >> 2).collect();
+                let s: u32 = w.iter().sum();
+                let big = w.iter().enumerate().max_by_key(|(_, v)| **v).map(|(k, _)| k).unwrap_or(0);
+                w[big] = (w[big] as i64 + 16384 - s as i64) as u32;
+                (f, w)
             })
-            .collect()
-    };
-    let weights: Vec<u32> = hx.iter().flat_map(|(_, w)| w.iter().copied()).collect();
-    for r in 0..sh {
-        if !used[r] {
-            continue;
+            .collect();
+        plan.used_rows = vec![false; sh];
+        for (first, w) in &plan.vertical {
+            plan.used_rows[*first..*first + w.len()].fill(true);
         }
-        let row = &src[r * stride..r * stride + sw];
-        let out = &mut tmp[r * dw..(r + 1) * dw];
-        for (x, &(first, off, n)) in flat.iter().enumerate() {
-            let mut acc = 0u32;
-            for k in 0..n {
-                acc += row[first + k] as u32 * weights[off + k];
-            }
-            out[x] = acc >> 8;
-        }
+        plan
     }
-    let mut o = vec![0u8; dw * dh];
-    let mut acc = vec![0u32; dw];
-    for (y, (first, w)) in vy.iter().enumerate() {
-        acc.iter_mut().for_each(|a| *a = 0);
-        for (k, &wk) in w.iter().enumerate() {
-            let row = &tmp[(first + k) * dw..(first + k + 1) * dw];
-            for (a, &v) in acc.iter_mut().zip(row) {
-                *a += v * wk;
+
+    fn apply(&self, src: &[u8], stride: usize) -> Vec<u8> {
+        let Self { sw, sh, dw, dh, .. } = *self;
+        if sw == dw && sh == dh {
+            let mut o = Vec::with_capacity(dw * dh);
+            for r in 0..sh {
+                o.extend_from_slice(&src[r * stride..r * stride + sw]);
+            }
+            return o;
+        }
+        // Horizontal pass, only on the source rows the output uses; results at 8.8 fixed point.
+        let mut tmp = vec![0u32; dw * sh];
+        for r in 0..sh {
+            if !self.used_rows[r] {
+                continue;
+            }
+            let row = &src[r * stride..r * stride + sw];
+            let out = &mut tmp[r * dw..(r + 1) * dw];
+            for (sample, (first, weights)) in out.iter_mut().zip(&self.horizontal) {
+                let input = &row[*first..*first + weights.len()];
+                let acc: u32 = match (input, weights.as_slice()) {
+                    ([a], [x]) => u32::from(*a) * x,
+                    ([a, b], [x, y]) => u32::from(*a) * x + u32::from(*b) * y,
+                    ([a, b, c], [x, y, z]) => u32::from(*a) * x + u32::from(*b) * y + u32::from(*c) * z,
+                    ([a, b, c, d], [x, y, z, t]) => u32::from(*a) * x + u32::from(*b) * y + u32::from(*c) * z + u32::from(*d) * t,
+                    _ => input.iter().zip(weights).map(|(&v, &w)| u32::from(v) * w).sum(),
+                };
+                *sample = acc >> 8;
             }
         }
-        for (o, &a) in o[y * dw..(y + 1) * dw].iter_mut().zip(&acc) {
-            *o = ((a + (1 << 21)) >> 22).min(255) as u8;
+        let mut o = vec![0u8; dw * dh];
+        let mut acc = vec![0u32; dw];
+        for (y, (first, w)) in self.vertical.iter().enumerate() {
+            acc.iter_mut().for_each(|a| *a = 0);
+            for (k, &wk) in w.iter().enumerate() {
+                let row = &tmp[(first + k) * dw..(first + k + 1) * dw];
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a += v * wk;
+                }
+            }
+            for (o, &a) in o[y * dw..(y + 1) * dw].iter_mut().zip(&acc) {
+                *o = ((a + (1 << 21)) >> 22).min(255) as u8;
+            }
         }
+        o
     }
-    o
 }
 
 /// Area-resample a 4:2:0 picture to `w × h` (any size; chroma `ceil(w/2) × ceil(h/2)`).
@@ -495,21 +511,32 @@ fn expand_lut() -> [u8; 256] {
 
 /// Limited-range 4:2:0 at `dw × dh` (both even), whatever the source range.
 pub fn yuv420(p: &Planes, full_range: bool, dw: usize, dh: usize) -> Yuv {
-    let (cw, ch) = (p.w.div_ceil(2), p.h.div_ceil(2));
-    let mut o = Yuv {
-        w: dw,
-        h: dh,
-        y: scale_plane(p.y, p.w, p.h, p.sy, dw, dh),
-        u: scale_plane(p.u, cw, ch, p.suv, dw / 2, dh / 2),
-        v: scale_plane(p.v, cw, ch, p.suv, dw / 2, dh / 2),
-    };
-    if full_range {
-        o.y.iter_mut().for_each(|v| *v = (16 + (*v as u32 * 219 + 127) / 255) as u8);
-        for c in [&mut o.u, &mut o.v] {
-            c.iter_mut().for_each(|v| *v = (128 + ((*v as i32 - 128) * 224 + if *v >= 128 { 127 } else { -127 }) / 255) as u8);
-        }
+    Yuv420Scaler::new(p.w, p.h, dw, dh).apply(p, full_range)
+}
+
+pub(crate) struct Yuv420Scaler {
+    luma: AreaScale,
+    chroma: AreaScale,
+}
+
+impl Yuv420Scaler {
+    pub(crate) fn new(sw: usize, sh: usize, dw: usize, dh: usize) -> Self {
+        Self { luma: AreaScale::new(sw, sh, dw, dh), chroma: AreaScale::new(sw.div_ceil(2), sh.div_ceil(2), dw / 2, dh / 2) }
     }
-    o
+
+    pub(crate) fn apply(&self, p: &Planes, full_range: bool) -> Yuv {
+        if (p.w, p.h) != (self.luma.sw, self.luma.sh) {
+            return yuv420(p, full_range, self.luma.dw, self.luma.dh);
+        }
+        let mut o = Yuv { w: self.luma.dw, h: self.luma.dh, y: self.luma.apply(p.y, p.sy), u: self.chroma.apply(p.u, p.suv), v: self.chroma.apply(p.v, p.suv) };
+        if full_range {
+            o.y.iter_mut().for_each(|v| *v = (16 + (*v as u32 * 219 + 127) / 255) as u8);
+            for c in [&mut o.u, &mut o.v] {
+                c.iter_mut().for_each(|v| *v = (128 + ((*v as i32 - 128) * 224 + if *v >= 128 { 127 } else { -127 }) / 255) as u8);
+            }
+        }
+        o
+    }
 }
 
 /// Colour conversion coefficients, 16.16: (r_v, g_u, g_v, b_u) for the given matrix.

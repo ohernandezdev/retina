@@ -18,23 +18,19 @@ fn gray(x: usize, y: usize) -> u8 {
     (45 + (31 * (x / 8) + 71 * (y / 7) + 3 * x + 7 * y) % 147) as u8
 }
 
-fn draw(x: usize, y: usize, small: bool) -> u8 {
-    let (radius_x, radius_y) = if small { (41, 22) } else { (75, 35) };
-    if x.abs_diff(W / 2) < radius_x && y.abs_diff(H / 2) < radius_y {
-        if (x / 13 + y / 12).is_multiple_of(2) {
-            221
-        } else {
-            35
-        }
-    } else {
-        gray(x, y)
+fn draw(x: usize, y: usize, scale: f32, shift: f32) -> u8 {
+    let sx = ((x as f32 - W as f32 / 2.0 - shift) / scale + 58.0).floor() as i32;
+    let sy = ((y as f32 - H as f32 / 2.0) / scale + 34.0).floor() as i32;
+    if (0..116).contains(&sx) && (0..68).contains(&sy) {
+        return (34 + (17 * (sx / 8).pow(2) + 71 * (sy / 9) + 13 * (sx / 23) * (sy / 11)) % 189) as u8;
     }
+    gray(x, y)
 }
 
 #[test]
 fn qa_and_analyze_find_localized_cuts_and_blends() {
     let dir = tmp("qa-analysis", "continuity");
-    for (name, blend) in [("cut", false), ("blend", true)] {
+    for (name, transition, scale, shift) in [("scale-cut", "cut", 0.72, 0.0), ("scale-blend", "blend", 0.72, 0.0), ("position-cut", "cut", 1.0, 14.0)] {
         let path = dir.join(format!("{name}.mp4"));
         encode_av(
             &path,
@@ -43,10 +39,10 @@ fn qa_and_analyze_find_localized_cuts_and_blends() {
             FPS,
             72,
             |f, img| {
-                let mix = if blend { (f as i32 - 24).clamp(0, 10) } else { i32::from(f >= 24) * 10 };
+                let mix = if transition == "blend" { (f as i32 - 24).clamp(0, 10) } else { i32::from(f >= 24) * 10 };
                 for (i, pixel) in img.data.chunks_exact_mut(3).enumerate() {
-                    let a = i32::from(draw(i % W, i / W, false));
-                    let b = i32::from(draw(i % W, i / W, true));
+                    let a = i32::from(draw(i % W, i / W, 1.0, 0.0));
+                    let b = i32::from(draw(i % W, i / W, scale, shift));
                     pixel.fill(((a * (10 - mix) + b * mix) / 10) as u8);
                 }
             },
@@ -54,16 +50,61 @@ fn qa_and_analyze_find_localized_cuts_and_blends() {
         );
         let qa = json(&["qa", s(&path), "--json", "--no-audio"]);
         let q = qa["issues"].as_array().unwrap().iter().find(|i| i["kind"] == "visual_discontinuity").unwrap();
+        let text = run(&["qa", s(&path), "--no-audio"]);
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(text.starts_with("WARN"));
+        assert!(text.contains("visual_discontinuity"));
         let a = analyze(&path);
         assert!(a["summary"].as_str().unwrap().contains("localized visual discontinuity"));
         assert!(!a["summary"].as_str().unwrap().starts_with("No change detected"));
         let cases = a["visual_discontinuities"].as_array().unwrap();
         assert_eq!(cases.len(), 1, "{cases:?}");
-        assert_eq!(cases[0]["transition"], name);
+        assert_eq!(cases[0]["transition"], transition);
         assert_eq!(cases[0]["start_s"], q["start_s"]);
         assert_eq!(cases[0]["end_s"], q["end_s"]);
         assert!((0.95..=1.1).contains(&q["start_s"].as_f64().unwrap()));
         assert!(q["end_s"].as_f64().unwrap() < 1.55);
+    }
+}
+
+#[test]
+fn caption_fades_and_unrelated_inset_blend_do_not_warn() {
+    let dir = tmp("qa-analysis", "local-edits");
+    for caption in [true, false] {
+        let path = dir.join(format!("overlay-{caption}.mp4"));
+        encode_av(
+            &path,
+            W,
+            H,
+            FPS,
+            90,
+            |f, img| {
+                let mix = (f as i32 - 24).min(60 - f as i32).clamp(0, 9);
+                for (i, pixel) in img.data.chunks_exact_mut(3).enumerate() {
+                    let (x, y) = (i % W, i / W);
+                    let a = i32::from(gray(x, y));
+                    let b = if caption {
+                        // Three block glyphs over a textured picture.
+                        if (26..166).contains(&x) && (58..90).contains(&y) && (x % 41 < 12 || y % 16 < 5) {
+                            242
+                        } else {
+                            a
+                        }
+                    } else if (36..154).contains(&x) && (18..90).contains(&y) {
+                        20 + (71 * (x / 17) + 31 * (y / 5) + 19 * x + 3 * y) as i32 % 200
+                    } else {
+                        a
+                    };
+                    pixel.fill(((a * (9 - mix) + b * mix) / 9) as u8);
+                }
+            },
+            None,
+        );
+        let qa = json(&["qa", s(&path), "--no-audio", "--json"]);
+        assert_eq!(qa["status"], "PASS", "{qa}");
+        let analysis = analyze(&path);
+        assert!(analysis["visual_discontinuities"].is_null());
+        assert_eq!(analysis["localized_transitions"].as_array().unwrap().len(), 2);
     }
 }
 
@@ -90,10 +131,10 @@ fn moving_zoom_and_unrelated_dissolve_do_not_warn() {
                         };
                         let zx = (W as f64 / 2.0 + (x as f64 - W as f64 / 2.0) * scale).round() as usize;
                         let zy = (H as f64 / 2.0 + (y as f64 - H as f64 / 2.0) * scale).round() as usize;
-                        draw(zx, zy, false)
+                        draw(zx, zy, 1.0, 0.0)
                     } else {
                         let mix = (f as i32 - 24).clamp(0, 10);
-                        let a = i32::from(draw(x, y, false));
+                        let a = i32::from(draw(x, y, 1.0, 0.0));
                         let b = 25 + (31 * (x / 17) + 77 * (y / 4) + 13 * x + 5 * y) as i32 % 190;
                         ((a * (10 - mix) + b * mix) / 10) as u8
                     };

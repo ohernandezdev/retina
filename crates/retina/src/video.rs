@@ -164,11 +164,15 @@ fn yuv_of(v: &Video, w: usize, h: usize, frames: Option<(usize, usize)>, mut f: 
 }
 
 /// [`decode_yuv`] over the whole video, handing each frame over as an owned [`Yuv`].
-pub fn decode_yuv_owned(path: &Path, w: usize, h: usize, mut f: impl FnMut(usize, Yuv)) -> Result<usize> {
-    let v = Video::open(path)?;
+pub fn decode_yuv_owned(path: &Path, w: usize, h: usize, f: impl FnMut(usize, Yuv)) -> Result<usize> {
+    decode_yuv_owned_from(&Video::open(path)?, w, h, f)
+}
+
+pub(crate) fn decode_yuv_owned_from(v: &Video, w: usize, h: usize, f: impl FnMut(usize, Yuv)) -> Result<usize> {
     let full = v.info.full_range;
+    let scaler = frame::Yuv420Scaler::new(v.width as usize, v.height as usize, w, h);
     let want: Vec<usize> = (0..v.frames()).collect();
-    v.decode(&want, w * h * 3 / 2, |_, p| frame::yuv420(p, full, w, h), |d, y: Yuv| f(d, y))
+    v.decode(&want, w * h * 3 / 2, |_, p| scaler.apply(p, full), f)
 }
 
 /// Fetch frames by index at native resolution. `frames` must be sorted and unique.

@@ -1,4 +1,4 @@
-//! Short, localized picture changes with matching background detail on both sides.
+//! Short changes to the geometry of a subject against a stable background.
 
 use std::collections::VecDeque;
 
@@ -18,6 +18,7 @@ pub(crate) struct Change {
     pub start: u32,
     pub end: u32,
     pub abrupt: bool,
+    pub geometry_confirmed: bool,
     score: f32,
 }
 
@@ -26,12 +27,19 @@ pub(crate) struct Detector {
     height: usize,
     frames: VecDeque<Frame>,
     next: usize,
+    pending: Option<Candidate>,
     changes: Vec<Change>,
+}
+
+struct Candidate {
+    change: Change,
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
 impl Detector {
     pub fn new(width: usize, height: usize) -> Self {
-        Self { width, height, frames: VecDeque::new(), next: 1, changes: Vec::new() }
+        Self { width, height, frames: VecDeque::new(), next: 1, pending: None, changes: Vec::new() }
     }
 
     pub fn push(&mut self, index: usize, time: f64, luma: &[u8]) {
@@ -53,14 +61,12 @@ impl Detector {
             .collect();
         self.frames.push_back(Frame { index: index as u32, time, luma });
         while self.next < self.frames.len() && self.frames[self.next].time + CONTEXT_S <= time {
-            if let Some(change) = self.detect(self.next) {
-                match self.changes.last_mut() {
-                    Some(previous) if change.start <= previous.end => {
-                        if (change.abrupt, change.score) > (previous.abrupt, previous.score) {
-                            *previous = change;
-                        }
-                    }
-                    _ => self.changes.push(change),
+            if let Some((change, start)) = self.detect(self.next) {
+                if self.pending.as_ref().is_some_and(|p| change.start > p.change.end) {
+                    self.flush();
+                }
+                if self.pending.as_ref().is_none_or(|p| (change.abrupt, change.score) > (p.change.abrupt, p.change.score)) {
+                    self.pending = Some(Candidate { change, before: self.frames[start].luma.clone(), after: self.frames[self.next].luma.clone() });
                 }
             }
             self.next += 1;
@@ -74,8 +80,16 @@ impl Detector {
         }
     }
 
-    pub fn finish(self) -> Vec<Change> {
+    pub fn finish(mut self) -> Vec<Change> {
+        self.flush();
         self.changes
+    }
+
+    fn flush(&mut self) {
+        if let Some(mut p) = self.pending.take() {
+            p.change.geometry_confirmed = geometry_changed(&p.before, &p.after);
+            self.changes.push(p.change);
+        }
     }
 
     fn at(&self, time: f64) -> usize {
@@ -87,10 +101,10 @@ impl Detector {
         }
     }
 
-    fn detect(&self, end: usize) -> Option<Change> {
+    fn detect(&self, end: usize) -> Option<(Change, usize)> {
         let b = &self.frames[end];
         let after = &self.frames[self.at(b.time + CONTEXT_S)];
-        let mut best: Option<Change> = None;
+        let mut best: Option<(Change, usize)> = None;
         for start in [end - 1, self.at(b.time - 0.28), self.at(b.time - 0.42), self.at(b.time - 0.52)] {
             let a = &self.frames[start];
             let abrupt = start == end - 1;
@@ -128,16 +142,180 @@ impl Detector {
                 }
                 energy * (1.0 - 4.0 * error)
             };
-            let change = Change { start: if abrupt { b.index } else { a.index + 1 }, end: b.index, abrupt, score };
+            let change = Change { start: if abrupt { b.index } else { a.index + 1 }, end: b.index, abrupt, geometry_confirmed: false, score };
             if abrupt {
-                return Some(change);
+                return Some((change, start));
             }
-            if best.is_none_or(|old| score > old.score) {
-                best = Some(change);
+            if best.is_none_or(|(old, _)| score > old.score) {
+                best = Some((change, start));
             }
         }
         best
     }
+}
+
+const PATCH: usize = 25;
+
+struct Anchor {
+    x: usize,
+    y: usize,
+    patch: [f32; PATCH],
+    same_place: f32,
+}
+
+// Keep the full interpolation footprint in the miniature for every searched scale.
+const PATCH_MARGIN: usize = 8;
+
+fn patch(image: &[u8], x: usize, y: usize, offsets: &[(isize, f32); 5]) -> Option<[f32; PATCH]> {
+    let mut values = [0.0; PATCH];
+    for (row, &(dy, fy)) in offsets.iter().enumerate() {
+        for (col, &(dx, fx)) in offsets.iter().enumerate() {
+            let i = (y as isize + dy) as usize * WIDTH + (x as isize + dx) as usize;
+            let top = f32::from(image[i]) * (1.0 - fx) + f32::from(image[i + 1]) * fx;
+            let bottom = f32::from(image[i + WIDTH]) * (1.0 - fx) + f32::from(image[i + WIDTH + 1]) * fx;
+            values[row * 5 + col] = top * (1.0 - fy) + bottom * fy;
+        }
+    }
+    let average = values.iter().sum::<f32>() / PATCH as f32;
+    let norm = values
+        .iter_mut()
+        .map(|v| {
+            *v -= average;
+            *v * *v
+        })
+        .sum::<f32>()
+        .sqrt();
+    if norm < 40.0 {
+        return None;
+    }
+    values.iter_mut().for_each(|v| *v /= norm);
+    Some(values)
+}
+
+fn correlation(a: &[f32; PATCH], b: &[f32; PATCH]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn offsets(scale: f32) -> [(isize, f32); 5] {
+    [-4.0, -2.0, 0.0, 2.0, 4.0].map(|o| {
+        let p = o * scale;
+        (p.floor() as isize, p - p.floor())
+    })
+}
+
+fn anchors(a: &[u8], b: &[u8]) -> Vec<Anchor> {
+    let unit = offsets(1.0);
+    (PATCH_MARGIN..HEIGHT - PATCH_MARGIN)
+        .step_by(TILE)
+        .flat_map(|y| {
+            (PATCH_MARGIN..WIDTH - PATCH_MARGIN).step_by(TILE).filter_map(move |x| {
+                let p = patch(a, x, y, &unit)?;
+                let same_place = patch(b, x, y, &unit).map_or(0.0, |q| correlation(&p, &q));
+                let center = y * WIDTH + x;
+                let delta = (-2..=2)
+                    .flat_map(|dy| (-2..=2).map(move |dx| (center as isize + dy * WIDTH as isize + dx) as usize))
+                    .map(|i| u32::from(a[i].abs_diff(b[i])))
+                    .sum::<u32>();
+                (delta >= 25 * 13 && same_place < 0.75).then_some(Anchor { x, y, patch: p, same_place })
+            })
+        })
+        .collect()
+}
+
+fn matches(p: &Anchor, x: usize, y: usize, q: &[f32; PATCH]) -> bool {
+    x.abs_diff(p.x) + y.abs_diff(p.y) >= 3 && correlation(&p.patch, q) >= (p.same_place + 0.19).max(0.84)
+}
+
+#[derive(Clone, Copy)]
+struct Transform {
+    scale: f32,
+    dx: f32,
+    dy: f32,
+}
+
+impl Transform {
+    fn project(self, x: usize, y: usize) -> (isize, isize) {
+        let project = |p: usize, span: usize, offset: f32| {
+            let center = span as f32 * 0.5;
+            (center + self.scale * (p as f32 - center) + offset).round() as isize
+        };
+        (project(x, WIDTH, self.dx), project(y, HEIGHT, self.dy))
+    }
+
+    fn inverse(self) -> Self {
+        Self { scale: self.scale.recip(), dx: -self.dx / self.scale, dy: -self.dy / self.scale }
+    }
+}
+
+fn supports(image: &[u8], anchors: &[Anchor], transform: Transform, needed: usize) -> bool {
+    let sampling = offsets(transform.scale);
+    anchors
+        .iter()
+        .filter(|p| {
+            let (x, y) = transform.project(p.x, p.y);
+            (-1..=1).any(|dy| {
+                (-1..=1).any(|dx| {
+                    let (x, y) = ((x + dx) as usize, (y + dy) as usize);
+                    (PATCH_MARGIN..WIDTH - PATCH_MARGIN).contains(&x)
+                        && (PATCH_MARGIN..HEIGHT - PATCH_MARGIN).contains(&y)
+                        && patch(image, x, y, &sampling).is_some_and(|q| matches(p, x, y, &q))
+                })
+            })
+        })
+        .take(needed)
+        .count()
+        == needed
+}
+
+/// Vote for a common translation at each scale. Votes require texture to match
+/// better after alignment. Check the inverse transform as well, so one-sided
+/// matches contributed by added or removed overlays cannot establish continuity.
+fn geometry_changed(a: &[u8], b: &[u8]) -> bool {
+    let forward = anchors(a, b);
+    let reverse = anchors(b, a);
+    let support = |p: &[Anchor]| p.len().div_ceil(7).max(5);
+    let needed = support(&forward);
+    let back = support(&reverse);
+    if forward.len() < needed || reverse.len() < back {
+        return false;
+    }
+
+    // Two-pixel translation cells allow for sampling error. Search a bounded
+    // range of scales in reciprocal pairs around the identity.
+    for step in [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7] {
+        let scale = 1.06_f32.powi(step);
+        let offsets = offsets(scale);
+        let mut votes = [[0u8; WIDTH]; HEIGHT];
+        let mut seen = [[0u8; WIDTH]; HEIGHT];
+        let models: Vec<_> = (PATCH_MARGIN..HEIGHT - PATCH_MARGIN)
+            .flat_map(|y| (PATCH_MARGIN..WIDTH - PATCH_MARGIN).filter_map(move |x| patch(b, x, y, &offsets).map(|p| (x, y, p))))
+            .collect();
+        for (id, p) in forward.iter().enumerate() {
+            let (x, y) = (Transform { scale, dx: 0.0, dy: 0.0 }).project(p.x, p.y);
+            for (bx, by, q) in &models {
+                if !matches(p, *bx, *by, q) {
+                    continue;
+                }
+                let dx = *bx as isize - x;
+                let dy = *by as isize - y;
+                for ty in [dy.div_euclid(2), (dy + 1).div_euclid(2)] {
+                    for tx in [dx.div_euclid(2), (dx + 1).div_euclid(2)] {
+                        let u = (tx + WIDTH as isize / 2) as usize;
+                        let v = (ty + HEIGHT as isize / 2) as usize;
+                        if u < WIDTH && v < HEIGHT && seen[v][u] != id as u8 + 1 {
+                            seen[v][u] = id as u8 + 1;
+                            votes[v][u] += 1;
+                            let model = Transform { scale, dx: (tx * 2) as f32, dy: (ty * 2) as f32 };
+                            if votes[v][u] as usize == needed && supports(a, &reverse, model.inverse(), back) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn mse(a: &[u8], b: &[u8]) -> f32 {
