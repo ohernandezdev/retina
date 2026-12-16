@@ -169,6 +169,7 @@ pub fn min_pixels(codec: Codec) -> u64 {
             Codec::H264 => 800_000_000,
             Codec::Hevc => 150_000_000,
             Codec::Vp9 | Codec::Vp8 => u64::MAX,
+            Codec::Ffv1 => u64::MAX,
         };
     }
     match codec {
@@ -176,6 +177,7 @@ pub fn min_pixels(codec: Codec) -> u64 {
         Codec::H264 => 60_000_000,
         Codec::Hevc => 120_000_000,
         Codec::Vp9 | Codec::Vp8 => 200_000_000,
+        Codec::Ffv1 => u64::MAX,
     }
 }
 

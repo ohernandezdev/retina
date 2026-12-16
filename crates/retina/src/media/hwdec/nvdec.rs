@@ -322,6 +322,7 @@ pub fn cuda_codec(c: Codec) -> Option<c_int> {
         Codec::Vp8 => 9,
         Codec::Vp9 => 10,
         Codec::Av1 => 11,
+        Codec::Ffv1 => return None,
     })
 }
 

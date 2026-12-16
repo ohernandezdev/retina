@@ -8,6 +8,7 @@ use super::h264::{self, parse_avcc, Picture, H264};
 use super::hevc;
 use super::mp4::{Mp4, Track, Unsupported};
 use anyhow::{anyhow, bail, Context, Result};
+use oxideav_ffv1 as ffv1;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -18,6 +19,7 @@ pub enum Codec {
     Vp8,
     Vp9,
     Av1,
+    Ffv1,
 }
 
 impl Codec {
@@ -28,6 +30,7 @@ impl Codec {
             "vp8" => Codec::Vp8,
             "vp9" => Codec::Vp9,
             "av1" => Codec::Av1,
+            "ffv1" => Codec::Ffv1,
             _ => return None,
         })
     }
@@ -38,6 +41,7 @@ impl Codec {
             Codec::Vp8 => "vp8",
             Codec::Vp9 => "vp9",
             Codec::Av1 => "av1",
+            Codec::Ffv1 => "ffv1",
         }
     }
 }
@@ -160,6 +164,23 @@ pub fn probe(m: &Mp4, t: &Track, codec: Codec) -> Result<StreamInfo> {
                 (i.width, i.height) = (sh.width, sh.height);
             }
         }
+        Codec::Ffv1 => {
+            if m.container == "mp4" {
+                return Err(unsupported("FFV1 outside Matroska".into(), path));
+            }
+            if (i.width as u64) * (i.height as u64) > 8192 * 4320 {
+                return Err(unsupported("FFV1 picture larger than 8K".into(), path));
+            }
+            let record = if e.config.is_empty() {
+                let first = m.read_sample(&t.samples[0])?;
+                oxideav_ffv1::parse_v0v1_frame_prologue(&first)?.record
+            } else {
+                oxideav_ffv1::parse_quantization_table_sets(&e.config)?.record
+            };
+            let (depth, chroma) = ffv1_layout(&record).ok_or_else(|| unsupported("FFV1 pixel layout".into(), path))?;
+            (i.bit_depth, i.chroma) = (depth, chroma);
+            i.profile = format!("Version {}", record.version.as_u32());
+        }
     }
     if i.width == 0 || i.height == 0 || i.width > 16384 || i.height > 16384 {
         bail!("{}: implausible picture size {}x{}", path.display(), i.width, i.height);
@@ -197,6 +218,7 @@ pub fn is_entry(m: &Mp4, t: &Track, codec: Codec, nal_len: usize, s: usize) -> b
             let config_seq = t.entry().config.get(4..).and_then(av1_sequence).map(|s| s.reduced_still);
             av1_is_key(&b, config_seq)
         }
+        Codec::Ffv1 => true, // Matroska's Block keyframe flag / reference blocks.
     }
 }
 
@@ -746,6 +768,7 @@ pub fn open(codec: Codec, config: &[u8], nal_len: usize, threads: usize) -> Resu
             let seq = av1_obus(obus).iter().find(|o| o.0 == 1).map(|&(_, start, _, end)| obus[start..end].to_vec()).unwrap_or_default();
             Box::new(Av1Dec::spawn(seq, threads)?)
         }
+        Codec::Ffv1 => bail!("FFV1 decoding requires the coded dimensions"),
     })
 }
 
@@ -763,6 +786,101 @@ impl Decoder for AvcDec {
     }
     fn flush(&mut self, out: &mut dyn FnMut(Picture<'_>)) -> Result<()> {
         self.0.flush(out)
+    }
+}
+
+fn ffv1_layout(record: &ffv1::Ffv1ConfigurationRecord) -> Option<(u32, u32)> {
+    if record.colorspace_type != ffv1::ColorspaceType::YCbCr || record.extra_plane || !(8..=16).contains(&record.bits_per_raw_sample) {
+        return None;
+    }
+    let chroma = if record.chroma_planes {
+        match (record.log2_h_chroma_subsample, record.log2_v_chroma_subsample) {
+            (1, 1) => 1,
+            (1, 0) => 2,
+            (0, 0) => 3,
+            _ => return None,
+        }
+    } else {
+        0
+    };
+    Some((record.bits_per_raw_sample, chroma))
+}
+
+enum Ffv1State {
+    Configured(Box<ffv1::Ffv1DecodeSession>),
+    Inline { parameters: Option<Box<(ffv1::Ffv1ConfigurationRecord, ffv1::QuantizationTableSet)>>, carry: Option<ffv1::Ffv1FrameCarry> },
+}
+
+struct Ffv1Decoder {
+    state: Ffv1State,
+    dims: ffv1::FramePixelDimensions,
+    depth: u32,
+    chroma: u32,
+    conv: Conv,
+}
+
+pub(super) fn open_ffv1(info: &StreamInfo, config: &[u8]) -> Result<Box<dyn Decoder>> {
+    let dims = ffv1::FramePixelDimensions::new(info.width, info.height)?;
+    let state = if config.is_empty() {
+        Ffv1State::Inline { parameters: None, carry: None }
+    } else {
+        let p = ffv1::parse_quantization_table_sets(config)?;
+        let crc = p.record.ec == Some(1);
+        Ffv1State::Configured(Box::new(ffv1::Ffv1DecodeSession::new(p.record, p.quant_table_sets, dims, crc)))
+    };
+    Ok(Box::new(Ffv1Decoder { state, dims, depth: info.bit_depth, chroma: info.chroma, conv: Conv::default() }))
+}
+
+impl Decoder for Ffv1Decoder {
+    fn decode(&mut self, data: &[u8], tag: u64, _order: i64, _first: bool, out: &mut dyn FnMut(Picture<'_>)) -> Result<()> {
+        let picture = match &mut self.state {
+            Ffv1State::Configured(session) => session.decode_next_frame(data)?,
+            Ffv1State::Inline { parameters, carry } => {
+                if let Some((record, tables)) = parameters.as_deref() {
+                    match ffv1::decode_frame_v0v1_inter_with_carry(data, record, tables, self.dims, carry) {
+                        Ok(picture) => return self.emit(picture, tag, out),
+                        Err(ffv1::Error::UnexpectedKeyframeInInterDecode) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let p = ffv1::parse_v0v1_frame_prologue(data)?;
+                if ffv1_layout(&p.record) != Some((self.depth, self.chroma)) {
+                    bail!("FFV1 changed its pixel layout");
+                }
+                *parameters = Some(Box::new((p.record, p.quant_table_set)));
+                ffv1::decode_frame_v0v1_with_carry(data, self.dims, carry)?
+            }
+        };
+        self.emit(picture, tag, out)
+    }
+
+    fn flush(&mut self, _out: &mut dyn FnMut(Picture<'_>)) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Ffv1Decoder {
+    fn emit(&mut self, picture: ffv1::DecodedFrame, tag: u64, out: &mut dyn FnMut(Picture<'_>)) -> Result<()> {
+        let (w, h) = (self.dims.width as usize, self.dims.height as usize);
+        let subsampling = (matches!(self.chroma, 1 | 2), self.chroma == 1);
+        let (cw, ch) = (if subsampling.0 { w.div_ceil(2) } else { w }, if subsampling.1 { h.div_ceil(2) } else { h });
+        let sizes = if self.chroma == 0 { &[(w, h)][..] } else { &[(w, h), (cw, ch), (cw, ch)][..] };
+        if picture.planes.len() != sizes.len()
+            || picture
+                .planes
+                .iter()
+                .zip(sizes)
+                .any(|(plane, &(pw, ph))| (plane.width as usize, plane.height as usize) != (pw, ph) || plane.samples.len() != pw * ph)
+        {
+            bail!("invalid FFV1 frame planes");
+        }
+        let samples: Vec<Vec<u16>> = picture.planes.into_iter().map(|p| p.samples.into_iter().map(|s| s as u16).collect()).collect();
+        let mut planes = [Pl::None; 3];
+        for ((p, data), &(width, _)) in planes.iter_mut().zip(&samples).zip(sizes) {
+            *p = Pl::U16(data, width);
+        }
+        self.conv.emit(w, h, self.depth, subsampling, planes, tag, out);
+        Ok(())
     }
 }
 

@@ -150,6 +150,7 @@ struct Prep {
     sheets: Vec<Img>,
     transcripts: Vec<sheet::Transcript>,
     stutters: Vec<(u32, u32)>,
+    discontinuities: Vec<crate::continuity::Change>,
     /// Last displayed frame for endpoint questions.
     final_state: Option<u32>,
     tail_changed: bool,
@@ -1258,6 +1259,7 @@ fn prepare(src: &VideoSource, scan: &Scan, tracked: Option<&TrackerOutput>, o: &
         final_state: (content == Content::Ui).then_some(scan.frames.saturating_sub(1)),
         tail_changed: tail_changed(&scan.watch),
         stutters: scan.repeats.iter().map(|r| (r.f_start, r.frames)).collect(),
+        discontinuities: vec![],
         content,
         notes,
         talk,
@@ -1802,6 +1804,9 @@ fn manifest(
             parts.push(plural(count(k), one, many));
         }
     }
+    if !prep.discontinuities.is_empty() {
+        parts.push(plural(prep.discontinuities.len(), "localized visual discontinuity", "localized visual discontinuities"));
+    }
     if prep.sheets.iter().any(|s| s.kind == "text") {
         parts.push("changed text rows".into());
     } else if !prep.transcripts.is_empty() {
@@ -1933,6 +1938,7 @@ fn manifest(
         "events": evs,
         "images": imgs,
         "stutters": stutters,
+        "stutter_totals": {"runs": prep.stutters.len(), "frames": repeated},
         "notes": notes,
         "units": "Files are in out_dir. Times are seconds from the first frame, rounded to the millisecond; frame_range is the same span in exact frame numbers, [first, end): pass it as `inspect --frames first..end` or `trim --start-frame first --end-frame end`. end_s is when the change ended; persistent: it was still there at the end of the video. bbox_xywh: x,y,width,height in source pixels, usable as --crop. panels_t_s, panels_frames: an image with several panels, left to right.",
     });
@@ -1941,11 +1947,28 @@ fn manifest(
         // text in every manifest (`retina analyze --help`, docs/REFERENCE.md).
         m.as_object_mut().map(|o| o.remove("units"));
     }
-    if !shots.is_empty() && shots_inline {
+    if shots_inline {
         m["shots"] = json!(shots);
     } else if !shots.is_empty() {
         m["shots_total"] = json!(shots.len());
         m["shots_file"] = json!(SHOTS_FILE);
+    }
+    if !prep.discontinuities.is_empty() {
+        let listed = if legend { 20 } else { 3 };
+        m["visual_discontinuities"] = json!(prep
+            .discontinuities
+            .iter()
+            .take(listed)
+            .map(|c| json!({
+                "transition": if c.abrupt { "cut" } else { "blend" },
+                "start_s": secs(src, c.start),
+                "end_s": end_secs(src, c.end),
+                "frame_range": [c.start, c.end + 1]
+            }))
+            .collect::<Vec<_>>());
+        if prep.discontinuities.len() > listed {
+            m["visual_discontinuities_total"] = json!(prep.discontinuities.len());
+        }
     }
     if !audio.is_null() {
         m["audio"] = audio.clone();
@@ -2294,7 +2317,10 @@ fn route(src: &VideoSource, scan: &Scan, end: f64) -> Result<Content> {
 /// prepared overview and events. Also the audio section, measured meanwhile.
 fn full_prep(src: &mut VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static str, Value)> {
     // The audio is decoded and measured while the video is scanned.
-    let (scan, audio) = rayon::join(|| fast::scan_with(src, &o.tuning), || crate::product::audio_section(&o.video, o.extract_wav.as_deref(), true));
+    let (w, h) = fast::scan_size(src);
+    let mut continuity = crate::continuity::Detector::new(w, h);
+    let (scan, audio) =
+        rayon::join(|| fast::scan_frames(src, &o.tuning, Some(&mut continuity)), || crate::product::audio_section(&o.video, o.extract_wav.as_deref(), true));
     let scan = scan?;
     let audio = audio?;
     crate::util::phase("scan+audio");
@@ -2334,6 +2360,7 @@ fn full_prep(src: &mut VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static s
 
     crate::util::phase("motion");
     let mut prep = prepare(src, &scan, tracked.as_ref(), o, content, notes)?;
+    prep.discontinuities = continuity.finish();
     prep.end = end;
     Ok((prep, selector, audio))
 }
@@ -2576,6 +2603,7 @@ fn keys_prep(src: &VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static str, 
         sheets,
         transcripts: vec![],
         stutters: vec![],
+        discontinuities: vec![],
         final_state: None,
         tail_changed: false,
         content: o.content.unwrap_or(Content::General),
@@ -2750,6 +2778,7 @@ fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
     }
     if plan.dropped > 0
         || prep.stutters.len() > m["stutters"].as_array().unwrap().len()
+        || m.get("visual_discontinuities_total").is_some()
         || prep.sheets.len() > m["sheets"].as_array().unwrap().len()
         || plan.events.len() > b["top_events"].as_array().unwrap().len()
         || m["coverage"]["recommended"]["gaps_total"].as_u64().unwrap_or(0) > 0
@@ -2795,7 +2824,7 @@ fn brief(m: &Value) -> Value {
         .filter_map(|i| i["tokens"].as_u64())
         .sum();
     out["image_tokens"] = json!(image_tokens);
-    for k in ["title_window", "coverage", "uncovered", "final_state"] {
+    for k in ["title_window", "coverage", "uncovered", "final_state", "stutter_totals", "visual_discontinuities", "visual_discontinuities_total"] {
         if let Some(v) = m.get(k) {
             out[k] = v.clone();
         }
@@ -2890,6 +2919,9 @@ pub fn analyze_text(v: &Value) -> String {
     }
     for st in v["stutters"].as_array().into_iter().flatten() {
         s += &format!("  stutter at {:.3}s: {} repeated frames\n", st["t_s"].as_f64().unwrap_or(0.0), st["frames"]);
+    }
+    for c in v["visual_discontinuities"].as_array().into_iter().flatten() {
+        s += &format!("  visual discontinuity ({}) at {}s..{}s\n", c["transition"].as_str().unwrap_or(""), c["start_s"], c["end_s"]);
     }
     let n = v["images"].as_array().map(|a| a.len()).unwrap_or(0) + v["sheets"].as_array().map(|a| a.len()).unwrap_or(0);
     s += &format!("{n} images in {} ({} ms); index: manifest.json\n", v["out_dir"].as_str().unwrap_or(""), v["elapsed_ms"]);

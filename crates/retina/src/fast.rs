@@ -534,6 +534,15 @@ pub fn repeat_runs(delta: &[f32]) -> Vec<Repeat> {
     out
 }
 
+/// Luma changes retain their full weight, and a colour-only change can also rule out a repeat.
+pub(crate) fn frame_differences(a: [&[u8]; 3], b: [&[u8]; 3]) -> (f32, f32) {
+    let sad = |x: &[u8], y: &[u8]| x.iter().zip(y).map(|(p, q)| p.abs_diff(*q) as u64).sum::<u64>();
+    let dy = sad(a[0], b[0]);
+    let n: usize = a.iter().map(|p| p.len()).sum();
+    let combined = (dy + 2 * sad(a[1], b[1]) + 2 * sad(a[2], b[2])) as f32 / n.max(1) as f32;
+    (combined, combined.max(dy as f32 / a[0].len().max(1) as f32))
+}
+
 /// Size of the analysis frames for a source.
 pub fn scan_size(src: &VideoSource) -> (usize, usize) {
     // Both even: the frames are decoded with 4:2:0 chroma.
@@ -560,6 +569,10 @@ pub fn scan(src: &VideoSource) -> Result<Scan> {
 
 /// [`scan`] with explicit scanner settings.
 pub fn scan_with(src: &VideoSource, tuning: &Tuning) -> Result<Scan> {
+    scan_frames(src, tuning, None)
+}
+
+pub(crate) fn scan_frames(src: &VideoSource, tuning: &Tuning, mut continuity: Option<&mut crate::continuity::Detector>) -> Result<Scan> {
     use std::sync::mpsc::sync_channel;
     use std::sync::Arc;
     let (w, h) = scan_size(src);
@@ -568,6 +581,8 @@ pub fn scan_with(src: &VideoSource, tuning: &Tuning) -> Result<Scan> {
     let mut watch = crate::watch::Watch::new(w, h, src.fps, src.width, src.height);
     let (tx, rx) = sync_channel::<(Arc<crate::media::frame::Yuv>, f64)>(2);
     let (rtx, rrx) = sync_channel::<bool>(2);
+    let mut previous: Option<Arc<crate::media::frame::Yuv>> = None;
+    let mut motion = Vec::new();
     let (n, watch) = std::thread::scope(|s| -> Result<(usize, crate::watch::Watch)> {
         let wt = s.spawn(move || {
             for (y, t) in rx {
@@ -578,8 +593,14 @@ pub fn scan_with(src: &VideoSource, tuning: &Tuning) -> Result<Scan> {
             watch
         });
         let n = video::decode_yuv_owned(&src.path, w, h, |f, y| {
+            let t = time_of(src, f);
+            if let Some(detector) = continuity.as_deref_mut() {
+                detector.push(f, t, &y.y);
+            }
             let y = Arc::new(y);
-            let _ = tx.send((y.clone(), time_of(src, f)));
+            motion.push(previous.as_ref().map_or(0.0, |p| frame_differences([&p.y, &p.u, &p.v], [&y.y, &y.u, &y.v]).1));
+            previous = Some(y.clone());
+            let _ = tx.send((y.clone(), t));
             sc.push(&y.y, src.key.get(f).copied().unwrap_or(false));
             if rrx.recv().unwrap_or(false) {
                 sc.restart();
@@ -593,6 +614,7 @@ pub fn scan_with(src: &VideoSource, tuning: &Tuning) -> Result<Scan> {
         bail!("no frame of {} could be decoded", src.path.display());
     }
     let mut out = sc.finish();
+    out.repeats = repeat_runs(&motion);
     out.watch = watch.finish(time_of(src, n));
     Ok(out)
 }

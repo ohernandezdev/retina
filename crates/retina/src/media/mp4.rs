@@ -51,13 +51,13 @@ impl std::fmt::Display for Unsupported {
             ),
             "container" | "audio file" => write!(
                 f,
-                "unsupported container `{}` in {}: retina reads MP4, MOV, M4V, WebM, MKV, NUT, WAV, MP3, FLAC and Ogg files, and PNG and JPEG images as -i inputs (probe does not read images)",
+                "unsupported container `{}` in {}: retina reads MP4, MOV, M4V, WebM, MKV, NUT, WAV, MP3, FLAC and Ogg files, PNG and JPEG images as -i inputs, and standalone PNG images with probe",
                 self.detected,
                 self.path.display()
             ),
             _ => write!(
                 f,
-                "unsupported {} codec `{}` in {}: this build decodes H.264, HEVC, VP8, VP9 and AV1 video and AAC, MP3, Opus, Vorbis, FLAC, ALAC and PCM audio",
+                "unsupported {} codec `{}` in {}: this build decodes H.264, HEVC, VP8, VP9, AV1 and FFV1 video and AAC, MP3, Opus, Vorbis, FLAC, ALAC and PCM audio",
                 self.what,
                 self.detected,
                 self.path.display()

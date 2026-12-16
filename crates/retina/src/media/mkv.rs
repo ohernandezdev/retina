@@ -607,6 +607,8 @@ fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], _scale: u64, 
         "V_VP8" => "vp8",
         "V_VP9" => "vp9",
         "V_AV1" => "av1",
+        "V_FFV1" => "ffv1",
+        "V_MS/VFW/FOURCC" if kind == Kind::Video && info.private.len() >= 40 && info.private.get(16..20) == Some(b"FFV1") => "ffv1",
         "A_OPUS" => "opus",
         "A_VORBIS" => "vorbis",
         "A_FLAC" => "flac",
@@ -630,6 +632,11 @@ fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], _scale: u64, 
     // Decoder configuration as the MP4 demuxer would give it, and an MP4 sample entry.
     match e.codec.as_str() {
         "h264" | "hevc" | "av1" => e.config = info.private.clone(),
+        "ffv1" if id == "V_FFV1" => e.config = info.private.clone(),
+        "ffv1" if id == "V_MS/VFW/FOURCC" => {
+            // Legacy Matroska muxers prefix the FFV1 configuration with a BITMAPINFOHEADER.
+            e.config = info.private[40..].to_vec();
+        }
         "opus" => {
             // OpusHead (little endian) to dOps (big endian).
             let h = &info.private;

@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod compiler;
+mod continuity;
 pub mod cpu;
 pub mod digest;
 pub mod edit;

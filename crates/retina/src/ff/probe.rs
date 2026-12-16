@@ -586,6 +586,7 @@ fn long_name(c: &str) -> &'static str {
         "vp8" => "On2 VP8",
         "vp9" => "Google VP9",
         "av1" => "Alliance for Open Media AV1",
+        "ffv1" => "FFmpeg video codec #1",
         "aac" => "AAC (Advanced Audio Coding)",
         "mp3" => "MP3 (MPEG audio layer 3)",
         "opus" => "Opus (Opus Interactive Audio Codec)",
@@ -842,6 +843,9 @@ fn banner(n: usize, path: &str, streams: &[&Section], format: &Section) -> Strin
 /// [`banner`] of input `n` of an `ffmpeg` command with no output.
 pub fn summary(n: usize, path: &str) -> Result<String> {
     let p = std::path::Path::new(path);
+    if let Some((stream, format)) = png_facts(path)? {
+        return Ok(banner(n, path, &[&stream.section], &format));
+    }
     if let Some(info) = crate::media::nut::probe(p)? {
         let (st, f) = nut_sections(path, &info);
         return Ok(banner(n, path, &[&st], &f));
@@ -877,19 +881,28 @@ pub fn run(argv: &[String]) -> Result<String> {
         super::caps::check_format(o.format_whitelist.as_deref(), "nut", &path)?;
         return probe_nut(&o, &path, &info);
     }
-    let m = match Mp4::open(std::path::Path::new(&path)) {
-        Ok(m) => m,
-        Err(e) if e.downcast_ref::<crate::media::mp4::Unsupported>().is_some_and(|u| !u.known() || crate::media::mp4::is_sound(&u.detected)) => {
-            super::caps::check_format(o.format_whitelist.as_deref(), super::caps::demuxer_of_ext(&path), &path)?;
-            return probe_other(&o, &path);
-        }
-        Err(e) => return Err(e),
+    let (streams, format) = if let Some((stream, format)) = png_facts(&path)? {
+        super::caps::check_format(o.format_whitelist.as_deref(), "png_pipe", &path)?;
+        (vec![stream], format)
+    } else {
+        let m = match Mp4::open(std::path::Path::new(&path)) {
+            Ok(m) => m,
+            Err(e) if e.downcast_ref::<crate::media::mp4::Unsupported>().is_some_and(|u| !u.known() || crate::media::mp4::is_sound(&u.detected)) => {
+                super::caps::check_format(o.format_whitelist.as_deref(), super::caps::demuxer_of_ext(&path), &path)?;
+                return probe_other(&o, &path);
+            }
+            Err(e) => return Err(e),
+        };
+        let demuxer = if m.container == "mp4" { "mov,mp4,m4a,3gp,3g2,mj2" } else { "matroska,webm" };
+        super::caps::check_format(o.format_whitelist.as_deref(), demuxer, &path)?;
+        facts(&m, &path)?
     };
-    let demuxer = if m.container == "mp4" { "mov,mp4,m4a,3gp,3g2,mj2" } else { "matroska,webm" };
-    super::caps::check_format(o.format_whitelist.as_deref(), demuxer, &path)?;
-    let (mut streams, mut format) = facts(&m, &path)?;
+    probe_streams(o, &path, streams, format)
+}
+
+fn probe_streams(o: Opts, path: &str, mut streams: Vec<StreamFacts>, format: Section) -> Result<String> {
     if o.level >= 32 {
-        eprint!("{}", banner(0, &path, &streams.iter().map(|s| &s.section).collect::<Vec<_>>(), &format));
+        eprint!("{}", banner(0, path, &streams.iter().map(|s| &s.section).collect::<Vec<_>>(), &format));
     }
     // Stream selection.
     let rows: Vec<Stream> = streams.iter().map(|s| s.section.as_stream()).collect();
@@ -997,7 +1010,6 @@ pub fn run(argv: &[String]) -> Result<String> {
             (g(a, "stream_index"), g(a, "pts")).cmp(&(g(b, "stream_index"), g(b, "pts")))
         });
     }
-    let _ = &mut format;
     // Field filtering.
     let filt = |sec: &mut Section, name: &str, show_all: bool| -> bool {
         narrow(&o, sec, name);
@@ -1067,6 +1079,94 @@ pub fn run(argv: &[String]) -> Result<String> {
         filt(f, "frame", o.show_frames);
     }
     Ok(write(&o, &pk, &fr, &out_streams, out_format.as_ref(), show_packets, show_frames, show_streams))
+}
+
+/// A standalone PNG as a one-packet stream. Check the image data before reporting a frame.
+fn png_facts(path: &str) -> Result<Option<(StreamFacts, Section)>> {
+    use png::{BitDepth, ColorType};
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut input = BufReader::new(file);
+    if !input.fill_buf()?.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok(None);
+    }
+    let mut reader = png::Decoder::new(input).read_info()?;
+    let info = reader.info();
+    if info.animation_control.is_some() {
+        return Err(unsupported("animated PNG is not supported by probe"));
+    }
+    let (w, h) = (info.width, info.height);
+    super::filter::check_picture_size(w as usize, h as usize)?;
+    let wide = info.bit_depth == BitDepth::Sixteen;
+    let transparent = info.trns.is_some();
+    let pix_fmt = match (info.color_type, wide, transparent) {
+        (ColorType::Indexed, _, _) => "pal8",
+        (ColorType::Grayscale, true, true) | (ColorType::GrayscaleAlpha, true, _) => "ya16be",
+        (ColorType::Grayscale, false, true) | (ColorType::GrayscaleAlpha, false, _) => "ya8",
+        (ColorType::Grayscale, true, false) => "gray16be",
+        (ColorType::Grayscale, false, false) if info.bit_depth == BitDepth::One => "monob",
+        (ColorType::Grayscale, false, false) => "gray",
+        (ColorType::Rgb, true, true) | (ColorType::Rgba, true, _) => "rgba64be",
+        (ColorType::Rgb, false, true) | (ColorType::Rgba, false, _) => "rgba",
+        (ColorType::Rgb, true, false) => "rgb48be",
+        (ColorType::Rgb, false, false) => "rgb24",
+    };
+    let rgb = matches!(info.color_type, ColorType::Rgb | ColorType::Rgba);
+    let (sar_x, sar_y) = info.pixel_dims.filter(|p| p.xppu > 0 && p.yppu > 0).map(|p| (p.yppu as i64, p.xppu as i64)).unwrap_or((1, 1));
+    let ratio = |x: i64, y: i64| format!("{}:{}", x / gcd(x, y), y / gcd(x, y));
+    while reader.next_row()?.is_some() {}
+    reader.finish()?;
+    let mut st = Section {
+        name: "stream",
+        kind: Some(Kind::Video),
+        side_data: false,
+        fields: vec![
+            ("index".into(), V::I(0)),
+            ("codec_name".into(), V::S("png".into())),
+            ("codec_long_name".into(), V::S("PNG (Portable Network Graphics) image".into())),
+            ("codec_type".into(), V::S("video".into())),
+            ("codec_tag_string".into(), V::S("[0][0][0][0]".into())),
+            ("codec_tag".into(), V::S("0x0000".into())),
+            ("width".into(), V::I(w as i64)),
+            ("height".into(), V::I(h as i64)),
+            ("coded_width".into(), V::I(w as i64)),
+            ("coded_height".into(), V::I(h as i64)),
+            ("has_b_frames".into(), V::I(0)),
+            ("sample_aspect_ratio".into(), V::S(ratio(sar_x, sar_y))),
+            ("display_aspect_ratio".into(), V::S(ratio(w as i64 * sar_x, h as i64 * sar_y))),
+            ("pix_fmt".into(), V::S(pix_fmt.into())),
+            ("level".into(), V::I(-99)),
+            ("color_range".into(), V::S("pc".into())),
+            ("color_space".into(), if rgb { V::S("gbr".into()) } else { V::Unknown }),
+            ("refs".into(), V::I(1)),
+            ("r_frame_rate".into(), V::S("25/1".into())),
+            ("avg_frame_rate".into(), V::S("25/1".into())),
+            ("time_base".into(), V::S("1/25".into())),
+        ],
+        tags: vec![],
+        disposition: vec![],
+    };
+    describe(&mut st, 0, &Stream::default());
+    let format = Section {
+        name: "format",
+        kind: None,
+        side_data: false,
+        fields: vec![
+            ("filename".into(), V::S(super::stage::shown(path).into())),
+            ("nb_streams".into(), V::I(1)),
+            ("nb_programs".into(), V::I(0)),
+            ("nb_stream_groups".into(), V::I(0)),
+            ("format_name".into(), V::S("png_pipe".into())),
+            ("format_long_name".into(), V::S("piped png sequence".into())),
+            ("size".into(), V::N(size.to_string())),
+            ("probe_score".into(), V::I(99)),
+        ],
+        tags: vec![],
+        disposition: vec![],
+    };
+    let packets = vec![(0, 0, 1, u32::try_from(size)?, 0, true)];
+    Ok(Some((StreamFacts { section: st, id: 0, media: Kind::Video, tb: Q::new(1, 25), packets, frames: 1 }, format)))
 }
 
 /// The channel layout ffprobe gives a WAV stream. Only a WAVE_FORMAT_EXTENSIBLE header names

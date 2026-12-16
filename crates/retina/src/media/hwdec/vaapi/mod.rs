@@ -344,6 +344,7 @@ pub fn open(codec: Codec, info: &StreamInfo, config: &[u8], node: Option<&str>, 
         Codec::Hevc => Box::new(hevc::Hevc::new(info, config, node, out)?),
         Codec::Av1 => Box::new(av1::Av1::new(info, config, node, out)?),
         Codec::Vp8 => bail!("VP8 is not wired up for VA-API"),
+        Codec::Ffv1 => bail!("FFV1 has no VA-API decoder"),
     })
 }
 

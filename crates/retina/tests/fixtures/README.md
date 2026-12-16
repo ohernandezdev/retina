@@ -32,3 +32,16 @@ Expected values: `ffmpeg -i <file> -map 0:v -pix_fmt yuv420p -f hash -hash sha25
 8-bit files; for the 10-bit ones, 8x8 block means of the first frame of
 `ffmpeg -i <file> -map 0:v -frames:v 1 -pix_fmt yuv444p10le -f rawvideo -` (auto-rotated),
 divided by 4.
+
+## FFV1 QA fixtures
+
+`ffv1-v1.mkv`, `ffv1-v3.mkv` and `ffv1-rgb.mkv` are four-frame synthetic
+FFV1 streams generated from `testsrc2`. Version 3 has slice CRCs, and both
+supported fixtures exercise non-key frames. The tests compare the native
+decode against hashes of raw video decoded by FFmpeg.
+
+```sh
+ffmpeg -v error -filter_threads 2 -f lavfi -i 'testsrc2=size=32x24:rate=8:duration=0.5' -threads 2 -c:v ffv1 -g 3 -level 1 -pix_fmt yuv420p ffv1-v1.mkv
+ffmpeg -v error -filter_threads 2 -f lavfi -i 'testsrc2=size=32x24:rate=8:duration=0.5' -threads 2 -c:v ffv1 -g 3 -level 3 -slicecrc 1 -pix_fmt yuv420p10le ffv1-v3.mkv
+ffmpeg -v error -filter_threads 2 -f lavfi -i 'testsrc2=size=32x24:rate=8:duration=0.5' -threads 2 -c:v ffv1 -g 3 -level 3 -slicecrc 1 -pix_fmt bgra ffv1-rgb.mkv
+```

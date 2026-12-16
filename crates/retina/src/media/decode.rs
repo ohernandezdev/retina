@@ -1,4 +1,4 @@
-//! Frame-accurate video reading (H.264, HEVC, VP8, VP9, AV1; MP4 or Matroska): the display
+//! Frame-accurate video reading (H.264, HEVC, VP8, VP9, AV1, FFV1; MP4 or Matroska): the display
 //! timeline after the edit list, and decoding of any set of frames, split at entry points over
 //! several decoder instances.
 
@@ -205,6 +205,14 @@ impl Video {
         &self.mp4.tracks[self.track]
     }
 
+    fn open_decoder(&self, config: &[u8], nal_len: usize, threads: usize) -> Result<Box<dyn codec::Decoder>> {
+        if self.codec == Codec::Ffv1 {
+            codec::open_ffv1(&self.info, config)
+        } else {
+            codec::open(self.codec, config, nal_len, threads)
+        }
+    }
+
     /// The "user data unregistered" SEI messages (UUID, payload) of display frame `d`, as
     /// FFmpeg attaches them to the frame. Only H.264 and HEVC carry them.
     pub fn sei_unregistered(&self, d: usize) -> Vec<([u8; 16], Vec<u8>)> {
@@ -237,6 +245,8 @@ impl Video {
             Codec::Vp8 => 6 + if inner > 1 && codec::vp8_frame_threads() { inner } else { 0 },
             Codec::Vp9 => 8 + inner,
             Codec::Av1 => 16 + inner,
+            // The lossless decoder keeps signed samples for slice reconstruction and assembly.
+            Codec::Ffv1 => 8,
         };
         (px as f64 * chroma * sample) as usize * pictures
     }
@@ -465,6 +475,7 @@ impl Video {
                 Codec::Vp8 => 1,
                 Codec::Vp9 => 8,
                 Codec::Av1 => 16,
+                Codec::Ffv1 => 1,
             };
             // The runs' decoders may hold about as much as the frames (the budget), but there
             // are always enough runs to keep the threads busy; fewer runs get the threads the
@@ -473,7 +484,7 @@ impl Video {
             // 4-GOP 4K clip in 13.5 s against 16.9 s with 2). Capped or not (all cores), the
             // same rule: FFmpeg-like memory by default.
             let inner_of = |r: usize| inner_env.unwrap_or(if r >= jobs.len() { inner_for(jobs.len()) } else { threads.div_ceil(r).clamp(1, max_inner) });
-            let min_runs = threads.div_ceil(max_inner).min(runs);
+            let min_runs = if self.codec == Codec::Ffv1 { 1 } else { threads.div_ceil(max_inner).min(runs) };
             while runs > min_runs && runs * self.run_bytes(inner_of(runs)) > budget {
                 runs -= 1;
             }
@@ -721,7 +732,7 @@ impl Video {
                                     Some(d) => d,
                                     None => match cached.take() {
                                         Some(d) => d,
-                                        None => codec::open(self.codec, &config, nal_len, inner)?,
+                                        None => self.open_decoder(&config, nal_len, inner)?,
                                     },
                                 };
                                 if !on_hw && !alpha_on {
@@ -806,7 +817,7 @@ impl Video {
                                                 Ok(Ok(())) => unreachable!(),
                                             });
                                             on_hw = false;
-                                            dec = codec::open(self.codec, &config, nal_len, fallback_inner)?;
+                                            dec = self.open_decoder(&config, nal_len, fallback_inner)?;
                                             s = start;
                                             continue;
                                         }
@@ -831,7 +842,7 @@ impl Video {
                                                 Ok(Ok(())) => unreachable!(),
                                             });
                                             on_hw = false;
-                                            dec = codec::open(self.codec, &config, nal_len, fallback_inner)?;
+                                            dec = self.open_decoder(&config, nal_len, fallback_inner)?;
                                             continue 'retry;
                                         }
                                     }

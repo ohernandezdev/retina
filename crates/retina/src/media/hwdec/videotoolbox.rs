@@ -149,7 +149,7 @@ fn codec_type(codec: Codec) -> Option<(u32, &'static CStr)> {
         Codec::Hevc => (fourcc(b"hvc1"), c"hvcC"),
         Codec::Vp9 => (fourcc(b"vp09"), c"vpcC"),
         Codec::Av1 => (fourcc(b"av01"), c"av1C"),
-        Codec::Vp8 => return None,
+        Codec::Vp8 | Codec::Ffv1 => return None,
     })
 }
 

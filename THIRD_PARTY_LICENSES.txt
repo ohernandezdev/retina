@@ -9,7 +9,7 @@ section 3 every Rust crate compiled into the binary, with its own licence and no
 full (generated from the locked sources); section 4 the licence texts; sections 5 and 6 the
 copyright notices inside the source files that are compiled, with their terms (generated too).
 
-The component list is taken from the locked dependency graph (Cargo.lock) of retina 0.8.0,
+The component list is taken from the locked dependency graph (Cargo.lock) of retina 0.8.1,
 for all four release targets.
 
 Contents
@@ -3201,6 +3201,54 @@ opusic-sys 0.7.9  [BSD-3-Clause]  used under BSD-3-Clause
     Broadcom Corporation:
     https://datatracker.ietf.org/ipr/1526/
 
+oxideav-core 0.1.44  [MIT]  used under MIT
+--- LICENSE
+    MIT License
+
+    Copyright (c) 2026 Karpelès Lab Inc.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+oxideav-ffv1 0.0.12  [MIT]  used under MIT
+--- LICENSE
+    MIT License
+
+    Copyright (c) 2026 Karpelès Lab Inc.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
 parking_lot 0.12.5  [MIT OR Apache-2.0]  used under MIT
 --- LICENSE-MIT
     Copyright (c) 2016 The Rust Project Developers
@@ -3822,6 +3870,32 @@ symphonia-metadata 0.5.5  [MPL-2.0]  used under MPL-2.0
 
 symphonia-utils-xiph 0.5.5  [MPL-2.0]  used under MPL-2.0
     Copyright the authors: Philip Deljanov <philip.deljanov@gmail.com>
+
+thiserror 2.0.21  [MIT OR Apache-2.0]  used under MIT
+--- LICENSE-MIT
+    Permission is hereby granted, free of charge, to any
+    person obtaining a copy of this software and associated
+    documentation files (the "Software"), to deal in the
+    Software without restriction, including without
+    limitation the rights to use, copy, modify, merge,
+    publish, distribute, sublicense, and/or sell copies of
+    the Software, and to permit persons to whom the Software
+    is furnished to do so, subject to the following
+    conditions:
+
+    The above copyright notice and this permission notice
+    shall be included in all copies or substantial portions
+    of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+    ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+    TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+    PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+    SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+    OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+    IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
 
 to_method 1.1.0  [CC0-1.0]  used under CC0-1.0
     Copyright the authors: muvlon <muvlon@hentzes.de>
@@ -5657,9 +5731,11 @@ projects' files): copyright lines inside the files, with the terms that follow t
   Copyright (C) 2009, 2016, 2018, 2020, D. R. Commander.  [jpeg-encoder 0.6.1: src/avx2/fdct.rs]
   Copyright (c) 2021-2022 Alexei Sibidanov.  [libm 0.2.16: src/math/cbrt.rs]
   Copyright ⓒ 2015-2016 Kevin B. Knapp and [`clap-rs` contributors](https://github.com/clap-rs/clap/graphs/contributors).  [clap 4.6.10: src/lib.rs]
+  `iff-<chunk>` (`iff-camg`, `iff-aspect`, `iff-copyright`, …) | one IFF chunk body as stored, named by its lower-cased chunk id (a non-alphanumeric id spelled out: `(c) ` → `copyright`) |  [oxideav-core 0.1.44: src/blob.rs]
   license: MIT - Copyright (c) 2015 The Rust Project Developers  [clap_builder 4.6.10: src/parser/matches/arg_matches.rs]
   [See license/rust-lang/libm] Copyright (c) 2018 Jorge Aparicio  [fontdue 0.9.5: src/platform/float/ceil.rs]
   [See license/xi-editor/xi-unicode] Copyright 2016 The xi-editor Authors  [fontdue 0.9.5: src/unicode/mod.rs]
+  to spell out (`(c) ` → `copyright`), and [`follows_naming_rule`](Self::follows_naming_rule) reports the  [oxideav-core 0.1.44: src/blob.rs]
     (no terms in the file: the licence of its project or crate applies, sections 1 and 3)
 
   Copyright (c) 1994 Anthony Dekker  [color_quant 1.1.0: src/lib.rs]

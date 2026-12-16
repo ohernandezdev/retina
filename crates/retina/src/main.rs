@@ -42,7 +42,9 @@ FAIL. With --json a failure is also printed on stdout as {\"error\": \"...\"}.";
 
 const ANALYZE_HELP: &str = "Output, in <OUT>:
   manifest.json   events (exact ms, bounding box, kind), images (file name, kind, event,
-                  tokens), stutters, token estimate. Printed to stdout with --json.
+                  tokens), stutters and their uncapped stutter_totals, token estimate.
+                  Full scans report localized cuts or blends in visual_discontinuities.
+                  Printed to stdout with --json.
                   Image files are in the directory the manifest names as out_dir.
   sheet_NN_<kind>.png           overview with times burned in: shots, slides, timeline,
                                 states or transcript (open first; listed in read_first)
@@ -86,6 +88,7 @@ Examples:
 const QA_HELP: &str = "Checks, each reported with start_s and end_s:
   black_gap / black_start / black_end / all_black   unexpected black (fail if >= 3 s mid-video)
   freeze / judder                                   repeated frames while the picture moves
+  visual_discontinuity                             part of the picture cuts or blends while nearby detail stays in place
   flash                                             a one- or two-frame glitch unlike its neighbours
   no_audio / muted_audio / audio_clipping / audio_gap
   duration_mismatch                                 audio and video lengths differ (fail if >= 1 s)
@@ -96,6 +99,8 @@ With --json --brief, repeat_frames contains [first,end) pairs, optionally follow
 a stride for a regular sequence of single repeats. Frames start at zero. repeat_s gives
 the corresponding time spans in seconds. For a stride, divide each frame ID by fps.
 black and freeze contain [first,end,start_s,end_s]. All ends are exclusive.
+repeat_runs and repeated_frames give the totals. A judder warning requires at least five
+repeat runs shorter than 0.5 s, accounting for at least 3% of active frame intervals.
 
 Exit status: 0 PASS or WARN, 3 FAIL, 1 the check could not run, 2 bad arguments.
 

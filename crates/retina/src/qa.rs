@@ -53,6 +53,7 @@ struct Pass {
     /// Frames `k` that differ strongly from both neighbours while the neighbours match
     /// (a one- or two-frame flash), with the length of the flash and its average colour.
     glitches: Vec<(usize, usize, [u8; 3])>,
+    discontinuities: Vec<crate::continuity::Change>,
 }
 
 type Planes = (Vec<u8>, Vec<u8>, Vec<u8>);
@@ -61,11 +62,7 @@ type Planes = (Vec<u8>, Vec<u8>, Vec<u8>);
 /// The combined mean dilutes purely monochrome motion. A colour change
 /// with little luma change also rules out a repeat.
 fn differences(a: &Planes, b: &Planes) -> (f32, f32) {
-    let s = |x: &[u8], y: &[u8]| x.iter().zip(y).map(|(p, q)| p.abs_diff(*q) as u64).sum::<u64>();
-    let n = a.0.len() + a.1.len() + a.2.len();
-    let dy = s(&a.0, &b.0);
-    let combined = (dy + 2 * s(&a.1, &b.1) + 2 * s(&a.2, &b.2)) as f32 / n.max(1) as f32;
-    (combined, combined.max(dy as f32 / a.0.len().max(1) as f32))
+    fast::frame_differences([&a.0, &a.1, &a.2], [&b.0, &b.1, &b.2])
 }
 
 #[test]
@@ -79,13 +76,14 @@ fn motion_preserves_both_luma_and_colour_changes() {
 }
 
 fn pass(src: &VideoSource) -> Result<Pass> {
-    let h = 180usize.min(src.height as usize) & !1;
-    let w = ((src.width as usize * h / src.height.max(1) as usize) & !1).max(2);
-    let mut p = Pass { mean_y: vec![], top_y: vec![], max_c: vec![], delta: vec![], motion_delta: vec![], glitches: vec![] };
+    let (w, h) = fast::scan_size(src);
+    let mut p = Pass { mean_y: vec![], top_y: vec![], max_c: vec![], delta: vec![], motion_delta: vec![], glitches: vec![], discontinuities: vec![] };
+    let mut continuity = crate::continuity::Detector::new(w, h);
     // The last four frames, for flash detection.
     let mut ring: VecDeque<Planes> = VecDeque::new();
     let diff = |a: &Planes, b: &Planes| differences(a, b).0;
     video::decode_yuv(&src.path, w, h.max(2), None, |k, y, u, v| {
+        continuity.push(k, fast::time_of(src, k), y);
         let n = y.len() as f32;
         p.mean_y.push(y.iter().map(|&x| x as u32).sum::<u32>() as f32 / n);
         let mut hist = [0u32; 256];
@@ -127,6 +125,7 @@ fn pass(src: &VideoSource) -> Result<Pass> {
             }
         }
     })?;
+    p.discontinuities = continuity.finish();
     Ok(p)
 }
 
@@ -347,7 +346,7 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
     let total_repeats: usize = all_runs.iter().map(|r| r.frames as usize).sum();
     let repeated: usize = runs.iter().map(|r| r.frames as usize).sum();
     let moving = p.motion_delta.iter().filter(|d| **d > 0.5).count();
-    if moving > 0 && repeated * 100 >= 15 * (moving + repeated) && runs.len() >= 5 {
+    if judder_warning(runs.len(), repeated, moving) {
         let a = runs.first().map(|r| t(r.f_start as usize)).unwrap_or(0.0);
         let b = runs.last().map(|r| t((r.f_start + r.frames) as usize)).unwrap_or(dur);
         issues.push(Issue {
@@ -356,6 +355,17 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
             start: a,
             end: b,
             msg: format!("{repeated} frames in {} runs repeat the previous one while the picture moves: dropped frames, or content at a lower frame rate than the file's {fps:.2} fps", runs.len()),
+        });
+    }
+
+    for change in &p.discontinuities {
+        let transition = if change.abrupt { "a cut" } else { "a short blend" };
+        issues.push(Issue {
+            sev: Sev::Warn,
+            kind: "visual_discontinuity",
+            start: t(change.start as usize),
+            end: t(change.end as usize + 1),
+            msg: format!("part of the picture changes through {transition} while background detail stays in place"),
         });
     }
 
@@ -479,7 +489,7 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
     if brief {
         let cfr = (0..=n).all(|k| (t(k) - k as f64 / fps).abs() < 1e-6);
         let (frames, times) = repeat_ranges(&all_runs, cfr, t);
-        let mut result = json!({"status":status,"repeat_frames":frames,"repeat_s":times});
+        let mut result = json!({"status":status,"repeat_frames":frames,"repeat_s":times,"repeat_runs":all_runs.len(),"repeated_frames":total_repeats});
         if clock_drift {
             result["edit_clock_drift_s"] = json!(drift);
         }
@@ -518,12 +528,25 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
         "path": o.video.canonicalize().unwrap_or(o.video.clone()).to_string_lossy(),
         "status": status,
         "issues": issues.iter().map(|i| json!({"severity": if i.sev == Sev::Fail { "fail" } else { "warn" }, "kind": i.kind, "start_s": r3(i.start), "end_s": r3(i.end), "message": i.msg})).collect::<Vec<_>>(),
-        "video": {"duration_s": r3(dur), "fps": (fps * 1000.0).round() / 1000.0, "width": src.width, "height": src.height, "frames": src.frames(), "frames_decoded": n, "codec": meta.codec, "black_s": r3(black_total), "repeated_frames":total_repeats,"short_run_repeated_frames":repeated, "flashes": p.glitches.len()},
+        "video": {"duration_s": r3(dur), "fps": (fps * 1000.0).round() / 1000.0, "width": src.width, "height": src.height, "frames": src.frames(), "frames_decoded": n, "codec": meta.codec, "black_s": r3(black_total), "repeat_runs":all_runs.len(),"repeated_frames":total_repeats,"short_run_repeated_frames":repeated, "flashes": p.glitches.len()},
         "audio": audio_json,
         "units": "Times in seconds from the first frame. status: FAIL if any issue has severity fail, WARN if any has severity warn, else PASS. Look at an issue with `retina inspect --window <start_s>..<end_s>` or `retina sheet --window`.",
     });
     m["elapsed_ms"] = json!(t0.elapsed().as_millis() as u64);
     Ok(m)
+}
+
+/// Short repeats must recur and reach 3% of active frame intervals to warrant a warning.
+fn judder_warning(runs: usize, repeated: usize, moving: usize) -> bool {
+    runs >= 5 && moving > 0 && repeated as f64 / (moving + repeated) as f64 >= 0.03
+}
+
+#[test]
+fn judder_requires_recurrent_repeats_and_active_motion() {
+    assert!(judder_warning(5, 6, 194));
+    assert!(!judder_warning(5, 6, 195));
+    assert!(!judder_warning(4, 20, 20));
+    assert!(!judder_warning(5, 6, 0));
 }
 
 pub fn qa_text(v: &Value) -> String {
