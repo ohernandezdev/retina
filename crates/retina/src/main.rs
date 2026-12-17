@@ -230,10 +230,14 @@ Examples:
   retina inspect video.mp4 --frames 732..756 --stats-only --json
   retina inspect video.mp4 --frames 732..756 --stats-only --repeat-details --json";
 
-const MOTION_HELP: &str = "Retina Motion sessions (format motion/0.1), a development preview of milestone RM-01 of
+const MOTION_HELP: &str = "Retina Motion (format motion/0.1), a development preview of milestones RM-01 to RM-03 of
 docs/retina-motion.md. Not part of a release: the format and the output may change.
+  validate   read a session (or a video) and report what it establishes (RM-01)
+  cadence    timing and recording quality: gaps, holds, alignment, causes (RM-02)
+  overhead   capture overhead from matched runs (RM-02)
+  regions    global motion and the motion of chosen regions, from pixels (RM-03)
 
-The format: docs/motion-session.md.";
+The format and the reports: docs/motion-session.md.";
 
 const MOTION_VALIDATE_HELP: &str = "Reads a session: session.json (or its directory), the media it names and its optional
 events.jsonl, or a video on its own. Reports, without changing any file:
@@ -331,29 +335,45 @@ CPU, and measures from pixels, for each pair of consecutive presented frames (po
               outside the target boxes: pan, scroll, zoom (also off-centre, with its zoom
               centre); its support, a competing motion, confidence; or unknown (low_texture,
               no_correspondence, low_support) or ambiguous (competing_motion: layers,
-              parallax, a large foreground transition; model_mismatch: rotation, shear,
-              perspective), with reasons
+              parallax, a large foreground transition, a panel easing to rest; model_mismatch:
+              rotation, shear, perspective), with reasons
   regions     each --target (and the --reference): its displacement (box centre), direction,
-              velocity, scale, visible and in-picture fractions, confidence; the global
-              motion predicted at its centre and the residual (region minus predicted
-              global), only when both are measured; else unknown with reasons
-              (not_visible, region_lost, low_texture, no_correspondence, ...)
-  differential  target against reference, only when both are measured, confident and visible
-              (the displacement only without zoom; the scale ratio always)
+              velocity, scale when its evidence supports one, appearance_match, in-picture
+              fraction and confidence; the global motion predicted at its centre and the
+              residual (region minus predicted global) when both are measured; else
+              ambiguous (partly_visible) or unknown with reasons (not_visible, region_lost,
+              low_texture, no_correspondence, ...)
+  differential  target against reference, only when both are measured, confident and matched:
+              the scale ratio when both scales are known, the displacement when nothing zooms;
+              not_justified when neither is supported
 A region is a box X,Y,W,H in media pixels at the first analysed frame (as `retina inspect
 --crop` counts them), named NAME=X,Y,W,H, or the id of a manifest region given in bbox_px.
 Manifest boxes in engine coordinates (bbox) are refused: they are never mapped to pixels. A box
 follows its region's own measured motion; when the region is lost it is held, and taken up
-again only when its appearance returns there. Pixels give motion, not its cause: no camera
-move is inferred. Brightness is reported apart (matching ignores gain and offset per window).
+again only when its appearance returns there.
+
+Read the numbers with care:
+  confidence   the share of matched points that follow the estimate: support, not accuracy.
+               A wrong estimate can have confidence 1.0; use status and reasons.
+  scale        reported only with evidence (scale_status fitted or unit_supported); a box under
+               about 24 px gives scale null (unconstrained), and so do the residual and
+               differential scale ratios and the segment scale. A box then follows the global
+               scale as an explicit prior (box_scale global_prior), never as the region's scale.
+  appearance_match  how much of the region's appearance is found in its box: occlusion, leaving
+               the picture, turning or a change of appearance all lower it; under 0.75 the
+               estimate is ambiguous (partly_visible). It is not a measured visible area.
+  layers       motions that differ by less than about 0.4 working pixels per pair cannot be
+               told apart; larger differences are competing_motion, never a zoom.
+Pixels give motion, not its cause: no camera move is inferred. Brightness is reported apart.
 Positions and timestamps stay absolute; velocities use each pair's own interval; nothing is
 carried across a long interval (over 1.5 times the median).
 
---method: block (normalized cross-correlation search) or flow (pyramidal Lucas-Kanade; the
-default, chosen by the RM-03 comparison in bench/motion/rm03). --frames FIRST..END analyses
-display positions [FIRST, END). --max-side scales pictures down to that longer side (default
-1920). Limits: 8 targets and one reference, regions of 8x8 pixels at least, 2000 pairs listed
-(all counted in the summary).
+--method: flow (pyramidal Lucas-Kanade; the default, chosen by the RM-03 comparison in
+bench/motion/rm03) or block (normalized cross-correlation search). Both start from a coarse
+search of up to 48 working pixels. --frames FIRST..END analyses display positions [FIRST, END).
+--max-side scales pictures down to that longer side (default 1920). Limits: 8 targets and one
+reference, regions of 8x8 pixels at least, 2000 pairs and 200 segments listed (all counted in
+the summary); memory holds two picture pyramids, a 64 MiB decoding queue and the listed report.
 
 Exit status: 0 measured (unknowns allowed), 3 invalid session or unreadable media (nothing
 measured), 1 missing or undecodable input, 2 bad arguments (a box outside the picture, an
@@ -701,7 +721,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Retina Motion sessions (development preview, not released): validate a motion/0.1 session.
+    /// Retina Motion (development preview, not released): sessions, timing and motion.
     #[command(after_help = MOTION_HELP)]
     Motion {
         #[command(subcommand)]

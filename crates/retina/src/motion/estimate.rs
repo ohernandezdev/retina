@@ -93,10 +93,12 @@ pub const REACQUIRE: f64 = 0.6;
 /// Points sampled in a region at most, and on the global grid at most.
 pub const MAX_REGION_POINTS: usize = 256;
 pub const GLOBAL_COLUMNS: usize = 32;
-/// Scale is fitted only when the points spread at least this far (RMS distance from their mean,
-/// working pixels) and it explains the matches significantly better (F statistic of the nested
-/// fits at least SCALE_F); otherwise translation only.
-pub const MIN_SCALE_SPREAD: f64 = 3.0;
+/// A scale is measured only when the points spread at least this far (RMS distance from their
+/// mean, working pixels: a box of about 24 px or more). Below, the scale is unconstrained and
+/// reported as unknown; a 1 % per-pair scale error is half a pixel only 50 px from the centre.
+/// With the spread, the scale is fitted when it explains the matches significantly better (F
+/// statistic of the nested fits at least SCALE_F), else the evidence supports a unit scale.
+pub const MIN_SCALE_SPREAD: f64 = 6.0;
 pub const SCALE_F: f64 = 10.0;
 /// Hypotheses are scored, and fitted, on the points they explain within TAU_CORE (working
 /// pixels): a looser tolerance lets a slightly wrong scale take in a slow second layer. The fit
@@ -104,6 +106,23 @@ pub const SCALE_F: f64 = 10.0;
 /// TIGHT_MIN. Support is still counted within TAU of the final model.
 pub const TAU_CORE: f64 = 0.4;
 pub const TIGHT_MIN: f64 = 0.3;
+/// The coarse search looks for a translation of at most this many working pixels (the
+/// theoretical bound of the trackers' starting point; the trackers refine from there).
+pub const SEARCH_PX: f64 = 48.0;
+/// Trackers refine a start from the coarse search, or from the global motion, from this pyramid
+/// level down.
+pub const PRIOR_LEVEL: usize = 1;
+/// The coarse search samples at most this many pixels of an area, and needs this correlation.
+const SEARCH_SAMPLES: usize = 4096;
+const SEARCH_NCC: f32 = 0.5;
+/// Two translations explain the matches as layers, not a zoom, when their residuals are under
+/// LAYERS_RATIO of the zoom's and the smaller layer holds at least COMPETE_MIN of the points.
+pub const LAYERS_RATIO: f64 = 0.5;
+/// A region is measured only when at least this share of its appearance is found in its box;
+/// from VIS_MIN up to this, its estimate is ambiguous (`partly_visible`).
+pub const MEASURE_VISIBLE: f64 = 0.75;
+/// A region's estimate needs at least this share of its visible windows to follow it.
+pub const FOLLOW_MIN: f64 = 0.3;
 
 /// A luma plane, values in full-range 0-255.
 #[derive(Clone, Debug)]
@@ -452,7 +471,145 @@ fn block(a: &Frame, b: &Frame, p: [f32; 2], r: usize, guess: [f32; 2], max_level
     Some([p[0] + d[0], p[1] + d[1]])
 }
 
-/// Largest displacement each tracker can find, working pixels (the reach of its coarsest level).
+/// How the scale of an estimate is supported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScaleState {
+    /// Fitted: the points spread enough and a scale explains them significantly better.
+    Fitted,
+    /// The points spread enough and no scale explains them better: a unit scale is measured.
+    Unit,
+    /// The points do not spread enough (or two layers explain them): the scale is unknown.
+    Unconstrained,
+}
+
+impl ScaleState {
+    pub fn name(self) -> &'static str {
+        match self {
+            ScaleState::Fitted => "fitted",
+            ScaleState::Unit => "unit_supported",
+            ScaleState::Unconstrained => "unconstrained",
+        }
+    }
+    pub fn known(self) -> bool {
+        self != ScaleState::Unconstrained
+    }
+}
+
+/// A translation of the content of `area` (working pixels, on `a`) found by an exhaustive
+/// normalized correlation over at most SEARCH_PX, at the finest pyramid level where that is at
+/// most 24 positions and the area is at least 16 px and textured (else at a finer level, down to
+/// full resolution for an area of 8 px), then refined by +-2 positions at each finer level.
+/// Returns the displacement and its correlation, or None (no texture, no level, or a weak peak).
+pub fn coarse_shift(a: &Frame, b: &Frame, area: &WBox) -> Option<([f32; 2], f32)> {
+    let nl = a.levels.len().min(b.levels.len());
+    let textured = |l: usize| {
+        let k = (1u32 << l) as f64;
+        let (x0, y0, x1, y1) = (area.x0 / k, area.y0 / k, area.x1 / k, area.y1 / k);
+        // At least 16 px at this level, or 8 px at full resolution.
+        let min = if l == 0 { 8.0 } else { 16.0 };
+        if x1 - x0 < min || y1 - y0 < min {
+            return false;
+        }
+        let (gx, gy) = (&a.gx[l], &a.gy[l]);
+        let (mut e, mut n) = (0f64, 0usize);
+        let step = (((x1 - x0) * (y1 - y0) / 1024.0).sqrt().floor() as usize).max(1);
+        let mut y = y0.ceil().max(0.0) as usize;
+        while (y as f64) < y1.min(gx.h as f64) {
+            let mut x = x0.ceil().max(0.0) as usize;
+            while (x as f64) < x1.min(gx.w as f64) {
+                let (u, v) = (gx.px[y * gx.w + x], gy.px[y * gx.w + x]);
+                e += (u * u + v * v) as f64;
+                n += 1;
+                x += step;
+            }
+            y += step;
+        }
+        n > 0 && e / n as f64 >= 2.0 * TEX_MIN as f64
+    };
+    // The finest level whose search range is at most 24 positions (coarser levels keep only the
+    // lowest frequencies, whose broad peaks mislead), else full resolution for a small area.
+    let fine = (0..nl).find(|&l| SEARCH_PX / ((1u32 << l) as f64) <= 24.0).unwrap_or(nl - 1);
+    let top = (fine..nl).find(|&l| textured(l)).or_else(|| (0..fine).rev().find(|&l| textured(l)))?;
+    // Template samples at level `l`: integer positions inside the area (and inside the picture).
+    let samples = |l: usize| -> Vec<(usize, usize)> {
+        let k = (1u32 << l) as f64;
+        let pl = &a.levels[l];
+        let (x0, y0) = ((area.x0 / k).ceil().max(0.0) as usize, (area.y0 / k).ceil().max(0.0) as usize);
+        let (x1, y1) = (((area.x1 / k).floor() as usize).min(pl.w), ((area.y1 / k).floor() as usize).min(pl.h));
+        if x1 <= x0 || y1 <= y0 {
+            return vec![];
+        }
+        let step = ((((x1 - x0) * (y1 - y0)) as f64 / SEARCH_SAMPLES as f64).sqrt().ceil() as usize).max(1);
+        let mut v = vec![];
+        for y in (y0..y1).step_by(step) {
+            for x in (x0..x1).step_by(step) {
+                v.push((x, y));
+            }
+        }
+        v
+    };
+    // Zero-mean normalized correlation of the template with b displaced by (dx, dy) at level l.
+    let score = |l: usize, sm: &[(usize, usize)], t: &[f32], dx: i32, dy: i32| -> f32 {
+        let pb = &b.levels[l];
+        let (mut s1, mut s2, mut sx) = (0f64, 0f64, 0f64);
+        for (i, &(x, y)) in sm.iter().enumerate() {
+            let (u, v) = (x as i32 + dx, y as i32 + dy);
+            if u < 0 || v < 0 || u >= pb.w as i32 || v >= pb.h as i32 {
+                return f32::NEG_INFINITY;
+            }
+            let j = pb.px[v as usize * pb.w + u as usize] as f64;
+            s1 += j;
+            s2 += j * j;
+            sx += t[i] as f64 * j;
+        }
+        let n = sm.len() as f64;
+        let var = s2 / n - (s1 / n) * (s1 / n);
+        if var < 1e-6 {
+            return 0.0;
+        }
+        (sx / n / var.sqrt()) as f32
+    };
+    let template = |l: usize, sm: &[(usize, usize)]| -> Option<Vec<f32>> {
+        let pa = &a.levels[l];
+        let v: Vec<f32> = sm.iter().map(|&(x, y)| pa.px[y * pa.w + x]).collect();
+        let n = v.len() as f32;
+        let m = v.iter().sum::<f32>() / n;
+        let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt();
+        (sd > 1e-3 && v.len() >= 16).then(|| v.iter().map(|x| (x - m) / sd).collect())
+    };
+    let sm = samples(top);
+    let t = template(top, &sm)?;
+    let range = (SEARCH_PX / (1u32 << top) as f64).ceil() as i32;
+    let cands: Vec<(i32, i32)> = (-range..=range).flat_map(|dy| (-range..=range).map(move |dx| (dx, dy))).collect();
+    let scores: Vec<f32> = cands.par_iter().map(|&(dx, dy)| score(top, &sm, &t, dx, dy)).collect();
+    let (bi, best) = scores.iter().enumerate().fold((0, f32::NEG_INFINITY), |acc, (i, &s)| if s > acc.1 { (i, s) } else { acc });
+    if best < SEARCH_NCC {
+        return None;
+    }
+    let mut d = [cands[bi].0, cands[bi].1];
+    let mut peak = best;
+    for l in (0..top).rev() {
+        d = [d[0] * 2, d[1] * 2];
+        let sm = samples(l);
+        let Some(t) = template(l, &sm) else { break };
+        let mut b2 = (d, f32::NEG_INFINITY);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let c = score(l, &sm, &t, d[0] + dx, d[1] + dy);
+                if c > b2.1 {
+                    b2 = ([d[0] + dx, d[1] + dy], c);
+                }
+            }
+        }
+        if b2.1.is_finite() {
+            (d, peak) = b2;
+        }
+    }
+    Some(([d[0] as f32, d[1] as f32], peak))
+}
+
+/// Largest displacement each tracker can find from a start, working pixels (the reach of its
+/// coarsest level); the coarse search adds SEARCH_PX to it.
 pub fn reach(method: Method, levels: usize, r: usize) -> f64 {
     let top = (1u32 << (levels - 1)) as f64;
     let mut sum = 0.0;
@@ -590,7 +747,7 @@ fn inliers_of(pts: &[Pt], among: &[usize], m: &Sim, tau: f64) -> Vec<usize> {
 pub struct Fit {
     pub model: Sim,
     pub inliers: Vec<usize>,
-    pub scaled: bool,
+    pub scale: ScaleState,
     /// Standard errors of the scale and of the translation (working pixels), from the inliers'
     /// residuals.
     pub scale_se: Option<f64>,
@@ -639,7 +796,7 @@ pub fn robust_sim(pts: &[Pt], among: &[usize], tau: f64, seed: u64) -> Option<Fi
     // first, then on the points within a tolerance narrowed to the residuals (3 robust standard
     // deviations, at least TIGHT_MIN), so that nearby outliers cannot bend it.
     let mut inl = inliers_of(pts, among, &hyp, tc);
-    let mut fit: Option<(Sim, bool)> = None;
+    let mut fit: Option<(Sim, ScaleState)> = None;
     let mut t = tc;
     for round in 0..4 {
         if inl.is_empty() {
@@ -658,35 +815,71 @@ pub fn robust_sim(pts: &[Pt], among: &[usize], tau: f64, seed: u64) -> Option<Fi
         }
         inl = ni;
     }
-    let (m, scaled) = fit?;
+    let (m, scale) = fit?;
     let core = inliers_of(pts, among, &m, t);
     if core.is_empty() {
         return None;
     }
-    // Standard errors from the residuals (isotropic): var(s) = sigma^2 / sum |p - mean|^2.
+    // Standard errors from the residuals (isotropic): var(s) = sigma^2 / sum |p - mean|^2. A
+    // unit scale gets the uncertainty a fitted one would have had.
     let n = core.len() as f64;
     let rss: f64 = core.iter().map(|&i| dist2(m.apply(pts[i].0), pts[i].1)).sum();
-    let dof = (2.0 * n - if scaled { 3.0 } else { 2.0 }).max(1.0);
+    let dof = (2.0 * n - if scale == ScaleState::Fitted { 3.0 } else { 2.0 }).max(1.0);
     let sigma2 = rss / dof;
     let sp = spread(pts, &core);
-    let scale_se = scaled.then(|| (sigma2 / (n * sp * sp).max(1e-9)).sqrt());
+    let scale_se = scale.known().then(|| (sigma2 / (n * sp * sp).max(1e-9)).sqrt());
     // Support is judged at the usual tolerance around the final model.
-    Some(Fit { model: m, inliers: inliers_of(pts, among, &m, tau), scaled, scale_se, translation_se: (sigma2 / n).sqrt() })
+    Some(Fit { model: m, inliers: inliers_of(pts, among, &m, tau), scale, scale_se, translation_se: (sigma2 / n).sqrt() })
 }
 
 /// Translation only, or translation and scale when the points spread enough and the scale
 /// explains significantly more (a nested-model F test, F >= SCALE_F).
-fn select_sim(pts: &[Pt], idx: &[usize], scale_ok: bool) -> Option<(Sim, bool)> {
+fn select_sim(pts: &[Pt], idx: &[usize], scale_ok: bool) -> Option<(Sim, ScaleState)> {
     let tr = fit_sim(pts, idx, false)?;
     if !(scale_ok && spread(pts, idx) >= MIN_SCALE_SPREAD) || idx.len() < 3 {
-        return Some((tr, false));
+        return Some((tr, ScaleState::Unconstrained));
     }
-    let Some(sm) = fit_sim(pts, idx, true) else { return Some((tr, false)) };
+    let Some(sm) = fit_sim(pts, idx, true) else { return Some((tr, ScaleState::Unit)) };
     let rss = |m: &Sim| idx.iter().map(|&i| dist2(m.apply(pts[i].0), pts[i].1)).sum::<f64>();
     let (rt, rs) = (rss(&tr), rss(&sm));
     let dof = (2 * idx.len()) as f64 - 3.0;
     let f = (rt - rs) / (rs / dof).max(1e-12);
-    Some(if f >= SCALE_F { (sm, true) } else { (tr, false) })
+    Some(if f >= SCALE_F { (sm, ScaleState::Fitted) } else { (tr, ScaleState::Unit) })
+}
+
+/// Two translations for the displacements of `idx` (2-means, deterministic start): the RMS
+/// residual, both translations and their shares.
+fn two_translations(pts: &[Pt], idx: &[usize]) -> Option<(f64, [[f64; 2]; 2], [f64; 2])> {
+    if idx.len() < 4 {
+        return None;
+    }
+    let d: Vec<[f64; 2]> = idx.iter().map(|&i| [pts[i].1[0] - pts[i].0[0], pts[i].1[1] - pts[i].0[1]]).collect();
+    let mut xs: Vec<f64> = d.iter().map(|v| v[0]).collect();
+    let mut ys: Vec<f64> = d.iter().map(|v| v[1]).collect();
+    let c0 = [median(&mut xs)?, median(&mut ys)?];
+    let far = d.iter().copied().max_by(|a, b| dist2(*a, c0).total_cmp(&dist2(*b, c0)))?;
+    let mut c = [c0, far];
+    let mut assign = vec![0usize; d.len()];
+    for _ in 0..20 {
+        for (k, v) in d.iter().enumerate() {
+            assign[k] = (dist2(*v, c[1]) < dist2(*v, c[0])) as usize;
+        }
+        let mut sum = [[0.0; 2]; 2];
+        let mut n = [0usize; 2];
+        for (k, v) in d.iter().enumerate() {
+            sum[assign[k]][0] += v[0];
+            sum[assign[k]][1] += v[1];
+            n[assign[k]] += 1;
+        }
+        if n[0] == 0 || n[1] == 0 {
+            return None;
+        }
+        c = [[sum[0][0] / n[0] as f64, sum[0][1] / n[0] as f64], [sum[1][0] / n[1] as f64, sum[1][1] / n[1] as f64]];
+    }
+    let rms = (d.iter().zip(&assign).map(|(v, &a)| dist2(*v, c[a])).sum::<f64>() / d.len() as f64).sqrt();
+    let n1 = assign.iter().sum::<usize>() as f64;
+    let n = d.len() as f64;
+    Some((rms, c, [(n - n1) / n, n1 / n]))
 }
 
 /// Inliers of the best affine model (3-point hypotheses), for the rotation/shear/perspective
@@ -776,6 +969,8 @@ pub mod reason {
     pub const MODEL_MISMATCH: &str = "model_mismatch";
     /// Too little of the region's reference appearance is in its box.
     pub const NOT_VISIBLE: &str = "not_visible";
+    /// Some, but not enough, of the region's reference appearance is in its box.
+    pub const PARTLY_VISIBLE: &str = "partly_visible";
     /// The region was lost earlier and its appearance has not returned at its last position.
     pub const REGION_LOST: &str = "region_lost";
     /// The region's box is outside the picture.
@@ -824,7 +1019,7 @@ pub struct Estimate {
     pub status: &'static str,
     pub reasons: Vec<&'static str>,
     pub model: Option<Sim>,
-    pub scaled: bool,
+    pub scale: ScaleState,
     pub scale_se: Option<f64>,
     pub translation_se: Option<f64>,
     pub counts: Counts,
@@ -842,7 +1037,7 @@ impl Estimate {
             status: "unknown",
             reasons: vec![reason],
             model: None,
-            scaled: false,
+            scale: ScaleState::Unconstrained,
             scale_se: None,
             translation_se: None,
             counts,
@@ -871,6 +1066,9 @@ fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, affin
         return Estimate::unknown(reason::LOW_SUPPORT, counts);
     };
     counts.inliers = fit.inliers.len();
+    if fit.inliers.len() < min_points {
+        return Estimate::unknown(reason::LOW_SUPPORT, counts);
+    }
     let support = fit.inliers.len() as f64 / matched.len() as f64;
     let rest: Vec<usize> = {
         let set: std::collections::HashSet<usize> = fit.inliers.iter().copied().collect();
@@ -885,7 +1083,7 @@ fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, affin
         status: "measured",
         reasons: vec![],
         model: Some(fit.model),
-        scaled: fit.scaled,
+        scale: fit.scale,
         scale_se: fit.scale_se,
         translation_se: Some(fit.translation_se),
         counts,
@@ -908,6 +1106,24 @@ fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, affin
         if support < DOMINANCE * share {
             e.status = "ambiguous";
             e.reasons.push(reason::COMPETING_MOTION);
+        }
+    }
+    // A fitted scale that two translations explain better is two layers, not a zoom (a panel
+    // easing to rest over a still background): the scale is not established.
+    if e.scale == ScaleState::Fitted {
+        let rms_sim = (fit.inliers.iter().map(|&i| dist2(fit.model.apply(pts[i].0), pts[i].1)).sum::<f64>() / fit.inliers.len() as f64).sqrt();
+        if let Some((rms2, c, share)) = two_translations(&pts, &fit.inliers) {
+            if rms2 < LAYERS_RATIO * rms_sim && share[0].min(share[1]) >= COMPETE_MIN {
+                let (big, small) = if share[0] >= share[1] { (0, 1) } else { (1, 0) };
+                let part = |k: usize| share[k] * fit.inliers.len() as f64 / matched.len() as f64;
+                e.status = "ambiguous";
+                e.reasons.push(reason::COMPETING_MOTION);
+                e.model = Some(Sim { s: 1.0, t: c[big] });
+                e.scale = ScaleState::Unconstrained;
+                e.scale_se = None;
+                e.competing = Some((Sim { s: 1.0, t: c[small] }, part(small)));
+                e.support = part(big);
+            }
         }
     }
     if affine {
@@ -975,7 +1191,23 @@ pub fn global(method: Method, a: &Frame, b: &Frame, exclude: &[WBox], seed: u64)
     }
     let sampled = pts.len();
     let textured: Vec<[f32; 2]> = pts.into_par_iter().filter(|p| a.texture(*p, r) >= TEX_MIN).collect();
-    let tr: Vec<Track> = textured.par_iter().map(|&p| track(method, a, b, p, r, [0.0, 0.0], MAX_LEVELS)).collect();
+    // A start from the coarse search of the whole picture (its dominant translation) as well as
+    // from no displacement; each point keeps its better track.
+    let m = SEARCH_PX.min(w.min(h) as f64 / 4.0);
+    let inner = WBox { x0: m - 0.5, y0: m - 0.5, x1: w as f64 - m - 0.5, y1: h as f64 - m - 0.5 };
+    let prior = coarse_shift(a, b, &inner).map(|p| p.0).filter(|d| d[0].abs() + d[1].abs() >= 1.0);
+    let tr: Vec<Track> = textured
+        .par_iter()
+        .map(|&p| {
+            let t0 = track(method, a, b, p, r, [0.0, 0.0], MAX_LEVELS);
+            // The coarse search is accurate to about a pixel: refine from level 1, never from
+            // coarse levels whose blur could pull a good start away.
+            match prior {
+                Some(g) => better(t0, track(method, a, b, p, r, g, PRIOR_LEVEL)),
+                None => t0,
+            }
+        })
+        .collect();
     judge(&tr, textured.len(), sampled, MIN_POINTS, true, seed)
 }
 
@@ -1123,27 +1355,42 @@ pub fn region(method: Method, a: &Frame, b: &Frame, rf: &Reference, bx: &WBox, n
     // The tracking window follows the box's size, as the reference does.
     let r = region_radius(bx).max(2);
     let top = region_levels(bx, r);
+    // Starts: no displacement, the coarse search of the box's own content, and the global
+    // motion at the point; each point keeps its better track.
+    let prior = coarse_shift(a, b, bx).map(|p| p.0).filter(|d| d[0].abs() + d[1].abs() >= 1.0);
     let tr: Vec<Track> = vis
         .par_iter()
         .map(|&p| {
-            let t0 = track(method, a, b, p, r, [0.0, 0.0], top);
-            match global {
-                Some(g) => {
-                    let q = g.apply([p[0] as f64, p[1] as f64]);
-                    let guess = [(q[0] - p[0] as f64) as f32, (q[1] - p[1] as f64) as f32];
-                    if guess[0].abs() + guess[1].abs() < 0.5 {
-                        t0
-                    } else {
-                        better(t0, track(method, a, b, p, r, guess, top))
-                    }
-                }
-                None => t0,
+            let mut t = track(method, a, b, p, r, [0.0, 0.0], top);
+            let mut starts: Vec<[f32; 2]> = prior.into_iter().collect();
+            if let Some(g) = global {
+                let q = g.apply([p[0] as f64, p[1] as f64]);
+                starts.push([(q[0] - p[0] as f64) as f32, (q[1] - p[1] as f64) as f32]);
             }
+            for g in starts {
+                if g[0].abs() + g[1].abs() >= 0.5 {
+                    t = better(t, track(method, a, b, p, r, g, top.min(PRIOR_LEVEL)));
+                }
+            }
+            t
         })
         .collect();
     let mut est = judge(&tr, vis.len(), n, MIN_REGION_POINTS, false, seed);
     est.counts.sampled = n;
     let followed = if vis.is_empty() { 0.0 } else { est.counts.inliers as f64 / vis.len() as f64 };
+    // Most of what is visible must continue into the next picture: a few matching windows are
+    // not the region's motion.
+    if est.status != "unknown" && followed < FOLLOW_MIN {
+        let mut e = Estimate::unknown(reason::NO_CORRESPONDENCE, est.counts);
+        e.counts.sampled = n;
+        return RegionEstimate { est: e, visible, in_frame, followed };
+    }
+    // Part of the region's appearance is missing from its box (occlusion, a turn, a change of
+    // appearance, or a box that holds other content): an estimate, not a measurement.
+    if est.status == "measured" && visible < MEASURE_VISIBLE {
+        est.status = "ambiguous";
+        est.reasons.push(reason::PARTLY_VISIBLE);
+    }
     RegionEstimate { est, visible, in_frame, followed }
 }
 
@@ -1222,5 +1469,79 @@ mod tests {
         assert_eq!(f1.model, f2.model);
         assert_eq!(f1.inliers.len(), 36);
         assert!((f1.model.t[0] - 2.0).abs() < 1e-9);
+    }
+    fn tracks(pts: &[([f64; 2], [f64; 2])]) -> Vec<Track> {
+        pts.iter()
+            .map(|(p, q)| Track { p: [p[0] as f32, p[1] as f32], q: [q[0] as f32, q[1] as f32], ok: true, ncc: 1.0, fb: 0.0, mean: [100.0; 2], sd: [20.0; 2] })
+            .collect()
+    }
+
+    #[test]
+    fn layers_are_not_a_zoom_and_a_small_zoom_is() {
+        // A still background on the left 45 %, a panel moving -0.57 px on the right 55 %.
+        let mut pts = vec![];
+        for j in 0..12 {
+            for i in 0..20 {
+                let p = [8.0 + i as f64 * 16.0, 8.0 + j as f64 * 15.0];
+                let d = if p[0] < 144.0 { 0.0 } else { -0.574 };
+                pts.push((p, [p[0] + d, p[1]]));
+            }
+        }
+        let e = judge(&tracks(&pts), pts.len(), pts.len(), MIN_POINTS, true, 3);
+        assert_eq!((e.status, e.scale), ("ambiguous", ScaleState::Unconstrained), "{e:?}");
+        assert!(e.reasons.contains(&reason::COMPETING_MOTION));
+        // A genuine zoom of 0.3 % about the centre over the same points stays a measured zoom.
+        let z: Vec<_> = pts.iter().map(|(p, _)| (*p, [1.003 * (p[0] - 160.0) + 160.0, 1.003 * (p[1] - 90.0) + 90.0])).collect();
+        let e = judge(&tracks(&z), z.len(), z.len(), MIN_POINTS, true, 3);
+        assert_eq!((e.status, e.scale), ("measured", ScaleState::Fitted), "{e:?}");
+        assert!((e.model.unwrap().s - 1.003).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scale_needs_spread_and_evidence() {
+        // Points 3 px apart over 9 px: not enough spread, whatever the motion.
+        let small: Vec<_> = (0..16).map(|k| [(k % 4) as f64 * 3.0, (k / 4) as f64 * 3.0]).map(|p| (p, [1.02 * p[0] + 1.0, 1.02 * p[1]])).collect();
+        let e = judge(&tracks(&small), 16, 16, MIN_REGION_POINTS, false, 1);
+        assert_eq!((e.status, e.scale, e.scale_se), ("measured", ScaleState::Unconstrained, None), "{e:?}");
+        // Points over 40 px that do not move: evidence of a unit scale, with its uncertainty.
+        let wide: Vec<_> = (0..25).map(|k| [(k % 5) as f64 * 10.0, (k / 5) as f64 * 10.0]).map(|p| (p, [p[0] + 2.0, p[1]])).collect();
+        let e = judge(&tracks(&wide), 25, 25, MIN_REGION_POINTS, false, 1);
+        assert_eq!(e.scale, ScaleState::Unit, "{e:?}");
+        assert!(e.scale_se.is_some());
+        let grow: Vec<_> = wide.iter().map(|(p, _)| (*p, [1.03 * p[0], 1.03 * p[1]])).collect();
+        assert_eq!(judge(&tracks(&grow), 25, 25, MIN_REGION_POINTS, false, 1).scale, ScaleState::Fitted);
+    }
+
+    /// Smooth value noise (not periodic, unlike `pattern`, so a long search has one answer).
+    fn noise(x: f64, y: f64) -> f32 {
+        let h = |i: i64, j: i64| {
+            let mut v = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+            v ^= v >> 31;
+            v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            v ^= v >> 29;
+            (v % 1000) as f64 / 1000.0
+        };
+        let (cx, cy) = (x / 5.0, y / 5.0);
+        let (i, j) = (cx.floor() as i64, cy.floor() as i64);
+        let (u, v) = (cx - cx.floor(), cy - cy.floor());
+        let (u, v) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v));
+        let top = h(i, j) + (h(i + 1, j) - h(i, j)) * u;
+        let bot = h(i, j + 1) + (h(i + 1, j + 1) - h(i, j + 1)) * u;
+        (40.0 + 170.0 * (top + (bot - top) * v)) as f32
+    }
+
+    #[test]
+    fn coarse_search_finds_a_large_shift() {
+        let (w, h) = (200, 120);
+        let a = Frame::new(picture(w, h, noise));
+        let b = Frame::new(picture(w, h, |x, y| noise(x - 23.0, y + 9.0)));
+        let area = WBox { x0: 50.0, y0: 30.0, x1: 150.0, y1: 90.0 };
+        let (d, peak) = coarse_shift(&a, &b, &area).unwrap();
+        assert!((d[0] - 23.0).abs() <= 1.0 && (d[1] + 9.0).abs() <= 1.0 && peak > 0.9, "{d:?} {peak}");
+        for m in [Method::Block, Method::Flow] {
+            let e = global(m, &a, &b, &[], 1);
+            let t = e.model.unwrap().t;
+            assert!((t[0] - 23.0).abs() < 0.1 && (t[1] + 9.0).abs() < 0.1, "{m:?} {e:?}");
+        }
     }
 }

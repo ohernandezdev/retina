@@ -28,7 +28,7 @@ use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
 /// Version of the regions report.
-pub const REPORT_VERSION: u32 = 1;
+pub const REPORT_VERSION: u32 = 2;
 /// Target regions at most, and one reference.
 pub const MAX_TARGETS: usize = 8;
 /// Smallest region side, media pixels, and after scaling to the working size.
@@ -208,15 +208,22 @@ struct Segment {
     pairs: usize,
     d: [f64; 2],
     s: f64,
+    /// Pairs with a known scale, and the summed squared relative standard errors.
+    scale_pairs: usize,
+    rel_var: f64,
     residual: Option<[f64; 2]>,
     residual_pairs: usize,
 }
 
 impl Segment {
     fn json(&self) -> Value {
+        let known = self.scale_pairs == self.pairs;
         json!({
             "from": self.from, "to": self.to, "pairs": self.pairs,
-            "displacement_px": [r3(self.d[0]), r3(self.d[1])], "scale": r6(self.s),
+            "displacement_px": [r3(self.d[0]), r3(self.d[1])],
+            "scale": if known { json!(r6(self.s)) } else { Value::Null },
+            "scale_se": if known { json!(r6(self.s * self.rel_var.sqrt())) } else { Value::Null },
+            "scale_pairs": self.scale_pairs,
             "residual_displacement_px": self.residual.filter(|_| self.residual_pairs == self.pairs).map(|r| json!([r3(r[0]), r3(r[1])])),
         })
     }
@@ -241,14 +248,19 @@ impl Track {
             }
         }
     }
-    /// Adds a measured pair: displacement of the reference point and scale.
-    fn add(&mut self, pos: usize, d: [f64; 2], s: f64, residual: Option<[f64; 2]>) {
+    /// Adds a measured pair: displacement of the reference point, scale and its standard error
+    /// when known, residual when measured.
+    fn add(&mut self, pos: usize, d: [f64; 2], scale: Option<(f64, f64)>, residual: Option<[f64; 2]>) {
         let seg = self.cur.get_or_insert(Segment { from: pos, to: pos, s: 1.0, residual: Some([0.0, 0.0]), ..Default::default() });
         seg.to = pos + 1;
         seg.pairs += 1;
         seg.d[0] += d[0];
         seg.d[1] += d[1];
-        seg.s *= s;
+        if let Some((s, se)) = scale {
+            seg.s *= s;
+            seg.rel_var += (se / s).powi(2);
+            seg.scale_pairs += 1;
+        }
         if let (Some(r), Some(acc)) = (residual, seg.residual.as_mut()) {
             acc[0] += r[0];
             acc[1] += r[1];
@@ -277,6 +289,9 @@ struct Region {
     spec: Spec,
     bx: WBox,
     box_source: &'static str,
+    /// How the box's size was last set: given, the region's measured scale, the global scale
+    /// as an explicit prior (the region's own scale unknown), or unchanged.
+    box_scale: &'static str,
     reference: Option<Reference>,
     lost: bool,
     track: Track,
@@ -384,7 +399,16 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
 
     let mut regs: Vec<Region> = specs
         .into_iter()
-        .map(|s| Region { bx: sc.to_working(s.bx), spec: s, box_source: "given", reference: None, lost: false, track: Track::default(), differential_shown: 0 })
+        .map(|s| Region {
+            bx: sc.to_working(s.bx),
+            spec: s,
+            box_source: "given",
+            box_scale: "given",
+            reference: None,
+            lost: false,
+            track: Track::default(),
+            differential_shown: 0,
+        })
         .collect();
     let mut gtrack = Track::default();
     let mut pairs_json: Vec<Value> = vec![];
@@ -471,7 +495,9 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
         "media_px_per_working_px": [r6(sc.fx), r6(sc.fy)],
         "pyramid_levels": levels,
         "global_window_px": 2 * estimate::GLOBAL_RADIUS + 1,
-        "reach_working_px": r3(estimate::reach(method, levels, estimate::GLOBAL_RADIUS)),
+        "search_bound_working_px": estimate::SEARCH_PX,
+        "tracker_reach_working_px": r3(estimate::reach(method, levels, estimate::GLOBAL_RADIUS)),
+        "reach_note": "search_bound is the largest translation the coarse search looks for, and tracker_reach how far each tracker refines from its start: theoretical bounds. Observed reach depends on texture and size; see bench/motion/rm03/README.md",
         "decoder": "cpu",
         "seconds": r3(elapsed),
     });
@@ -485,15 +511,21 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
         "velocity": "displacement divided by the pair's own presentation interval (the stored timestamps), so variable spacing is kept",
         "residual": "a region's displacement minus the global motion predicted at its centre, and its scale over the global scale",
         "positions": "pos is the absolute presentation index (`retina inspect --frame`), pts the stored timestamp in the media's time base; never an engine frame id",
+        "scale": "a scale is reported only with evidence: fitted (a scale explains the matches significantly better), unit_supported (the points spread enough and no scale does) or unconstrained (null: a box under about 24 px, or two layers); a null scale makes the residual and differential scale ratios null, and a segment's scale null",
+        "box_scale": "how a followed box was resized: by the region's measured scale, by the global scale as an explicit prior when the region's is unknown (global_prior, an assumption, never reported as the region's scale), or unchanged",
+        "confidence": "the share of matched points that follow the estimate, capped by their number: support, not accuracy. A wrong estimate can have confidence 1.0; status and reasons say when an estimate is not usable",
+        "appearance_match": "the share of the region's reference windows (sampled when it was given) found in its box: occlusion, leaving the picture, turning, deformation or a change of appearance all lower it; it is not a measured visible area",
+        "layers": "two layers whose motions differ by less than about 0.4 working pixels per pair cannot be told apart; larger differences are reported as competing_motion, never as a zoom",
     });
     r["thresholds"] = json!({
         "ncc_min": estimate::NCC_MIN, "forward_backward_max_working_px": estimate::FB_MAX, "texture_min": estimate::TEX_MIN,
         "inlier_tolerance_working_px": estimate::TAU, "support_min": estimate::SUPPORT_MIN, "competing_min": estimate::COMPETE_MIN,
         "dominance": estimate::DOMINANCE, "affine_gain": estimate::AFFINE_GAIN, "min_points_global": estimate::MIN_POINTS,
         "scale_f": estimate::SCALE_F, "core_tolerance_working_px": estimate::TAU_CORE, "final_tolerance_min_working_px": estimate::TIGHT_MIN, "min_scale_spread_working_px": estimate::MIN_SCALE_SPREAD,
-        "min_points_region": estimate::MIN_REGION_POINTS, "visible_ncc": estimate::VIS_NCC, "visible_min": estimate::VIS_MIN,
-        "reacquire_visible": estimate::REACQUIRE, "differential_confidence": DIFF_CONFIDENCE, "differential_visible": DIFF_VISIBLE,
-        "differential_zoom_free": ZOOM_FREE,
+        "min_points_region": estimate::MIN_REGION_POINTS, "appearance_ncc": estimate::VIS_NCC, "appearance_min": estimate::VIS_MIN,
+        "reacquire_appearance": estimate::REACQUIRE, "differential_confidence": DIFF_CONFIDENCE, "differential_appearance": DIFF_VISIBLE,
+        "differential_zoom_free": ZOOM_FREE, "measure_appearance_min": estimate::MEASURE_VISIBLE, "follow_min": estimate::FOLLOW_MIN, "layers_ratio": estimate::LAYERS_RATIO,
+        "search_bound_working_px": estimate::SEARCH_PX,
     });
     r["regions"] = Value::Array(
         regs.iter()
@@ -530,6 +562,23 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
     Ok((r, true))
 }
 
+/// A region's measurement kept for the differential.
+#[derive(Clone, Copy)]
+struct Measured {
+    model: (f64, [f64; 2]),
+    centre: [f64; 2],
+    confidence: f64,
+    appearance: f64,
+    /// The scale and its standard error, when the region's own evidence supports one.
+    scale: Option<(f64, f64)>,
+}
+
+fn reasons_text(row: &Value) -> String {
+    row["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+}
+
+const SCALE_UNKNOWN_WHY: &str = "the points do not spread enough to measure a scale (a box of about 24 px or more is needed), or two layers explain them";
+
 /// Measures one pair and updates the regions.
 #[allow(clippy::too_many_arguments)]
 fn pair(
@@ -548,16 +597,24 @@ fn pair(
     let g = estimate::global(method, a, b, &exclude, pos as u64);
     gtrack.count(&g);
     let gm = g.model.map(|m| sc.sim(&m));
+    let gscale = g.scale.known().then(|| (g.model.map_or(1.0, |m| m.s), g.scale_se.unwrap_or(0.0)));
     let centre = [sc.fx * size.0 as f64 / 2.0, sc.fy * size.1 as f64 / 2.0];
     let mut gj = json!({"status": g.status, "reasons": g.reasons, "confidence": r3(g.confidence), "support": r3(g.support), "points": counts_json(&g)});
     if let Some(m) = gm {
-        gj["scale"] = json!(r6(m.0));
-        gj["scale_fitted"] = json!(g.scaled);
+        gj["scale"] = gscale.map_or(Value::Null, |s| json!(r6(s.0)));
+        gj["scale_status"] = json!(g.scale.name());
         gj["scale_se"] = json!(g.scale_se.map(r6));
+        if gscale.is_none() {
+            gj["scale_why"] = json!(SCALE_UNKNOWN_WHY);
+        }
         gj["translation_px"] = json!([r4(m.1[0]), r4(m.1[1])]);
         gj["translation_se_px"] = json!(g.translation_se.map(|t| r4(t * sc.fx.max(sc.fy))));
         gj["at_centre"] = vec_json(disp(m, centre), Some(interval_s));
-        gj["zoom_centre"] = if (m.0 - 1.0).abs() > 1e-3 { json!([r3(m.1[0] / (1.0 - m.0)), r3(m.1[1] / (1.0 - m.0))]) } else { Value::Null };
+        gj["zoom_centre"] = if g.scale == estimate::ScaleState::Fitted && (m.0 - 1.0).abs() > 1e-3 {
+            json!([r3(m.1[0] / (1.0 - m.0)), r3(m.1[1] / (1.0 - m.0))])
+        } else {
+            Value::Null
+        };
     }
     gj["competing"] = match g.competing {
         Some((c, share)) => {
@@ -569,14 +626,14 @@ fn pair(
     gj["brightness"] = brightness_json(g.brightness);
     // Global segments: measured pairs, broken by anything else or a long interval.
     if g.status == "measured" && !long {
-        gtrack.add(pos, disp(gm.unwrap(), centre), gm.unwrap().0, None);
+        gtrack.add(pos, disp(gm.unwrap(), centre), gscale, None);
     } else {
         gtrack.close();
     }
     let gmeasured = (g.status == "measured").then_some(gm).flatten();
 
     let mut rj = vec![];
-    let mut measured: Vec<Option<((f64, [f64; 2]), [f64; 2], f64, f64)>> = vec![];
+    let mut measured: Vec<Option<Measured>> = vec![];
     for (i, r) in regs.iter_mut().enumerate() {
         let bx_media = sc.to_media(&r.bx);
         let c = [bx_media[0] + bx_media[2] / 2.0, bx_media[1] + bx_media[3] / 2.0];
@@ -591,12 +648,13 @@ fn pair(
         r.track.count(&e);
         let mut j = json!({
             "id": r.spec.id, "role": r.spec.role,
-            "box": bx_media.map(r3), "box_source": r.box_source,
+            "box": bx_media.map(r3), "box_source": r.box_source, "box_scale": r.box_scale,
             "status": e.status, "reasons": e.reasons,
-            "visible_fraction": r3(re.visible), "in_frame_fraction": r3(re.in_frame), "followed_fraction": r3(re.followed),
+            "appearance_match": r3(re.visible), "in_frame_fraction": r3(re.in_frame), "followed_fraction": r3(re.followed),
             "confidence": r3(e.confidence), "points": counts_json(&e),
         });
         let rm = e.model.map(|m| sc.sim(&m));
+        let rscale = e.scale.known().then(|| (e.model.map_or(1.0, |m| m.s), e.scale_se.unwrap_or(0.0)));
         let mut res: Option<[f64; 2]> = None;
         if let Some(m) = rm {
             let d = disp(m, c);
@@ -604,9 +662,12 @@ fn pair(
             for k in ["displacement_px", "magnitude_px", "direction_deg", "velocity_px_s"] {
                 j[k] = v[k].clone();
             }
-            j["scale"] = json!(r6(m.0));
-            j["scale_fitted"] = json!(e.scaled);
+            j["scale"] = rscale.map_or(Value::Null, |s| json!(r6(s.0)));
+            j["scale_status"] = json!(e.scale.name());
             j["scale_se"] = json!(e.scale_se.map(r6));
+            if rscale.is_none() {
+                j["scale_why"] = json!(SCALE_UNKNOWN_WHY);
+            }
             j["brightness"] = brightness_json(e.brightness);
             j["competing"] = match e.competing {
                 Some((cm, sh)) => {
@@ -627,7 +688,7 @@ fn pair(
         j["predicted_global"] = match gmeasured {
             Some(gm) => {
                 let mut p = vec_json(disp(gm, c), Some(interval_s));
-                p["scale"] = json!(r6(gm.0));
+                p["scale"] = gscale.map_or(Value::Null, |s| json!(r6(s.0)));
                 p
             }
             None => Value::Null,
@@ -641,33 +702,55 @@ fn pair(
                 r.track.residual_measured += 1;
                 let mut v = vec_json(rd, Some(interval_s));
                 v["status"] = json!("measured");
-                v["scale_ratio"] = json!(r6(m.0 / gm.0));
+                match (rscale, gscale) {
+                    (Some(rs), Some(gs)) => v["scale_ratio"] = json!(r6(rs.0 / gs.0)),
+                    _ => {
+                        v["scale_ratio"] = Value::Null;
+                        v["scale_ratio_why"] = json!(if rscale.is_none() { "the region's scale is unknown" } else { "the global scale is unknown" });
+                    }
+                }
                 v
             }
             _ => json!({"status": "unknown", "why": why}),
         };
-        // Segments and the next box.
-        if e.status == "measured" {
-            let m = rm.unwrap();
-            if !long {
-                r.track.add(pos, disp(m, c), m.0, res);
-            } else {
-                r.track.close();
-            }
-            let nb = [m.0 * bx_media[0] + m.1[0], m.0 * bx_media[1] + m.1[1], m.0 * bx_media[2], m.0 * bx_media[3]];
-            r.bx = sc.to_working(nb);
-            r.box_source = "followed";
-            r.lost = false;
-            measured.push(Some((m, c, e.confidence, re.visible)));
+        // Segments and the next box. A partly visible region's estimate still moves its box
+        // (it is the best estimate of where the region went), but it is not a measurement.
+        let follows = e.status == "measured" || (e.status == "ambiguous" && e.reasons == [estimate::reason::PARTLY_VISIBLE]);
+        if e.status == "measured" && !long {
+            r.track.add(pos, disp(rm.unwrap(), c), rscale, res);
         } else {
             r.track.close();
+        }
+        if follows {
+            let m = rm.unwrap();
+            // The box keeps its centre's motion; its size follows the region's own scale, or the
+            // global scale as an explicit prior when the region's is unknown.
+            let (k, how) = match (rscale, gscale.filter(|_| gmeasured.is_some())) {
+                (Some(s), _) => (s.0, "measured"),
+                (None, Some(s)) => (s.0, "global_prior"),
+                (None, None) => (1.0, "unchanged"),
+            };
+            let d = disp(m, c);
+            let (w, h) = (bx_media[2] * k, bx_media[3] * k);
+            r.bx = sc.to_working([c[0] + d[0] - w / 2.0, c[1] + d[1] - h / 2.0, w, h]);
+            r.box_source = if e.status == "measured" { "followed" } else { "followed_estimate" };
+            r.box_scale = how;
+            r.lost = false;
+        } else {
             if matches!(e.reasons.first(), Some(&estimate::reason::NOT_VISIBLE) | Some(&estimate::reason::OUTSIDE_FRAME) | Some(&estimate::reason::REGION_LOST))
             {
                 r.lost = true;
             }
             r.box_source = "held";
-            measured.push(None);
+            r.box_scale = "unchanged";
         }
+        measured.push((e.status == "measured").then(|| Measured {
+            model: rm.unwrap(),
+            centre: c,
+            confidence: e.confidence,
+            appearance: re.visible,
+            scale: rscale,
+        }));
         rj.push(j);
     }
     // Target against reference.
@@ -679,29 +762,48 @@ fn pair(
             }
             let (t, rf) = (measured[i], measured[ri]);
             let mut j = json!({"target": r.spec.id, "reference": regs_id(ri, &rj)});
-            let mut why = vec![];
+            let mut why: Vec<String> = vec![];
             match (t, rf) {
                 (Some(t), Some(rf)) => {
-                    if t.2 < DIFF_CONFIDENCE || rf.2 < DIFF_CONFIDENCE {
+                    if t.confidence < DIFF_CONFIDENCE || rf.confidence < DIFF_CONFIDENCE {
                         why.push(format!("confidence below {DIFF_CONFIDENCE}"));
                     }
-                    if t.3 < DIFF_VISIBLE || rf.3 < DIFF_VISIBLE {
-                        why.push(format!("visible fraction below {DIFF_VISIBLE}"));
+                    if t.appearance < DIFF_VISIBLE || rf.appearance < DIFF_VISIBLE {
+                        why.push(format!("appearance match below {DIFF_VISIBLE}"));
                     }
                     if why.is_empty() {
-                        r.differential_shown += 1;
-                        j["status"] = json!("shown");
-                        j["scale_ratio"] = json!(r6(t.0 .0 / rf.0 .0));
-                        let zoom = gmeasured.map_or((t.0 .0 - 1.0).abs().max((rf.0 .0 - 1.0).abs()), |g| (g.0 - 1.0).abs());
-                        if zoom <= ZOOM_FREE {
-                            let (dt, dr) = (disp(t.0, t.1), disp(rf.0, rf.1));
-                            let v = vec_json([dt[0] - dr[0], dt[1] - dr[1]], Some(interval_s));
-                            for k in ["displacement_px", "magnitude_px", "direction_deg", "velocity_px_s"] {
-                                j[k] = v[k].clone();
-                            }
+                        // The scale ratio needs both scales; the displacement needs evidence that
+                        // nothing zooms (a displacement under a zoom depends on where it is taken).
+                        let ratio = t.scale.zip(rf.scale).map(|(a, b)| a.0 / b.0);
+                        let zoom_free = match (gmeasured, gscale) {
+                            (Some(_), Some(gs)) => Some((gs.0 - 1.0).abs() <= ZOOM_FREE),
+                            (Some(_), None) => None,
+                            (None, _) => t.scale.zip(rf.scale).map(|(a, b)| (a.0 - 1.0).abs() <= ZOOM_FREE && (b.0 - 1.0).abs() <= ZOOM_FREE),
+                        };
+                        let disp_ok = zoom_free == Some(true);
+                        if ratio.is_none() && !disp_ok {
+                            j["status"] = json!("not_justified");
+                            j["why"] = json!(["neither the displacement nor the scale ratio is supported: a scale is unknown and nothing shows that the picture does not zoom"]);
                         } else {
-                            j["displacement_px"] = Value::Null;
-                            j["displacement_why"] = json!("under a zoom a displacement depends on where it is measured: only the scale ratio is shown");
+                            r.differential_shown += 1;
+                            j["status"] = json!("shown");
+                            j["scale_ratio"] = ratio.map_or(Value::Null, |x| json!(r6(x)));
+                            if ratio.is_none() {
+                                j["scale_ratio_why"] = json!("a region's scale is unknown");
+                            }
+                            if disp_ok {
+                                let (dt, dr) = (disp(t.model, t.centre), disp(rf.model, rf.centre));
+                                let v = vec_json([dt[0] - dr[0], dt[1] - dr[1]], Some(interval_s));
+                                for k in ["displacement_px", "magnitude_px", "direction_deg", "velocity_px_s"] {
+                                    j[k] = v[k].clone();
+                                }
+                            } else {
+                                j["displacement_px"] = Value::Null;
+                                j["displacement_why"] = json!(match zoom_free {
+                                    Some(false) => "under a zoom a displacement depends on where it is measured",
+                                    _ => "nothing shows that the picture does not zoom (a scale is unknown)",
+                                });
+                            }
                         }
                     } else {
                         j["status"] = json!("not_justified");
@@ -710,16 +812,10 @@ fn pair(
                 }
                 (t, rf) => {
                     if t.is_none() {
-                        why.push(format!(
-                            "target not measured: {}",
-                            rj[i]["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()
-                        ));
+                        why.push(format!("target not measured: {}", reasons_text(&rj[i])));
                     }
                     if rf.is_none() {
-                        why.push(format!(
-                            "reference not measured: {}",
-                            rj[ri]["reasons"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()
-                        ));
+                        why.push(format!("reference not measured: {}", reasons_text(&rj[ri])));
                     }
                     j["status"] = json!("not_justified");
                     j["why"] = json!(why);
@@ -795,7 +891,11 @@ pub fn text(r: &Value) -> String {
                 x["pairs"],
                 x["displacement_px"][0],
                 x["displacement_px"][1],
-                x["scale"],
+                if x["scale"].is_null() {
+                    format!("unknown ({} of {} pairs with a scale)", x["scale_pairs"], x["pairs"])
+                } else {
+                    format!("{} ± {}", x["scale"], x["scale_se"])
+                },
                 if x["residual_displacement_px"].is_null() {
                     String::new()
                 } else {
@@ -823,7 +923,10 @@ pub fn text(r: &Value) -> String {
         );
         seg(&mut s, t);
     }
-    let _ = writeln!(s, "pixels give motion, not its cause; brightness is reported apart (JSON: --json)");
+    let _ = writeln!(
+        s,
+        "pixels give motion, not its cause; confidence is support, not accuracy; a scale needs a box of about 24 px; brightness is apart (JSON: --json)"
+    );
     s
 }
 

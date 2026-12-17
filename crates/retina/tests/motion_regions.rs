@@ -17,6 +17,28 @@ fn set() -> &'static (PathBuf, Value) {
     })
 }
 
+/// The expanded scenes (seed 3) without the 1080p one, generated once.
+fn set3() -> &'static (PathBuf, Value) {
+    static SET: OnceLock<(PathBuf, Value)> = OnceLock::new();
+    SET.get_or_init(|| {
+        let dir = tmp("motion_regions", "set3");
+        let index = retina::motion::rm03::write_some_seed(&dir, 3, |c| !c.large).unwrap();
+        (dir, index)
+    })
+}
+
+fn run3(name: &str, extra: &[&str]) -> (Value, Value) {
+    let (root, index) = set3();
+    let c = index["cases"].as_array().unwrap().iter().find(|c| c["case"] == name).unwrap_or_else(|| panic!("no case {name}"));
+    let truth: Value = serde_json::from_str(&std::fs::read_to_string(root.join(c["labels"].as_str().unwrap())).unwrap()).unwrap();
+    let mut a: Vec<String> = c["cli"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    a.extend(extra.iter().map(|x| x.to_string()));
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let (code, r) = regions(&root.join(c["input"].as_str().unwrap()), &a);
+    assert_eq!(code, 0, "{name}: {r}");
+    (r, truth)
+}
+
 fn json_run(args: &[&str]) -> (i32, Value) {
     let o = run(args);
     let text = String::from_utf8_lossy(&o.stdout);
@@ -352,10 +374,7 @@ fn default_tracker_meets_the_tolerances_on_every_scene() {
             sc.differential.scored
         ));
         for (what, k) in [("global", &sc.global), ("regions", &sc.regions), ("residual", &sc.residual), ("differential", &sc.differential)] {
-            // Until the scale of small regions is reported as unknown (next commit): the one
-            // known pair, a 20x20 H.264 region whose per-pair scale is 0.0113 off.
-            let known = k.scale_failures.iter().filter(|l| l.as_str() == "pan-h264@20 r1").count();
-            if k.failures() > known || !k.false_motion.is_empty() || !k.visibility_failures.is_empty() {
+            if k.failures() > 0 || !k.false_motion.is_empty() || !k.visibility_failures.is_empty() {
                 fails.push(format!("{name} {what}: {k:?}"));
             }
         }
@@ -495,7 +514,12 @@ fn scenes_report_their_reasons() {
     let (r, _) = run_case("occlusion-full-moving", &[]);
     assert!(pairs(&r).last().unwrap()["regions"][0]["reasons"] == json!(["region_lost"]));
     // Panel and button: the button's scaling is kept whatever the panel does.
-    let scale = |r: &Value| pairs(r).iter().filter(|p| p["regions"][0]["status"] == "measured").map(|p| f(&p["regions"][0]["scale"])).product::<f64>();
+    // (Pairs with an unknown scale are left out; most pairs must have one.)
+    let scale = |r: &Value| {
+        let known: Vec<f64> = pairs(r).iter().filter(|p| p["regions"][0]["status"] == "measured").filter_map(|p| p["regions"][0]["scale"].as_f64()).collect();
+        assert!(known.len() >= 30, "{} pairs with a scale", known.len());
+        known.iter().product::<f64>()
+    };
     let (pb, _) = run_case("panel-button", &[]);
     let (bo, _) = run_case("button-only", &[]);
     let (po, _) = run_case("panel-only", &[]);
@@ -680,4 +704,163 @@ fn help_examples_run() {
         let o = run(&a);
         assert!(o.status.success(), "{l}: {}", String::from_utf8_lossy(&o.stderr));
     }
+}
+
+/// Every expanded scene (seed 3, without the 1080p one) with both trackers, scored on the truth:
+/// no estimate where abstention was required, and the displacement tolerances of
+/// bench/motion/rm03/README.md wherever an estimate is made; for the default tracker also the
+/// scale tolerances and no false motion on a still control. Scenes beyond a tracker's reach may
+/// abstain; they must not be wrong.
+#[test]
+fn expanded_scenes_are_measured_or_abstain_honestly() {
+    let (_, index) = set3();
+    let mut fails = vec![];
+    for method in ["flow", "block"] {
+        for c in index["cases"].as_array().unwrap() {
+            let name = c["case"].as_str().unwrap();
+            let (r, truth) = run3(name, &["--method", method]);
+            let sc = score(&r, &truth).unwrap_or_else(|e| panic!("{e}"));
+            for (what, k) in [("global", &sc.global), ("regions", &sc.regions), ("residual", &sc.residual), ("differential", &sc.differential)] {
+                // Block matching's region scale is biased by its parabolic sub-pixel step on
+                // boxes of 24 to 32 px (bench/motion/rm03/README.md): its scale failures, and
+                // still regions reading a scale off by more than 0.005, are reported, not hidden.
+                let scale_only = method == "block" && what == "regions";
+                let bad = !k.displacement_failures.is_empty()
+                    || !k.measured_when_abstain.is_empty()
+                    || (!scale_only && (!k.scale_failures.is_empty() || !k.false_motion.is_empty()));
+                if bad {
+                    fails.push(format!("{method} {name} {what}: {k:?}"));
+                } else if scale_only && (!k.scale_failures.is_empty() || !k.false_motion.is_empty()) {
+                    eprintln!("block {name}: region scale failures {:?}, still regions with a scale over 0.005 {:?}", k.scale_failures, k.false_motion);
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The default tracker measures the resolvable fast cases (objects of 32 and 48 px at 6 to 12 px
+/// per pair, pans of 16 to 32 px per pair, a 233 ms interval) on every pair.
+#[test]
+fn default_tracker_reaches_fast_motion() {
+    for name in [
+        "x-reg32-v6",
+        "x-reg32-v9",
+        "x-reg32-v12",
+        "x-reg48-v12",
+        "x-reg32-v12-broad",
+        "x-portrait-reg32-v9",
+        "x-pan16",
+        "x-pan24",
+        "x-pan32",
+        "x-pan32-broad",
+        "x-vfr-gap",
+        "x-scroll-fast",
+    ] {
+        let (r, truth) = run3(name, &[]);
+        let sc = score(&r, &truth).unwrap();
+        assert_eq!((sc.global.abstained, sc.regions.abstained, sc.global.failures(), sc.regions.failures()), (0, 0, 0, 0), "{name}: {sc:?}");
+    }
+}
+
+/// B2: a scale without evidence is unknown everywhere, never a measured 1.0.
+#[test]
+fn unsupported_scale_is_unknown_throughout() {
+    for method in ["flow", "block"] {
+        // A 12x12 world card under a 2 % per frame zoom.
+        let (r, _) = run3("x-zoom-tiny", &["--method", method]);
+        let ps = r["pairs"].as_array().unwrap();
+        let mut measured = 0;
+        for p in ps {
+            let x = &p["regions"][0];
+            assert!(f(&p["global"]["scale"]) > 1.015, "{method}: {}", p["global"]);
+            if x["status"] == "measured" {
+                measured += 1;
+                assert_eq!((x["scale"].is_null(), x["scale_status"].as_str()), (true, Some("unconstrained")), "{method}: {x}");
+                assert!(x["scale_why"].is_string());
+                assert!(x["residual"]["scale_ratio"].is_null() && x["residual"]["scale_ratio_why"].is_string(), "{method}: {x}");
+                // The box follows the global scale as an explicit prior.
+                assert!(p["pos"] == 0 || x["box_scale"] == "global_prior", "{method}: {x}");
+            }
+        }
+        assert!(measured >= 15, "{method}: {measured}");
+        let seg = &r["summary"]["regions"]["r1"]["segments"][0];
+        assert!(seg["scale"].is_null() && seg["scale_pairs"] == 0, "{method}: {seg}");
+        // The box grew with the zoom (prior), as the card did (1.02^19 = 1.46).
+        let last = &ps.last().unwrap()["regions"][0]["box"];
+        assert!(f(&last[2]) > 15.0, "{method}: {last}");
+        // A small target and a small reference under the zoom: no scale ratio, and no
+        // displacement either (the picture zooms), so nothing is shown.
+        let (r, _) = run3("x-zoom-tiny-ref", &["--method", method]);
+        for p in r["pairs"].as_array().unwrap() {
+            let d = &p["differential"][0];
+            assert!(d["status"] != "shown", "{method}: {d}");
+        }
+        let text =
+            String::from_utf8_lossy(&run(&["motion", "regions", s(&set3().0.join("x-zoom-tiny")), "--target", "r1", "--method", method]).stdout).to_string();
+        assert!(text.contains("scale unknown") && !text.contains("scale 1 "), "{text}");
+    }
+    // A genuine local scale: a 40 px button growing 3 % per pair, with an uncertainty.
+    let (r, _) = run3("x-local-scale", &[]);
+    for p in r["pairs"].as_array().unwrap() {
+        let x = &p["regions"][0];
+        assert_eq!(x["scale_status"], "fitted", "{x}");
+        assert!((f(&x["scale"]) - 1.03).abs() < 0.005, "{x}");
+        assert!(f(&x["residual"]["scale_ratio"]) > 1.02, "{x}");
+    }
+    let seg = &r["summary"]["regions"]["r1"]["segments"][0];
+    assert!((f(&seg["scale"]) - 1.03f64.powi(10)).abs() < 0.03 && f(&seg["scale_se"]) > 0.0, "{seg}");
+    // A still 32 px card: evidence of a unit scale, not a lack of it.
+    let (r, _) = run3("x-still", &[]);
+    for p in r["pairs"].as_array().unwrap() {
+        assert_eq!(p["regions"][0]["scale_status"], "unit_supported", "{}", p["regions"][0]);
+        assert_eq!(p["regions"][0]["scale"], 1.0);
+    }
+}
+
+/// M2/M3: a panel easing to rest is never a measured zoom; mixed, turning and unstable regions
+/// are not measured as if they were whole; still and fading pictures show no motion.
+#[test]
+fn layers_and_mixed_regions_are_not_measurements() {
+    for method in ["flow", "block"] {
+        let (r, _) = run3("x-panel-rest", &["--method", method]);
+        for p in r["pairs"].as_array().unwrap() {
+            let g = &p["global"];
+            if g["status"] == "measured" {
+                assert!(g["scale"].as_f64().is_none_or(|s| (s - 1.0).abs() <= 0.002) && f(&g["at_centre"]["magnitude_px"]) < 0.1, "{method}: {p}");
+            }
+            let x = &p["regions"][0];
+            if x["residual"]["status"] == "measured" {
+                assert!(f(&x["residual"]["magnitude_px"]) < 0.1, "{method}: {x}");
+            }
+        }
+        assert_ne!(r["pairs"][29]["global"]["status"], "measured", "{method}: {}", r["pairs"][29]["global"]);
+        // A box holding a moving card and still background: never measured.
+        let (r, _) = run3("x-mixed-box", &["--method", method]);
+        assert!(r["pairs"].as_array().unwrap().iter().all(|p| p["regions"][0]["status"] != "measured"), "{method}");
+        // An 8 degree turn per pair: never measured.
+        let (r, _) = run3("x-rotate8", &["--method", method]);
+        assert!(r["pairs"].as_array().unwrap().iter().all(|p| p["regions"][0]["status"] != "measured"), "{method}");
+        // An unstable reference: never shown.
+        let (r, _) = run3("x-unstable-ref", &["--method", method]);
+        assert!(r["pairs"].as_array().unwrap().iter().all(|p| p["differential"][0]["status"] != "shown"), "{method}");
+        // Still, flickering and fading pictures: no motion, brightness apart.
+        for name in ["x-still", "x-flicker-h264", "x-fade"] {
+            let (r, _) = run3(name, &["--method", method]);
+            for p in r["pairs"].as_array().unwrap() {
+                assert_eq!(p["global"]["status"], "measured", "{method} {name}");
+                assert!(f(&p["global"]["at_centre"]["magnitude_px"]) < 0.1, "{method} {name}: {}", p["global"]);
+            }
+        }
+    }
+    // A genuine small zoom (0.3 % per pair) stays a measured zoom.
+    let (r, _) = run3("x-small-zoom", &[]);
+    for p in r["pairs"].as_array().unwrap() {
+        assert_eq!(p["global"]["status"], "measured", "{}", p["global"]);
+        assert!((f(&p["global"]["scale"]) - 1.003).abs() < 0.0005, "{}", p["global"]);
+    }
+    // The report says what confidence and appearance are.
+    let (r, _) = run3("x-still", &[]);
+    assert!(r["conventions"]["confidence"].as_str().unwrap().contains("not accuracy"));
+    assert!(r["conventions"]["appearance_match"].as_str().unwrap().contains("not a measured visible area"));
 }
