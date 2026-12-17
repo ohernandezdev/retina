@@ -299,6 +299,21 @@ Development preview of Retina Motion RM-01. No release includes it. The command 
 
 Exit status is 3 when the session is invalid. `--media` pairs a video with a manifest that names none. The format, report and error codes are in [motion-session.md](motion-session.md).
 
+## `retina motion cadence`, `motion overhead` and `motion regions`
+
+These are development previews of Retina Motion RM-02 and RM-03, and no release includes them.
+
+- `retina motion cadence <session | dir | video>` reports timing and recording quality: gaps, holds, alignment from anchors, drift and the causes the telemetry supports.
+- `retina motion overhead --without A --with B` compares matched runs with and without recording.
+- `retina motion regions <session | dir | video> [--target REGION]... [--reference REGION]` measures, for each pair of consecutive presented frames, from pixels:
+  - the global motion: one translation and uniform scale outside the target boxes;
+  - each region's own motion and, when both are measured, its residual against the global motion;
+  - a target-against-reference differential when it is supported.
+
+  A region is `X,Y,W,H` in media pixels at the first analysed frame, or a manifest `bbox_px` region id. `--method` is `flow` (the default) or `block`. `--frames` and `--max-side` bound the work. `confidence` is support, not accuracy. A box under about 24 px has an unknown (`null`) scale, and so do the ratios derived from it; its box follows its appearance instead. A second coherent layer holding 15 % or more of the global points makes the global motion `ambiguous`, with no residual, since pixels alone do not tell which layer is the background. Exit status is 3 for an invalid session.
+
+The reports, limits and exit statuses of all three are in [motion-session.md](motion-session.md).
+
 ## Editing: `trim`, `concat`, `mux`, `convert`, `burn`
 
 | Command | What it does |

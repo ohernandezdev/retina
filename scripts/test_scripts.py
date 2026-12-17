@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Controls for the repository's scripts, with small shell scripts in place of FFmpeg and
 Retina: `python3 scripts/test_scripts.py` (CI runs it in the lint job)."""
-import os, subprocess, sys, tempfile, unittest
+import json, os, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import release_notes
 import speed
 import benchmark_tables
+import copy
+import rm03_score
 
 
 class Benchmark(unittest.TestCase):
@@ -135,6 +137,350 @@ class Release(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("is not empty", r.stderr)
             self.assertTrue(os.path.exists(keep))
+
+
+def rm03_truth(n=25, ref=True):
+    """A small RM-03 truth: a still background, a target moving 2 px per pair, a still reference."""
+    objs = {"a": {"s": 1.0, "t": [2.0, 0.0], "visible_min": 1.0}}
+    regions = [{"id": "r1", "object": "a", "role": "target"}]
+    if ref:
+        objs["b"] = {"s": 1.0, "t": [0.0, 0.0], "visible_min": 1.0}
+        regions.append({"id": "r2", "object": "b", "role": "reference"})
+    expect = {"global": "measurable", "r1": "measurable"}
+    if ref:
+        expect["r2"] = "measurable"
+    return {
+        "case": "toy", "size": [100, 60], "regions": regions,
+        "frames": [{"pos": k, "objects": {o: {"visible": 1.0, "box": [10, 10, 30, 30]} for o in objs}} for k in range(n)],
+        "pairs": [{"pos": k, "next": k + 1, "global": {"s": 1.0, "t": [0.0, 0.0]}, "objects": copy.deepcopy(objs), "expect": dict(expect)} for k in range(n - 1)],
+    }
+
+
+def rm03_controls():
+    with open(os.path.join(HERE, "..", "bench", "motion", "rm03", "scoring-controls.json")) as f:
+        return json.load(f)
+
+
+def pointer_set(doc, ptr, value):
+    """Sets the JSON pointer `ptr` (RFC 6901) in doc."""
+    parts = [p.replace("~1", "/").replace("~0", "~") for p in ptr.split("/")[1:]]
+    for p in parts[:-1]:
+        doc = doc[int(p)] if isinstance(doc, list) else doc[p]
+    last = parts[-1]
+    if isinstance(doc, list):
+        doc[int(last)] = value
+    else:
+        doc[last] = value
+
+
+def rm03_control_inputs(doc, c):
+    truth = copy.deepcopy(doc["truths"][c["truth"]])
+    rep = copy.deepcopy(doc["reports"][c["report"]])
+    for ptr, v in c["truth_patches"]:
+        pointer_set(truth, ptr, v)
+    for ptr, v in c["report_patches"]:
+        pointer_set(rep, ptr, v)
+    return truth, rep
+
+
+def rm03_report(truth, d=2.0):
+    """A report that measures everything in `truth` exactly, the target moving `d` px."""
+    ref = any(r["role"] == "reference" for r in truth["regions"])
+    pairs = []
+    for tp in truth["pairs"]:
+        rows = []
+        for r in truth["regions"]:
+            dd = [d, 0.0] if r["role"] == "target" else [0.0, 0.0]
+            rows.append({"id": r["id"], "status": "measured", "reasons": [], "box": [10, 10, 20, 20], "displacement_px": dd, "scale": 1.0,
+                         "appearance_match": 1.0, "confidence": 1.0, "residual": {"status": "measured", "displacement_px": dd, "scale_ratio": 1.0}})
+        p = {"pos": tp["pos"], "next": tp["pos"] + 1, "global": {"status": "measured", "reasons": [], "scale": 1.0, "translation_px": [0.0, 0.0], "confidence": 1.0}, "regions": rows}
+        if ref:
+            p["differential"] = [{"target": "r1", "reference": "r2", "status": "shown", "displacement_px": [d, 0.0], "scale_ratio": 1.0}]
+        pairs.append(p)
+    return {"pairs_total": len(pairs), "pairs_listed": len(pairs), "pairs": pairs}
+
+
+class Rm03Scoring(unittest.TestCase):
+    """The RM-03 evaluator scores the truth, so that a missing row can never help a tracker."""
+
+    def score(self, rep, truth):
+        return rm03_score.score(rep, truth)
+
+    def test_exact_report_scores_every_truth_row(self):
+        truth = rm03_truth()
+        t = self.score(rm03_report(truth), truth)
+        self.assertEqual([t[k].scored() for k in rm03_score.KINDS], [24, 48, 48, 24])
+        self.assertEqual(sum(t[k].failures() for k in rm03_score.KINDS), 0)
+        self.assertEqual(t["regions"].json()["usable_coverage"], 1.0)
+
+    def test_missing_duplicate_unexpected_and_truncated_rows_are_rejected(self):
+        truth = rm03_truth()
+        good = rm03_report(truth)
+        def mutated(f):
+            r = copy.deepcopy(good)
+            f(r)
+            return r
+        cases = {
+            "pair 20 deleted": lambda r: r["pairs"].pop(20),
+            "pair 20 deleted, totals adjusted": lambda r: (r["pairs"].pop(20), r.update(pairs_total=23, pairs_listed=23)),
+            "region row of pair 20 deleted": lambda r: r["pairs"][20]["regions"].pop(0),
+            "first 5 pairs only": lambda r: r.update(pairs=r["pairs"][:5]),
+            "first 5 pairs listed of 24": lambda r: r.update(pairs=r["pairs"][:5], pairs_listed=5),
+            "pair repeated": lambda r: r["pairs"].__setitem__(3, copy.deepcopy(r["pairs"][2])),
+            "unexpected region": lambda r: r["pairs"][4]["regions"].append(dict(r["pairs"][4]["regions"][0], id="zz")),
+            "region repeated": lambda r: r["pairs"][4]["regions"].append(copy.deepcopy(r["pairs"][4]["regions"][0])),
+            "residual missing": lambda r: r["pairs"][6]["regions"][0].pop("residual"),
+            "differential missing": lambda r: r["pairs"][7].pop("differential"),
+            "differential repeated": lambda r: r["pairs"][7]["differential"].append(copy.deepcopy(r["pairs"][7]["differential"][0])),
+            "no global row": lambda r: r["pairs"][8].pop("global"),
+            "measured without a displacement": lambda r: r["pairs"][9]["regions"][0].pop("displacement_px"),
+            "shown with neither quantity": lambda r: r["pairs"][9]["differential"][0].update(displacement_px=None, scale_ratio=None),
+            "residual of an unmeasured region": lambda r: r["pairs"][10]["regions"][0].update(status="unknown"),
+            "wrong next": lambda r: r["pairs"][11].update(next=99),
+            "empty": lambda r: r.update(pairs=[], pairs_total=0, pairs_listed=0),
+        }
+        for name, f in cases.items():
+            with self.subTest(name), self.assertRaises(rm03_score.ScoreError):
+                self.score(mutated(f), truth)
+        with self.assertRaises(rm03_score.ScoreError):
+            self.score(good, dict(truth, pairs=[]))
+        bad = copy.deepcopy(truth)
+        bad["pairs"][0]["expect"]["global"] = "maybe"
+        with self.assertRaises(rm03_score.ScoreError):
+            self.score(good, bad)
+
+    def test_honest_abstentions_keep_the_denominators(self):
+        truth = rm03_truth()
+        r = rm03_report(truth)
+        p = r["pairs"][20]
+        p["regions"][0].update(status="unknown", reasons=["no_correspondence"], displacement_px=None, scale=None)
+        p["regions"][0]["residual"] = {"status": "unknown", "why": ["region unknown"]}
+        p["differential"][0] = {"target": "r1", "reference": "r2", "status": "not_justified", "why": ["target not measured"]}
+        t = self.score(r, truth)
+        self.assertEqual([t[k].scored() for k in rm03_score.KINDS], [24, 48, 48, 24])
+        for k in ["regions", "residual", "differential"]:
+            self.assertEqual(t[k].outcomes["abstained"], 1, k)
+        self.assertLess(t["regions"].json()["usable_coverage"], 1.0)
+        self.assertLess(t["residual"].json()["usable_coverage"], 1.0)
+
+    def test_a_wrong_estimate_is_a_failure_with_its_confidence_kept(self):
+        truth = rm03_truth()
+        r = rm03_report(truth)
+        r["pairs"][20]["regions"][0]["displacement_px"] = [3.0, 0.0]
+        t = self.score(r, truth)
+        j = t["regions"].json()
+        self.assertEqual((j["outcomes"]["inaccurate"], j["displacement"]["failures"]), (1, 1))
+        self.assertEqual(j["confidence"]["inaccurate"]["n"], 1)
+        # Measured where abstention was required is counted apart.
+        truth2 = copy.deepcopy(truth)
+        truth2["pairs"][3]["expect"]["r1"] = "abstain"
+        j = self.score(rm03_report(truth2), truth2)["regions"].json()
+        self.assertEqual((j["outcomes"]["measured_when_abstain"], j["outcomes"]["inaccurate"]), (1, 0))
+
+    def test_an_unknown_scale_cannot_pass(self):
+        truth = rm03_truth(ref=False)
+        for p in truth["pairs"]:
+            p["objects"]["a"]["s"] = 1.02
+            p["objects"]["a"]["t"] = [2.0 - 0.02 * 20, -0.02 * 20]
+        r = rm03_report(truth)
+        for p in r["pairs"]:
+            p["regions"][0]["scale"] = None
+        j = self.score(r, truth)["regions"].json()
+        self.assertEqual((j["scale"]["unknown"], j["scale"]["correct"], j["scale"]["coverage"]), (24, 0, 0.0))
+        self.assertEqual((j["outcomes"]["incomplete"], j["failures"], j["usable_coverage"]), (24, 24, 0.0))
+        self.assertEqual(j["displacement"]["coverage"], 1.0)
+        for p in r["pairs"]:
+            p["regions"][0]["scale"] = 1.0
+        w = self.score(r, truth)["regions"].json()
+        self.assertEqual((w["scale"]["wrong"], w["outcomes"]["inaccurate"]), (24, 24))
+        # Leaving the scale out instead of giving a wrong one changes neither the failures nor
+        # the coverage that the selection rule reads.
+        self.assertEqual((j["failures"], j["usable_coverage"]), (w["failures"], w["usable_coverage"]))
+
+    def test_shared_controls(self):
+        """bench/motion/rm03/scoring-controls.json: the counts the Rust scorer must give too."""
+        doc = rm03_controls()
+        for c in doc["controls"]:
+            with self.subTest(c["name"]):
+                truth, rep = rm03_control_inputs(doc, c)
+                t = self.score(rep, truth)
+                for k in rm03_score.KINDS:
+                    want = {o: c["expect"].get(k, {}).get(o, 0) for o in rm03_score.OUTCOMES}
+                    self.assertEqual(t[k].outcomes, want, k)
+                for key, want in c["quantities"].items():
+                    k, n = key.split(".")
+                    got = {s: t[k].q[n][s] for s in rm03_score.STATES}
+                    self.assertEqual(got, {s: want.get(s, 0) for s in rm03_score.STATES}, key)
+
+    def test_command_prints_the_summary(self):
+        doc = rm03_controls()
+        truth, rep = rm03_control_inputs(doc, doc["controls"][1])
+        with tempfile.TemporaryDirectory() as d:
+            paths = [os.path.join(d, x) for x in ("t.json", "r.json")]
+            for path, v in zip(paths, (truth, rep)):
+                with open(path, "w") as f:
+                    json.dump(v, f)
+            r = subprocess.run([sys.executable, os.path.join(HERE, "rm03_score.py"), "--truth", paths[0], "--report", paths[1]], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(out["regions"]["outcomes"]["incomplete"], 1)
+            self.assertEqual(out["regions"]["quantities"]["scale"]["unknown"], 1)
+            rep["pairs"].pop()
+            with open(paths[1], "w") as f:
+                json.dump(rep, f)
+            r = subprocess.run([sys.executable, os.path.join(HERE, "rm03_score.py"), "--truth", paths[0], "--report", paths[1]], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("error", json.loads(r.stdout))
+
+    def test_decision_inputs_cover_all_four_kinds(self):
+        truth = rm03_truth()
+        r = rm03_report(truth)
+        r["pairs"][3]["regions"][0]["residual"]["displacement_px"] = [9.0, 0.0]
+        t = self.score(r, truth)
+        d = rm03_score.decision_inputs(t)
+        self.assertEqual((d["scored"], d["measurable"], d["failures"]), (24 + 48 + 48 + 24, 24 + 48 + 48 + 24, 1))
+        self.assertEqual(d["correct_measurable"], 24 + 48 + 47 + 24)
+
+    def test_rule_needs_equal_denominators(self):
+        s = {"a": {"scored": 10, "failures": 0, "usable_coverage": 1.0, "median_cpu_ms_per_pair": 2},
+             "b": {"scored": 9, "failures": 0, "usable_coverage": 1.0, "median_cpu_ms_per_pair": 1}}
+        with self.assertRaises(rm03_score.ScoreError):
+            rm03_score.rule(s, "a", "b")
+        s["b"]["scored"] = 10
+        self.assertEqual(rm03_score.rule(s, "a", "b"), ("b", "less CPU per pair"))
+        s["a"]["failures"] = 1
+        self.assertEqual(rm03_score.rule(s, "a", "b")[0], "b")
+
+
+class Rm03Criteria(unittest.TestCase):
+    """scripts/rm03_criteria.py checks the frozen seed-4 criteria literally: mutations that break
+    one criterion make it fail (exit status 1), and nothing is forgiven."""
+
+    NAMES = ["y-panel55", "y-panel66-grow24", "y-panel55-grow20", "y-grow20", "y-grow20-rotate", "y-pulse22",
+             "y-pan-smallfg", "y-scroll-header", "y-zoom", "y-slow-pan"]
+
+    def make(self, d, mutate_truth=None, mutate_report=None, names=None):
+        """A seed-4-like evaluation of still 30 px targets measured exactly, as WORK/set and
+        WORK/reports."""
+        os.makedirs(os.path.join(d, "set", "labels"))
+        os.makedirs(os.path.join(d, "reports"))
+        cases = []
+        for name in names or self.NAMES:
+            truth = rm03_truth(n=30, ref=False)
+            truth["case"] = name
+            for p in truth["pairs"]:
+                p["objects"]["a"]["t"] = [0.0, 0.0]
+            if mutate_truth:
+                mutate_truth(name, truth)
+            with open(os.path.join(d, "set", "labels", name + ".json"), "w") as f:
+                json.dump(truth, f)
+            cases.append({"case": name, "labels": f"labels/{name}.json", "cli": ["--target", "r1"]})
+            for m in ("flow", "block"):
+                rep = rm03_report(truth, d=0.0)
+                for p in rep["pairs"]:
+                    p["regions"][0]["scale_status"] = "fitted"
+                if mutate_report:
+                    mutate_report(name, m, rep)
+                with open(os.path.join(d, "reports", f"{name}.{m}.json"), "w") as f:
+                    json.dump(rep, f)
+        with open(os.path.join(d, "set", "labels", "index.json"), "w") as f:
+            json.dump({"cases": cases}, f)
+
+    def run_check(self, mutate_truth=None, mutate_report=None, names=None, seed3=None):
+        import rm03_criteria
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as d:
+            w4 = os.path.join(d, "w4")
+            self.make(w4, mutate_truth, mutate_report, names)
+            argv = ["--seed4", w4, "--json", os.path.join(d, "out.json")]
+            if seed3:
+                w3 = os.path.join(d, "w3")
+                self.make(w3, None, seed3, ["x-a"])
+                argv += ["--seed3", w3]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = rm03_criteria.main(argv)
+            res = None
+            if os.path.exists(os.path.join(d, "out.json")):
+                with open(os.path.join(d, "out.json")) as f:
+                    res = json.load(f)
+            return code, res, out.getvalue()
+
+    def unmet(self, res):
+        return sorted(f"{m} {k}" for m, v in res.items() for k, c in v.items() if not c["met"])
+
+    def test_exact_reports_meet_every_criterion(self):
+        code, res, out = self.run_check(seed3=lambda name, m, rep: None)
+        self.assertEqual((code, self.unmet(res)), (0, []), out)
+        self.assertIn("UNMET: none", out)
+
+    def test_each_criterion_fails_on_its_mutation(self):
+        def abstain_global(name, truth):
+            if name == "y-panel55":
+                truth["pairs"][4]["expect"]["global"] = "abstain"
+        def residual(name, m, rep):
+            if name == "y-panel55":
+                rep["pairs"][7]["regions"][0]["residual"]["displacement_px"] = [0.3, 0.0]
+        def rotate_abstain(name, truth):
+            if name == "y-grow20-rotate":
+                truth["pairs"][2]["expect"]["r1"] = "abstain"
+        def pulse_wrong(name, m, rep):
+            if name == "y-pulse22" and m == "block":
+                rep["pairs"][9]["regions"][0]["scale"] = 1.05
+        def pulse_small(name, truth):
+            if name == "y-pulse22":
+                truth["frames"][9]["objects"]["a"]["box"] = [10, 10, 22, 22]
+        def zoom_wrong(name, m, rep):
+            if name == "y-zoom" and m == "flow":
+                rep["pairs"][3]["global"]["translation_px"] = [2.0, 0.0]
+        cases = {
+            "1": ({"flow 1", "block 1"}, abstain_global, None),
+            "2": ({"flow 2", "block 2"}, None, residual),
+            "4 rotation": ({"flow 4", "block 4"}, rotate_abstain, None),
+            "4 wrong pulse scale": ({"block 4"}, None, pulse_wrong),
+            "4 scale where not applicable": ({"flow 4", "block 4"}, pulse_small, None),
+            "5": ({"flow 5"}, None, zoom_wrong),
+        }
+        for label, (want, mt, mr) in cases.items():
+            with self.subTest(label):
+                code, res, out = self.run_check(mt, mr)
+                self.assertEqual((code, set(self.unmet(res))), (1, want), out)
+
+    def test_criterion_3_counts_fitted_and_right_scales_against_90_percent(self):
+        def wrong(k):
+            def f(name, m, rep):
+                if name == "y-panel66-grow24":
+                    for p in rep["pairs"][:k]:
+                        p["regions"][0]["scale"] = 1.02
+            return f
+        def unit(name, m, rep):
+            if name == "y-panel66-grow24":
+                for p in rep["pairs"][:3]:
+                    p["regions"][0]["scale_status"] = "unit_supported"
+        code, res, out = self.run_check(mutate_report=wrong(2))
+        self.assertEqual((code, res["flow"]["3"]["grow24_fitted_within_0_01"], res["flow"]["3"]["grow24_needed"]), (0, 27, 27), out)
+        code, res, out = self.run_check(mutate_report=wrong(3))
+        self.assertEqual((code, self.unmet(res)), (1, ["block 3", "flow 3"]), out)
+        # A right scale that is not fitted does not count (here also not wrong).
+        code, res, out = self.run_check(mutate_report=unit)
+        self.assertEqual((code, res["block"]["3"]["grow24_fitted"]), (1, 26), out)
+
+    def test_seed3_bounds_and_bad_input(self):
+        def block_scales(k):
+            def f(name, m, rep):
+                if m == "block":
+                    for p in rep["pairs"][:k]:
+                        p["regions"][0]["scale"] = 1.012
+            return f
+        code, res, out = self.run_check(seed3=block_scales(5))
+        self.assertEqual((code, res["block"]["6"]["region_scales_outside_0_01"]), (0, 5), out)
+        code, res, out = self.run_check(seed3=block_scales(6))
+        self.assertEqual((code, self.unmet(res)), (1, ["block 6"]), out)
+        code, res, out = self.run_check(seed3=lambda name, m, rep: m == "flow" and rep["pairs"][0]["regions"][0].update(displacement_px=[3.0, 0.0]))
+        self.assertEqual((code, self.unmet(res)), (1, ["flow 6"]), out)
+        # A missing case: bad input, no verdict.
+        code, res, out = self.run_check(names=[n for n in self.NAMES if n != "y-zoom"])
+        self.assertEqual((code, res), (2, None), out)
 
 
 if __name__ == "__main__":
