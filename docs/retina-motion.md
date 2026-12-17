@@ -16,6 +16,8 @@ A development preview of the RM-01 session reader is in the source tree. It is `
 
 A development preview of RM-02 is in the source tree too. It is `retina motion cadence` and `retina motion overhead` ([timing and recording quality](motion-session.md#timing-and-recording-quality-motion-cadence)), with [labelled synthetic controls](../bench/motion/rm02/README.md) and the shared [repeat details](repeat-details.md) of `qa`, `analyze` and `inspect`. No release includes it.
 
+A development preview of RM-03 is in the source tree too. It is `retina motion regions` ([global and regional motion](motion-session.md#global-and-regional-motion-motion-regions)), with [synthetic scenes and their exported truth](../bench/motion/rm03/README.md) and a comparison of block matching and optical flow. No release includes it.
+
 ## One recording, several questions
 
 The proposed workflow has four steps.

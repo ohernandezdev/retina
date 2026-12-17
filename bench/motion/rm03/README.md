@@ -6,8 +6,11 @@ These scenes belong to [Retina Motion RM-03](../../../docs/retina-motion.md#rm-0
 retina gen --scenario motion-rm03 --seed 1 --out rm03
 retina motion regions rm03/pan --target r1 --json
 python3 scripts/motion_rm03_eval.py --retina target/release/retina --work rm03-eval
+python3 scripts/motion_rm03_eval.py --retina target/release/retina --work rm03-heldout --seed 2
 cargo test -p retina --test motion_regions
 ```
+
+Seed 1 is the development set: the estimator was debugged on it. Seed 2 is a held-out variant with the same layouts, every texture drawn again and every scene running 15 % faster; it is for a final check only.
 
 ## What the estimator gets, and what it never gets
 

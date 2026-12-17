@@ -170,6 +170,8 @@ pub struct Case {
     pub regions: Vec<(&'static str, &'static str, &'static str)>,
     /// Large scenes are left out of the test set (`write_set` with `large: false`).
     pub large: bool,
+    /// Scene time per presentation second (1 for the development set).
+    pub warp: f64,
 }
 
 const FPS: f64 = 30.0;
@@ -229,6 +231,7 @@ fn base_case(name: &'static str, w: usize, h: usize, n: usize, cam: Cam) -> Case
         container: Container::Webm,
         regions: vec![],
         large: false,
+        warp: 1.0,
     }
 }
 
@@ -493,7 +496,7 @@ struct State<'a> {
 
 impl<'a> State<'a> {
     fn new(case: &'a Case, k: usize) -> State<'a> {
-        let t = case.times[k];
+        let t = case.times[k] * case.warp;
         State { case, t, after_cut: case.cut.is_some_and(|c| k >= c), zoom: (case.cam.zoom)(t), c: (case.cam.c)(t), roll: (case.cam.roll)(t), flick: k as u64 }
     }
 
@@ -705,7 +708,7 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
             let visible = seen[i] as f64 / 4.0 / (bw * bh);
             objs.insert(sp.id.into(), json!({"sigma": sigma, "o": o, "box": bx, "in_frame": in_frame, "visible": visible.min(1.0), "textured": sp.tex.amp > 0.0, "flicker": sp.flicker}));
         }
-        frames.push(json!({"pos": k, "t": st.t, "after_cut": st.after_cut, "camera": {"zoom": st.zoom, "c": st.c, "pivot": case.cam.pivot, "roll": st.roll}, "objects": objs}));
+        frames.push(json!({"pos": k, "t": case.times[k], "scene_t": st.t, "after_cut": st.after_cut, "camera": {"zoom": st.zoom, "c": st.c, "pivot": case.cam.pivot, "roll": st.roll}, "objects": objs}));
         pics.push(px);
     }
 
@@ -749,9 +752,7 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
             }
         }
         // What an honest estimator should do (label-side policy, fixed before evaluation).
-        let global_expect = if g.is_null() || !textured_bg {
-            "abstain"
-        } else if moving_other >= 0.5 {
+        let global_expect = if g.is_null() || !textured_bg || moving_other >= 0.5 {
             "abstain"
         } else if moving_other >= 0.2 {
             "either"
@@ -855,21 +856,58 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
     )
 }
 
-/// Writes the cases `keep` selects under `root`, and `labels/index.json`.
-pub fn write_some(root: &Path, keep: impl Fn(&Case) -> bool) -> Result<Value> {
+/// The scenes of a seed: 1 is the development set; 2 is a held-out variant with every texture
+/// drawn again and the scenes running 15 % faster (the same layouts, other pictures and speeds).
+pub fn cases_for(seed: u64) -> Result<Vec<Case>> {
+    anyhow::ensure!(seed == 1 || seed == 2, "the {SCENARIO} set has seeds 1 (development) and 2 (held out)");
+    let mut v = cases();
+    if seed == 2 {
+        let shift = |t: &mut Tex| {
+            if t.amp > 0.0 && t.spot == 0.0 {
+                t.seed = t.seed.wrapping_add(1000);
+            }
+        };
+        for c in v.iter_mut() {
+            c.warp = 1.15;
+            match &mut c.bg {
+                Bg::Tex(t) | Bg::Ground(t) => shift(t),
+                Bg::Parallax { far, near, .. } => {
+                    shift(far);
+                    shift(near);
+                }
+            }
+            if let Some(t) = c.bg2.as_mut() {
+                shift(t);
+            }
+            for sp in c.sprites.iter_mut() {
+                shift(&mut sp.tex);
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// Writes the cases of `seed` that `keep` selects under `root`, and `labels/index.json`.
+pub fn write_some_seed(root: &Path, seed: u64, keep: impl Fn(&Case) -> bool) -> Result<Value> {
+    let all = cases_for(seed)?;
     std::fs::create_dir_all(root.join("labels"))?;
     let mut index = vec![];
-    for c in cases().iter().filter(|c| keep(c)) {
+    for c in all.iter().filter(|c| keep(c)) {
         index.push(write_case(root, c)?);
     }
-    let v = json!({"scenario": SCENARIO, "cases": index});
+    let v = json!({"scenario": SCENARIO, "seed": seed, "cases": index});
     write(&root.join("labels").join("index.json"), (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
     Ok(v)
 }
 
-/// Writes every case.
-pub fn write_set(root: &Path) -> Result<Value> {
-    write_some(root, |_| true)
+/// Writes the development cases that `keep` selects.
+pub fn write_some(root: &Path, keep: impl Fn(&Case) -> bool) -> Result<Value> {
+    write_some_seed(root, 1, keep)
+}
+
+/// Writes every case of `seed`.
+pub fn write_set(root: &Path, seed: u64) -> Result<Value> {
+    write_some_seed(root, seed, |_| true)
 }
 
 #[cfg(test)]

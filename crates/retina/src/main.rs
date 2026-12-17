@@ -325,6 +325,48 @@ Examples:
   retina motion cadence rm02/coarse-ticks-drop/clip.mp4 --timing-only --json
   retina motion cadence capture/ --media capture/recording.webm";
 
+const MOTION_REGIONS_HELP: &str = "Reads a session (or a video on its own) like `motion validate`, decodes its video once on the
+CPU, and measures from pixels, for each pair of consecutive presented frames (pos, pos + 1):
+  global      one translation and uniform scale (p -> s * p + t, media pixels) of the picture
+              outside the target boxes: pan, scroll, zoom (also off-centre, with its zoom
+              centre); its support, a competing motion, confidence; or unknown (low_texture,
+              no_correspondence, low_support) or ambiguous (competing_motion: layers,
+              parallax, a large foreground transition; model_mismatch: rotation, shear,
+              perspective), with reasons
+  regions     each --target (and the --reference): its displacement (box centre), direction,
+              velocity, scale, visible and in-picture fractions, confidence; the global
+              motion predicted at its centre and the residual (region minus predicted
+              global), only when both are measured; else unknown with reasons
+              (not_visible, region_lost, low_texture, no_correspondence, ...)
+  differential  target against reference, only when both are measured, confident and visible
+              (the displacement only without zoom; the scale ratio always)
+A region is a box X,Y,W,H in media pixels at the first analysed frame (as `retina inspect
+--crop` counts them), named NAME=X,Y,W,H, or the id of a manifest region given in bbox_px.
+Manifest boxes in engine coordinates (bbox) are refused: they are never mapped to pixels. A box
+follows its region's own measured motion; when the region is lost it is held, and taken up
+again only when its appearance returns there. Pixels give motion, not its cause: no camera
+move is inferred. Brightness is reported apart (matching ignores gain and offset per window).
+Positions and timestamps stay absolute; velocities use each pair's own interval; nothing is
+carried across a long interval (over 1.5 times the median).
+
+--method: block (normalized cross-correlation search) or flow (pyramidal Lucas-Kanade; the
+default, chosen by the RM-03 comparison in bench/motion/rm03). --frames FIRST..END analyses
+display positions [FIRST, END). --max-side scales pictures down to that longer side (default
+1920). Limits: 8 targets and one reference, regions of 8x8 pixels at least, 2000 pairs listed
+(all counted in the summary).
+
+Exit status: 0 measured (unknowns allowed), 3 invalid session or unreadable media (nothing
+measured), 1 missing or undecodable input, 2 bad arguments (a box outside the picture, an
+unknown region, --frames out of range).
+docs/motion-session.md, docs/retina-motion.md (RM-03).
+
+Examples:
+  retina gen --scenario motion-rm03 --seed 1 --out rm03
+  retina motion regions rm03/pan --target r1 --json
+  retina motion regions rm03/distinct-reference --target r1 --reference r2
+  retina motion regions rm03/panel-button/clip.webm --target button=48,108,24,24
+  retina motion regions rm03/pan-h264/clip.mp4 --frames 0..12 --method block --json";
+
 #[derive(Parser)]
 #[command(name = "retina", version, about = ABOUT, long_about = LONG_ABOUT)]
 struct Cli {
@@ -737,6 +779,34 @@ enum MotionCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Global and regional motion (RM-03): camera-like motion apart from region motion, from pixels.
+    #[command(after_help = MOTION_REGIONS_HELP)]
+    Regions {
+        /// session.json, the directory that holds it, or a video on its own.
+        input: PathBuf,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// A target region: [NAME=]X,Y,W,H in media pixels at the first analysed frame, or a
+        /// manifest region id (repeatable, at most 8).
+        #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
+        target: Vec<String>,
+        /// A reference region, measured apart and compared with each target.
+        #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
+        reference: Option<String>,
+        /// Display positions FIRST..END (END exclusive).
+        #[arg(long, value_name = "FIRST..END")]
+        frames: Option<String>,
+        /// The point tracker: block or flow.
+        #[arg(long, value_name = "block|flow")]
+        method: Option<String>,
+        /// Scale pictures down to this longer side, pixels.
+        #[arg(long, value_name = "PIXELS")]
+        max_side: Option<usize>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
     /// A bounded synthetic render loop that writes a session, with or without recording it.
     #[command(hide = true)]
     Workload {
@@ -1068,8 +1138,7 @@ fn run(cli: Cli) -> Result<()> {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::motion::rm02::write_set(&out)?;
             } else if scenario == retina::motion::rm03::SCENARIO {
-                anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
-                retina::motion::rm03::write_set(&out)?;
+                retina::motion::rm03::write_set(&out, seed)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;
@@ -1089,6 +1158,18 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{r}")
             } else {
                 print!("{}", retina::motion::cadence::text(&r))
+            }
+            if !valid {
+                std::process::exit(3);
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Regions { input, media, target, reference, frames, method, max_side, json } } => {
+            let (r, valid) =
+                retina::motion::regions::regions(&retina::motion::regions::Opts { input, media, targets: target, reference, frames, method, max_side })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::regions::text(&r))
             }
             if !valid {
                 std::process::exit(3);

@@ -4,15 +4,18 @@
 //!
 //! The stages are kept apart. [`timing`] ingests the media's presentation timestamps as the
 //! container stores them. [`session`] and [`trace`] read what the capture declared and recorded.
-//! [`validate`] puts the facts side by side. Nothing here aligns engine time to media time,
-//! measures motion or detects defects: later milestones do. Nothing here downloads, executes or
-//! writes anything, and nothing calls FFmpeg.
+//! [`validate`] puts the facts side by side. [`cadence`] (RM-02) measures timing and recording
+//! quality; [`regions`] (RM-03) measures global and regional motion from pixels with the
+//! trackers of [`estimate`]. Nothing here downloads or executes anything, and nothing calls
+//! FFmpeg.
 
 pub mod align;
 pub mod cadence;
+pub mod estimate;
 pub mod fixtures;
 pub mod overhead;
 pub mod paths;
+pub mod regions;
 pub mod rm02;
 pub mod rm03;
 pub mod session;

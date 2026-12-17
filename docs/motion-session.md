@@ -274,3 +274,78 @@ retina motion overhead --without run-a/ --with run-b/ --json
 `--repeat-events FILE` is checked before anything is read: the manifest, the trace, the video (or `--media`), an image sequence's files and standard output are refused by any name (exit status 2). The file replaces its destination only when the command succeeds; a failure to write it is exit status 1 and leaves the old file. When no pictures are compared (a video that cannot be decoded, an image sequence or a session without media; `--timing-only` refuses `--repeat-events`), the pixel evidence is `unknown`, `repeat_details.events_written` is `false` with the reason in `events_why`, and no event file is written: an existing one is left as it was.
 
 The synthetic controls, their labels and a repeatable local paired experiment are in [bench/motion/rm02](../bench/motion/rm02/README.md).
+
+## Global and regional motion (`motion regions`)
+
+**Development preview of [RM-03](retina-motion.md#rm-03--separate-camera-motion-from-local-motion). No release includes it; the report may change.**
+
+```sh
+retina gen --scenario motion-rm03 --seed 1 --out rm03
+retina motion regions rm03/pan --target r1 --json
+retina motion regions rm03/distinct-reference --target r1 --reference r2
+retina motion regions rm03/panel-button/clip.webm --target button=48,108,24,24
+retina motion regions rm03/pan-h264/clip.mp4 --frames 0..12 --method block --json
+```
+
+`motion regions` reads a session (or a video on its own) the way `motion validate` does, with the same path checks, errors and warnings. It decodes the video once, on the CPU, and measures from the pixels of each pair of consecutive presented frames (`pos`, `pos + 1`):
+
+1. **Global motion.** One translation and uniform scale of the picture outside the target boxes: a pan, a scroll, a zoom (also off-centre). It comes with its support (the share of matched points that follow it), any competing motion, a confidence and the brightness change.
+2. **Each region** (`--target`, at most 8, and one `--reference`): its displacement, direction, velocity and scale, its visible and in-picture fractions and a confidence. With a measured global motion, the report adds the motion predicted at the region's centre and the **residual**: the region's displacement minus that prediction, and its scale over the global scale.
+3. **Target against reference** (`differential`): their difference, only when both are measured with a confidence and a visible fraction of at least 0.5. Under a zoom a displacement depends on where it is measured, so only the scale ratio is shown then.
+
+### Regions
+
+A region is a box `X,Y,W,H` in media pixels at the first analysed frame, optionally named (`button=48,108,24,24`), or the id of a manifest region given in `bbox_px`. A manifest box in the manifest's own coordinates (`bbox`) is refused (exit status 2): engine coordinates are never mapped to media pixels. A region's `frames` (engine frames) are not applied. Boxes must lie inside the picture and measure at least 8x8 pixels.
+
+A region keeps its appearance from the first analysed frame: textured windows sampled in its box. On every pair the box is placed where the region has moved, and those windows are looked for there. The share found is `visible_fraction`. Only the windows found are tracked to the next picture. The box follows the region's own measured motion. When the region is not visible (under 25 % of its windows) or leaves the picture, its box is held and the region is lost. It is taken up again only when 60 % of its appearance returns at that place; until then it is `region_lost`. Re-detection elsewhere, and identity across cuts, belong to RM-04. A change of appearance reads as reduced visibility.
+
+### Conventions
+
+| Item | Convention |
+| --- | --- |
+| Space | Media pixels: the decoded picture as displayed (rotation applied, sample aspect ratio not applied), as `retina inspect --crop` counts them. |
+| Origin and axes | The top-left corner of the picture. Pixel `(i, j)` covers `[i, i+1) x [j, j+1)`, so its centre is `(i + 0.5, j + 0.5)`. x points right and y down. |
+| Transform | A point `p` of frame `pos` is at `s * p + t` in frame `next`. `s` is a uniform scale ratio (no rotation) whose pivot is the origin, and `t` is in media pixels. `zoom_centre` is the point the transform keeps still, `t / (1 - s)`. |
+| Displacement | How far a point moved, in media pixels. For the global motion it is measured at the picture's centre (`at_centre`); for a region, at its box centre. |
+| Direction | `atan2(dy, dx)` in degrees: 0 is right and 90 is down, clockwise on screen. It is `null` when nothing moved. |
+| Velocity | The displacement divided by the pair's own interval between stored timestamps, so a variable frame rate is kept. |
+| Positions | `pos` is the absolute presentation index (`retina inspect --frame`). `pts` is the stored timestamp in the media's time base. Neither is an engine frame id. |
+
+### Status and reasons
+
+Each estimate is `measured`, `ambiguous` (an estimate that is shown but not used for attribution) or `unknown`. Reasons:
+
+| Reason | Meaning |
+| --- | --- |
+| `low_texture` | Too few textured windows: flat colour, or edges only. |
+| `no_correspondence` | Textured windows found no consistent match in the next picture: a cut, a full-frame change, motion beyond the search reach, or content that left. |
+| `low_support` | No single motion holds half of the matched windows. |
+| `competing_motion` | A second motion holds at least 15 % of the matched windows and more than half as many as the first: layers, parallax or a large foreground transition. |
+| `model_mismatch` | An affine model explains 15 % more of the windows: rotation, shear or perspective. |
+| `not_visible`, `region_lost`, `outside_frame` | See [Regions](#regions). |
+
+A residual is `measured` only when the region and the global motion are both measured. Otherwise it is `unknown`, and `why` says which part was missing.
+
+### How it measures
+
+Both trackers start from the same points: a grid of 15x15 windows for the global motion, and the region's reference windows. A point counts when the window it reaches correlates with its own at least 0.85 (zero-mean, normalized) and tracking back lands within 0.75 working pixels of where it started. Normalizing each window makes a uniform change of brightness or contrast inside it leave the match in place. The brightness change (`luma_change`, `contrast_ratio`) is then measured from the matched windows. One robust fit gives the translation and scale: RANSAC hypotheses scored by their truncated squared residuals within 0.4 working pixels, then least squares on a core that narrows to the residuals. Scale is fitted only when the points spread at least 3 pixels from their mean and the scale explains the matches significantly better (an F test of the two fits); otherwise `scale_fitted` is false and the scale is 1. Two layers whose motions differ by less than about 0.4 working pixels per pair cannot be told apart.
+
+- `flow` (the default): pyramidal Lucas-Kanade.
+- `block`: an exhaustive search for the best normalized correlation at each pyramid level, with a parabolic sub-pixel step.
+
+A region's windows are tracked from no displacement and, when there is a global estimate, also from the global motion at that point; the better track is kept. Their coarsest pyramid level is the one at which the window still fits inside the region, so that the coarse estimate is the region's own motion and not its surroundings'.
+
+Pictures wider or taller than `--max-side` (1920 by default) are scaled down for the measurement. Results are reported in media pixels.
+
+### What it cannot establish
+
+- Pixels show how content moved, not why. A camera move, a scrolling page and a moving layer give the same pictures, so no cause is inferred.
+- A residual is geometry. It judges neither animation quality nor device fluency.
+- With parallax, perspective, rotation or competing motion there is no single global motion, so attribution stays unknown. With low texture, occlusion or an unreliable reference it stays unknown too.
+- Nothing is interpolated across a long interval (over 1.5 times the median interval) or an unmeasured pair. Segments in `summary` break there.
+
+### Limits and exit status
+
+Each run allows 8 targets and one reference. Memory holds two picture pyramids and a 64 MiB queue of decoded pictures, whatever the length of the video. The report lists the first 2,000 pairs and 200 segments per entity, and the summary counts them all. Exit status: 0 when measured (unknowns allowed); 3 for an invalid session, including media that cannot be read as a video, as in `motion validate` (nothing is measured); 1 when the input does not exist, cannot be decoded or is an image sequence; 2 for bad arguments.
+
+The synthetic scenes, their exported truth, the tolerances and the tracker comparison are in [bench/motion/rm03](../bench/motion/rm03/README.md).
