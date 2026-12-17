@@ -127,6 +127,11 @@ const SEARCH_NCC: f32 = 0.5;
 pub const LAYERS_RATIO: f64 = 0.5;
 /// For a translation, two layers must also be this far apart (working pixels).
 pub const LAYERS_MIN_GAP: f64 = 0.2;
+/// A region turns (`model_mismatch`) when a similarity with rotation fitted to its inliers turns
+/// at least ROTATION_MIN_DEG per pair, by at least ROTATION_SIGMAS of its standard error. The
+/// RM-03 label policy makes a turn of 0.5 to 3 degrees per pair `either`, and 3 or more `abstain`.
+pub const ROTATION_MIN_DEG: f64 = 1.0;
+pub const ROTATION_SIGMAS: f64 = 4.0;
 /// A region is measured only when at least this share of its appearance is found in its box;
 /// from VIS_MIN up to this, its estimate is ambiguous (`partly_visible`).
 pub const MEASURE_VISIBLE: f64 = 0.75;
@@ -904,6 +909,45 @@ fn two_translations(pts: &[Pt], idx: &[usize]) -> Option<(f64, [[f64; 2]; 2], [f
     Some((rms, c, [(n - n1) / n, n1 / n]))
 }
 
+/// The rotation (radians) of the least-squares similarity with rotation, `q = a p + t` with
+/// `a = s (cos, -sin; sin, cos)`, on `idx`, and its standard error; None with fewer than 4 points.
+fn rotation_of(pts: &[Pt], idx: &[usize]) -> Option<(f64, f64)> {
+    if idx.len() < 4 {
+        return None;
+    }
+    let n = idx.len() as f64;
+    let (mut mp, mut mq) = ([0.0; 2], [0.0; 2]);
+    for &i in idx {
+        for k in 0..2 {
+            mp[k] += pts[i].0[k] / n;
+            mq[k] += pts[i].1[k] / n;
+        }
+    }
+    let (mut den, mut sa, mut sb) = (0.0, 0.0, 0.0);
+    for &i in idx {
+        let (x, y) = (pts[i].0[0] - mp[0], pts[i].0[1] - mp[1]);
+        let (u, v) = (pts[i].1[0] - mq[0], pts[i].1[1] - mq[1]);
+        den += x * x + y * y;
+        sa += x * u + y * v;
+        sb += x * v - y * u;
+    }
+    if den <= 1e-9 {
+        return None;
+    }
+    let (a, b) = (sa / den, sb / den);
+    let rss: f64 = idx
+        .iter()
+        .map(|&i| {
+            let (x, y) = (pts[i].0[0] - mp[0], pts[i].0[1] - mp[1]);
+            let (u, v) = (pts[i].1[0] - mq[0], pts[i].1[1] - mq[1]);
+            (u - (a * x - b * y)).powi(2) + (v - (b * x + a * y)).powi(2)
+        })
+        .sum();
+    let sigma2 = rss / (2.0 * n - 4.0).max(1.0);
+    let s = a.hypot(b).max(1e-9);
+    Some((b.atan2(a), (sigma2 / den).sqrt() / s))
+}
+
 /// Inliers of the best affine model (3-point hypotheses), for the rotation/shear/perspective
 /// check.
 fn affine_inliers(pts: &[Pt], among: &[usize], tau: f64, seed: u64) -> usize {
@@ -1177,6 +1221,17 @@ fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, globa
                 e.competing = Some((Sim { s: 1.0, t: c[small] }, part(small)));
                 e.minor = e.competing;
                 e.support = part(big);
+            }
+        }
+    }
+    // A region that turns: a similarity with rotation fitted to the inliers shows a coherent turn
+    // (at least ROTATION_MIN_DEG per pair and ROTATION_SIGMAS standard errors). A small box turning
+    // a few degrees keeps every point within the inlier tolerance, so counts alone cannot show it.
+    if !global {
+        if let Some((theta, se)) = rotation_of(&pts, &fit.inliers) {
+            if theta.abs() >= ROTATION_MIN_DEG.to_radians() && theta.abs() >= ROTATION_SIGMAS * se {
+                e.status = "ambiguous";
+                e.reasons.push(reason::MODEL_MISMATCH);
             }
         }
     }
@@ -1632,6 +1687,39 @@ mod tests {
         // A region keeps its dominance rule: a 75 / 25 split is measured.
         let pts = grid(&|p| if p[0] < 80.0 { p } else { [p[0] - 8.0, p[1]] });
         assert_eq!(judge(&tracks(&pts), pts.len(), pts.len(), MIN_REGION_POINTS, false, 3).status, "measured");
+    }
+
+    #[test]
+    fn a_turning_region_is_not_measured_and_a_growing_one_is() {
+        let grid: Vec<[f64; 2]> = (0..6).flat_map(|j| (0..6).map(move |i| [100.0 + i as f64 * 2.0, 50.0 + j as f64 * 2.0])).collect();
+        let c = [105.0, 55.0];
+        let turn = |deg: f64, s: f64| -> Vec<([f64; 2], [f64; 2])> {
+            let th = deg.to_radians();
+            grid.iter()
+                .map(|p| {
+                    (
+                        *p,
+                        [
+                            c[0] + s * (th.cos() * (p[0] - c[0]) - th.sin() * (p[1] - c[1])) + 2.0,
+                            c[1] + s * (th.sin() * (p[0] - c[0]) + th.cos() * (p[1] - c[1])),
+                        ],
+                    )
+                })
+                .collect()
+        };
+        // A 20 px box (points 10 px across) turning 4 degrees per pair while growing 1 %: ambiguous.
+        let e = judge(&tracks(&turn(4.0, 1.01)), 36, 36, MIN_REGION_POINTS, false, 1);
+        assert_eq!(e.status, "ambiguous", "{e:?}");
+        assert!(e.reasons.contains(&reason::MODEL_MISMATCH));
+        // Growing only, or turning half a degree: measured.
+        assert_eq!(judge(&tracks(&turn(0.0, 1.01)), 36, 36, MIN_REGION_POINTS, false, 1).status, "measured");
+        assert_eq!(judge(&tracks(&turn(0.5, 1.0)), 36, 36, MIN_REGION_POINTS, false, 1).status, "measured");
+        // Tracking noise without a turn: no coherent rotation.
+        let noisy: Vec<_> = grid
+            .iter()
+            .map(|p| (*p, [p[0] + 2.0 + 0.04 * (noise(p[0], p[1]) as f64 / 255.0 - 0.5), p[1] + 0.04 * (noise(p[1], p[0]) as f64 / 255.0 - 0.5)]))
+            .collect();
+        assert_eq!(judge(&tracks(&noisy), 36, 36, MIN_REGION_POINTS, false, 1).status, "measured");
     }
 
     #[test]
