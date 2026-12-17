@@ -334,9 +334,9 @@ CPU, and measures from pixels, for each pair of consecutive presented frames (po
   global      one translation and uniform scale (p -> s * p + t, media pixels) of the picture
               outside the target boxes: pan, scroll, zoom (also off-centre, with its zoom
               centre); its support, a competing motion, confidence; or unknown (low_texture,
-              no_correspondence, low_support) or ambiguous (competing_motion: layers,
-              parallax, a large foreground transition, a panel easing to rest; model_mismatch:
-              rotation, shear, perspective), with reasons
+              no_correspondence, low_support) or ambiguous (competing_motion: a second
+              layer of 15 % of the points or more, parallax, a panel covering most of the
+              picture; model_mismatch: rotation, shear, perspective), with reasons
   regions     each --target (and the --reference): its displacement (box centre), direction,
               velocity, scale when its evidence supports one, appearance_match, in-picture
               fraction and confidence; the global motion predicted at its centre and the
@@ -357,13 +357,19 @@ Read the numbers with care:
                A wrong estimate can have confidence 1.0; use status and reasons.
   scale        reported only with evidence (scale_status fitted or unit_supported); a box under
                about 24 px gives scale null (unconstrained), and so do the residual and
-               differential scale ratios and the segment scale. A box then follows the global
-               scale as an explicit prior (box_scale global_prior), never as the region's scale.
+               differential scale ratios and the segment scale. A box then follows a measured
+               zoom as an explicit prior (box_scale global_prior), or else its own appearance
+               (box_scale appearance): tracking estimates, never reported as the region's scale.
   appearance_match  how much of the region's appearance is found in its box: occlusion, leaving
                the picture, turning or a change of appearance all lower it; under 0.75 the
                estimate is ambiguous (partly_visible). It is not a measured visible area.
-  layers       motions that differ by less than about 0.4 working pixels per pair cannot be
-               told apart; larger differences are competing_motion, never a zoom.
+  layers       pixels alone do not tell which layer is the background: a second coherent
+               motion of 15 % of the points or more makes the global motion ambiguous
+               (competing_motion), however dominant the first, and it stays so while both
+               layers persist; then no residual is given. A smaller still or moving layer is
+               taken as foreground (a header over a scrolling page, or the strip of background
+               beside a panel that covered the rest from the start). Layers under 0.2 working
+               pixels apart can mix; a scale that two layers explain is never a zoom.
 Pixels give motion, not its cause: no camera move is inferred. Brightness is reported apart.
 Positions and timestamps stay absolute; velocities use each pair's own interval; nothing is
 carried across a long interval (over 1.5 times the median).

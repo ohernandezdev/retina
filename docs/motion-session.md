@@ -305,7 +305,7 @@ A region keeps its appearance from the first analysed frame: textured windows sa
 | 0.25 to 0.75 | It is `ambiguous` (`partly_visible`). The box still follows it, but it is never used for a residual or a differential. |
 | Under 0.25, or out of the picture | The region is lost and its box is held. It is taken up again only when 60 % of its appearance returns at that place; until then it is `region_lost`. |
 
-Re-detection elsewhere, and identity across cuts, belong to RM-04. The box follows the region's own measured motion. Its size follows the region's own scale. When that scale is unknown, the box takes the measured global scale as an explicit prior (`box_scale: "global_prior"`), and the region's `scale` stays `null`. Otherwise its size is unchanged.
+Re-detection elsewhere, and identity across cuts, belong to RM-04. The box follows the region's own measured motion. Its size follows the region's own scale. When that scale is unknown and the picture measurably zooms, the box takes the measured global scale as an explicit prior (`box_scale: "global_prior"`). When it is unknown and nothing zooms (a button growing or pulsing on a still background), the box takes the size at which the region's appearance matches best on the next picture: its reference windows are compared 3 % either side of the current size, and the peak of a parabola through the three (at most 6 % away, at least 1 %) resizes the box when it matches at least as well (`box_scale: "appearance"`). Both are tracking estimates for placing the box: the region's `scale`, the residual's and differential's `scale_ratio` and the segment's `scale` stay `null`. Otherwise the size is unchanged.
 
 ### Scale
 
@@ -344,7 +344,7 @@ Each estimate is `measured`, `ambiguous` (an estimate that is shown but not used
 | `low_texture` | Too few textured windows: flat colour, or edges only. |
 | `no_correspondence` | Textured windows found no consistent match in the next picture: a cut, a full-frame change, motion beyond the search reach, or content that left. |
 | `low_support` | No single motion holds half of the matched windows. |
-| `competing_motion` | Another motion holds a large share. Either a second fit holds at least 15 % of the matched windows and more than half as many as the first, or two translations explain a fitted scale better than the scale does (a panel easing to rest over a still background is two layers, not a zoom). Causes include layers, parallax and a large foreground transition. |
+| `competing_motion` | Another motion holds a large share. For the global motion: a second coherent fit holds at least 15 % of the matched windows, however dominant the first (see [Layers](#layers)); or two translations at least 0.2 working pixels apart explain the matches better than one motion (a panel drifting under half a pixel, or easing to rest: two layers, not a zoom). For a region: a second fit holds at least 15 % and more than half as many windows as the first, or two translations explain a fitted scale better. Causes include layers, parallax and a large foreground transition. |
 | `model_mismatch` | An affine model explains 15 % more of the windows: rotation, shear or perspective. |
 | `partly_visible` | A region's appearance match is under 0.75 (see [Regions](#regions)). |
 | `not_visible`, `region_lost`, `outside_frame` | See [Regions](#regions). |
@@ -368,7 +368,17 @@ Each point is tracked from several starts, and the better track is kept:
 
 A region's coarsest tracking level is the one at which its window still fits inside the region.
 
-One robust fit gives the translation and scale. RANSAC hypotheses are scored by their truncated squared residuals within 0.4 working pixels, then least squares runs on a core that narrows to the residuals. A fitted scale that two translations explain better is reported as two layers. Two layers whose motions differ by less than about 0.4 working pixels per pair cannot be told apart.
+One robust fit gives the translation and scale. RANSAC hypotheses are scored by their truncated squared residuals within 0.4 working pixels, then least squares runs on a core that narrows to the residuals. A fitted scale, or for the global motion a translation, that two translations explain better is reported as two layers. Two layers whose motions differ by less than 0.2 working pixels per pair cannot be told apart.
+
+### Layers
+
+Pixels alone do not tell which of two layers is the background. In one pair, a panel covering 79 % of the picture and easing over a still background looks like a page scrolling under a still header and footer that hold 21 %: one layer moves, the other is still. The command therefore withholds the attribution whenever the global points split into two coherent motions and the smaller holds at least 15 % of them, however dominant the larger: the global motion is `ambiguous` (`competing_motion`), its row gives the dominant layer's estimate with `attribution` saying it is withheld, and no residual, segment or scale prior uses that pair. A region's own displacement is still measured. Once two layers have made a pair ambiguous, the next pairs stay ambiguous while both layers are still seen and each moves about as before (within 2 working pixels plus 25 %), even if the second now holds fewer points; nothing carries across a long interval or a pair without the two layers.
+
+What this cannot settle:
+
+- A still or moving layer holding less than 15 % of the points from the start is taken as foreground. A header over a scrolling page is then measured, as it should be, but so is a panel that already covered 85 % of the picture when the analysis started (with `--frames`, or in a recording that starts mid-slide).
+- A still header and footer together holding 15 % or more make a scroll `ambiguous` (in RM-03's label policy that content, over 20 % of the picture, already makes the global motion `either`).
+- Layers under 0.2 working pixels per pair apart are one motion, mixed by their shares.
 
 - `flow` (the default): pyramidal Lucas-Kanade.
 - `block`: an exhaustive search for the best normalized correlation at each pyramid level, with a parabolic sub-pixel step.

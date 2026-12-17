@@ -310,7 +310,7 @@ These are development previews of Retina Motion RM-02 and RM-03, and no release 
   - each region's own motion and, when both are measured, its residual against the global motion;
   - a target-against-reference differential when it is supported.
 
-  A region is `X,Y,W,H` in media pixels at the first analysed frame, or a manifest `bbox_px` region id. `--method` is `flow` (the default) or `block`. `--frames` and `--max-side` bound the work. `confidence` is support, not accuracy. A box under about 24 px has an unknown (`null`) scale, and so do the ratios derived from it. Exit status is 3 for an invalid session.
+  A region is `X,Y,W,H` in media pixels at the first analysed frame, or a manifest `bbox_px` region id. `--method` is `flow` (the default) or `block`. `--frames` and `--max-side` bound the work. `confidence` is support, not accuracy. A box under about 24 px has an unknown (`null`) scale, and so do the ratios derived from it; its box follows its appearance instead. A second coherent layer holding 15 % or more of the global points makes the global motion `ambiguous`, with no residual, since pixels alone do not tell which layer is the background. Exit status is 3 for an invalid session.
 
 The reports, limits and exit statuses of all three are in [motion-session.md](motion-session.md).
 

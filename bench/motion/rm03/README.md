@@ -224,13 +224,15 @@ Protocol:
 
 Both trackers get the same points, windows, validity checks and fits. The rule, fixed before the evaluation:
 
-1. The tracker with fewer failures (inaccurate plus measured where abstention was required) over every scene.
+1. The tracker with fewer failures over every scene: inaccurate plus measured where abstention was required (and, since the review of `13caf3f`, incomplete; see "Scoring" for the rows counted).
 2. If the failures differ by at most 2 % of the scored estimates, the one with more usable coverage.
 3. If coverage differs by at most 2 percentage points, the one with less CPU time per pair.
 
 Timing uses matched serial runs on one machine: per scene, one untimed warm-up per tracker, then the order block, flow, flow, block (twice by default), with the same thread settings; the medians are kept. Every run's report must be identical apart from its timing field.
 
-## Result of the comparison (review fixes)
+## Result of the comparison (fixes for the review of `73cc059`)
+
+Scored with the definitions of that time (a null scale neither passed nor failed a row; decision coverage over global and region rows only). The results with the current definitions are in the next section.
 
 Final code, `scripts/motion_rm03_eval.py` with its default matched serial order (one warm-up, then block, flow, flow, block, twice). Every row is scored on the truth denominators, which are the same for both trackers. A failure is an inaccurate estimate or an estimate made where abstention was required.
 
@@ -261,6 +263,48 @@ The 13 measurable differentials are all in `x-zoom-tiny-ref`: a 12x12 and a 14x1
 
 The same evaluation on the code under review (`73cc059`, seed 3, one timed repetition) gave block 88 failures and flow 62, with coverage 0.881 and 0.836. The rule then picked block at step 2. Flow abstained on most or all pairs of `x-reg16-v9`, `x-reg16-v12`, `x-reg32-v9`, `x-reg48-v12` and `x-reg32-v12-broad`, and on every pair of the narrow-band pans of 16, 24 and 32 px per pair. Both trackers had inaccurate region scales on 16 px boxes (for example 6 of 11 pairs of `x-reg16-v6` with flow), and both measured the mixed box where abstention was required (10 pairs each).
 
+## Result after the review of `13caf3f`
+
+Final code, `scripts/motion_rm03_eval.py` with its default matched serial order, scored with the definitions in "Scoring" (failures include incomplete rows; coverage over all four kinds of rows). Before: the code under review, the same sets and scoring, one timed repetition.
+
+| Set | Tracker | Failures before → after | Usable coverage before → after | Median CPU ms/pair | Max RSS MiB |
+| --- | --- | --- | --- | --- | --- |
+| seed 3 (decision) | block | 43 → 7 | 0.9467 → 0.9691 | 395 | 285 |
+| seed 3 (decision) | flow | 0 → 0 | 0.9822 → 0.9807 | 57 | 165 |
+| seed 1 | block | 2 → 2 | 0.9801 → 0.9784 | 560 | 241 |
+| seed 1 | flow | 0 → 0 | 0.9818 → 0.9818 | 78 | 240 |
+| seed 4 (controls) | block | 292 → 135 | 0.9030 → 0.9309 | 406 | 49 |
+| seed 4 (controls) | flow | 287 → 147 | 0.8921 → 0.9184 | 63 | 48 |
+| seed 2 (held out, run once) | block | → 6 | → 0.9725 | 573 | 243 |
+| seed 2 (held out, run once) | flow | → 2 | → 0.9773 | 82 | 240 |
+
+Seed 3, 1,482 rows: failures differ by 7 (0.5 %) and coverage by 1.2 points, so the rule picks **flow** at step 3 (about 7x less CPU per pair). Seeds 1, 2 and 4 give the same choice. Block's 7 failures on seed 3 are 5 region scales outside 0.01 (at most 0.012 off) and one region and one residual whose scale was left unknown, all on the 24 px button of `x-panel-rest` and in `x-portrait-reg32-v9`.
+
+Coverage by kind on seed 3 (correct over `measurable` rows; displacement and scale or ratio coverage over the rows where each applies):
+
+| Tracker | Global | Regions (displacement, scale) | Residuals (displacement, ratio) | Differentials |
+| --- | --- | --- | --- | --- |
+| flow | 435/436 | 426/431 (0.988, 1.0) | 408/414 (0.986, 0.997) | 0/13 |
+| block | 435/436 | 416/431 (0.979, 0.982) | 403/414 (0.976, 0.994) | 0/13 |
+
+The one global row lost is in `x-panel-rest`: a second layer of 15 % or more now withholds the attribution there. The 13 differentials are those of `x-zoom-tiny-ref` (`not_justified`, see "Result of the comparison" above).
+
+Seed 4 against its acceptance criteria (both trackers):
+
+1. Met. No global motion and no residual is measured on the 92 pairs where the label policy requires abstention (before: 46 with flow, 48 with block; 73cc059: 45 and 47, plus 17 inaccurate global rows each).
+2. Met. The still buttons beside the panels get no false motion and no residual over 0.25 px.
+3. Not met with flow for the 24 px growing button: a fitted scale within 0.01 on 25 of 29 pairs (86 %), as before the fixes; block meets it. The four errors come every 5 pairs, 0.011 to 0.017 above the truth, with a `scale_se` seven times the usual: the button's sharp edge moves 0.09 px per pair per side, and the renderer's 2x2 sampling moves it by half pixels. The 20 px button beside its panel is measured on 29 of 29 pairs.
+4. Partly met. The growing and pulsing targets of 16 to 32 px have a correct displacement on every measurable pair, with both trackers. Flow gives no wrong scale; block gives 5 (2 on `y-pulse22`, 3 on `y-pulse24`, at most 0.016 off). Two controls fail:
+   - The turning button (`y-grow20-rotate`, 4 degrees per pair) is measured on its first 5 pairs, where the policy requires abstention: a 20 px box turning that much keeps every point within the inlier tolerance (13caf3f: 4 or 5; 73cc059: 10 or 11).
+   - The mixed box (`y-grow20-mixed`, half background) is measured on all 29 pairs: the button grows about its still centre, so both halves of the box move alike to within 0.1 px, and nothing in the pixels shows that the box is mixed (as before).
+   - On the pairs where the growing button is 24 to 26 px, its scale is often still unknown (incomplete rows): the scale needs points spread 6 px from their centre, which such a box barely gives.
+5. Met. The pan with a small object of its own, the scroll under an 11 % header, the zoom and the 0.3 px per pair pan are measured on every measurable pair with no failure.
+
+On the review's own scenes (read-only, scored by an independent checker with the same label policy), no global motion or residual is measured where abstention is required on the panels easing to rest (`restb66/75/85`, `rest60/75`; before: 38 pairs with flow and 34 with block over those five scenes). The 20 px growing button and the 16, 20 and 22 px pulses are measured on 29 of 29 pairs (before: 14, 26, 20 and 20). Two scenes lose pairs:
+
+- the review's `scroll-header-footer`, whose still header and footer hold 21 % of the points: global ambiguous on all pairs (that content covers 24 % of the picture, `either` under the label policy);
+- `button-on-panel`, a growing button moving faster than its panel: 10 pairs instead of 13, once its box, sized by its appearance, passes 25 px and the tracking window grows from 9 to 11 px over the panel.
+
 ## Observed reach
 
 Search bounds, in working pixels: the coarse search covers ±48 (`search_bound_working_px`) and refines from level 1 of the pyramid. The trackers' own reach without that start (`tracker_reach_working_px`) is a theoretical bound only. Observed reach, final code, both trackers alike unless stated. A cell is pairs measured within tolerance out of pairs; the rest are abstentions (no inaccurate estimates).
@@ -290,3 +334,5 @@ Peak RSS for a long video: a 1280x720 30 fps H.264 test pattern (`testsrc2`, 100
 | 2,999 | 2,000 | 299 | - |
 
 Memory grows with the listed report (about 20 KB per pair with 3 regions) until 2,000 pairs, then stays nearly flat (+4.5 MiB from 2,000 to 2,999 pairs). The rest is the two picture pyramids and the 64 MiB queue of decoded pictures. Most regions of the test pattern are unknown (flat colours), which does not change what is kept per pair.
+
+With the fixes for the review of `13caf3f`, CPU time per pair is unchanged within the noise of a shared host (seed 3: flow 56.8 → 56.7 ms, block 400 → 395 ms; the appearance search runs only for boxes without a scale, and the layer checks only on the global points), and so is peak RSS (seed 3: flow 160 → 165 MiB, block 280 → 285 MiB).
