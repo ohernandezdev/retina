@@ -78,6 +78,7 @@ Each estimate is scored once per pair:
 | --- | --- |
 | correct | Measured where `measurable` or `either`, within every tolerance below. |
 | inaccurate (failure) | Measured where `measurable` or `either`, outside a tolerance. |
+| incomplete (failure; since the review of `13caf3f`) | Measured where `measurable` or `either`, within every tolerance given, but with an applicable quantity left unknown (see "Scoring"). |
 | measured where abstention was required (failure; formerly "false confidence") | Measured where `abstain`. |
 | abstained | Not measured where `measurable`. Lowers coverage; not a failure. |
 | correct abstention | Not measured where `abstain`. |
@@ -94,6 +95,7 @@ Each estimate is scored once per pair:
 | Region scale error | 0.01 |
 | Region direction error | 10 degrees, when the true displacement is at least 2 px |
 | Residual endpoint error (when measured) | 0.6 px + 5 % of the true residual |
+| Residual scale ratio (since the review of `13caf3f`) | 0.012 (the region's 0.01 plus the global 0.002) |
 | Differential displacement error (when shown) | 0.75 px + 5 % of the true difference; scale ratio 0.015 |
 | Visibility (scored apart) | the reported visible fraction within 0.25 of the true visible share at `pos` |
 | False motion on a static control | measured displacement over 0.5 px, or scale off by more than 0.005 (region) or 0.002 (global), where the truth is still |
@@ -102,22 +104,78 @@ Usable coverage is correct over `measurable`. Direction errors in degrees, magni
 
 ## Scoring
 
-`scripts/rm03_score.py` scores the reports, and the `motion_regions` test scores them again in Rust with the same rules. Both walk the truth, not the report, and score these rows:
+`scripts/rm03_score.py` scores the reports, and the `motion_regions` test scores them again in Rust (`crates/retina/tests/rm03_score`) with the same rules. The definitions below replaced the first ones with the review of `13caf3f`, and were frozen with the regression controls (seed 4) before any of that review's fixes was evaluated. Both scorers must give the counts written by hand in `scoring-controls.json` (22 controls: exact reports, null and wrong scales and ratios, scale-only differentials, honest abstentions, tiny and partly visible boxes, zooms), and the `python_and_rust_scorers_agree` test compares their counts on real reports of both trackers.
 
-- every truth pair;
-- every region the scene names;
-- one residual per region and pair;
-- one differential per target and pair when the scene has a reference.
+**Rows.** Both scorers walk the truth, not the report, and score four kinds of rows:
+
+- global: every truth pair;
+- regions: every region the scene names, per pair;
+- residual: one per region and pair;
+- differential: one per target and pair when the scene has a reference.
 
 A report that misses, repeats or adds a pair, a region row, a residual or a differential row is rejected, and so is one that lists fewer pairs than it analysed. A run with nothing scored, or a `--cases` name the set does not have, ends the evaluation without a decision (exit status 1 or 2). The denominators are therefore fixed by the truth and are the same for both trackers. The rule refuses to compare trackers scored on different denominators.
 
-The expectation of a derived row:
+**Expectations of derived rows.**
 
 - A residual is `measurable` when the global motion and the region are both `measurable`. It is `abstain` when either is `abstain` or the background has no single transform, and `either` otherwise.
 - A differential is `measurable` when the target and the reference are both `measurable`. It is `abstain` when either is `abstain`, and `either` otherwise.
 
-An estimate is correct when its displacement and direction are within the tolerances below and, when the report gives a scale and the truth has one, its scale is too. A scale the report leaves unknown (`null`) neither passes nor fails an estimate. It is counted as `scale.unknown`, and the scale coverage (scale correct over `measurable`) leaves it out. Displacement, scale and visibility are reported apart: errors, failures and coverage. Confidence is reported apart for correct estimates, for inaccurate ones and for estimates made where abstention was required (`measured_when_abstain`, formerly `false_confidence`).
+**Quantities.** Each row carries two quantities: global and regions a displacement (with its direction) and a scale; residuals and differentials a displacement and a scale ratio. Whether a quantity is applicable comes from the truth alone:
 
+| Quantity | Applicable when |
+| --- | --- |
+| Displacement (global, region, residual) | The truth has the transforms involved. |
+| Differential displacement | The pair is zoom-free: the true scales of the target, the reference and the background are within 0.002 of 1, without rotation. Under a zoom a displacement depends on where it is taken. |
+| Global scale | The background has a similarity transform. |
+| Region scale | The object has a similarity transform, its box at the pair's first frame is at least 24 working pixels on its shorter side (media pixels times min(1, `--max-side` / longer side)): the documented minimum for a scale; and at least 60 % of it is visible on both frames (below that the label policy itself only says `either`). |
+| Residual scale ratio | The region scale and the global scale are both applicable. Tolerance 0.012: the region's 0.01 plus the global 0.002, since a ratio of two scales near 1 is off by about the sum of their errors. |
+| Differential scale ratio | Both regions' scales are applicable. Tolerance 0.015 (as before). |
+
+On a measured row, a quantity is `correct` or `wrong` when the report gives it (a value given is judged even where it is not applicable), `unknown` when it is applicable and left null, and `inapplicable` otherwise (also when the truth cannot judge a given value: a rotation has no uniform scale).
+
+**Outcomes.** A row measured where its expectation is `measurable` or `either` is:
+
+- `inaccurate` when a quantity is wrong;
+- else `incomplete` when an applicable quantity is unknown;
+- else `correct`.
+
+The other outcomes are as in the table above: `measured_when_abstain`, `abstained`, `correct_abstention`, `either_abstained`. `ambiguous`, and a differential that is not `shown`, count as not measured.
+
+**Metrics, with their numerators and denominators.**
+
+| Metric | Numerator | Denominator |
+| --- | --- | --- |
+| Failures (decision step 1) | inaccurate + incomplete + measured_when_abstain rows, all four kinds | every scored row, all four kinds (the 2 % margin is of this) |
+| Usable coverage (decision step 2) | correct rows whose expectation is `measurable`, all four kinds | rows whose expectation is `measurable`, all four kinds |
+| Coverage of one kind | the same, for that kind | that kind's `measurable` rows |
+| Coverage of a quantity | rows of that kind with the quantity `correct` and expectation `measurable` | that kind's `measurable` rows where the quantity is applicable |
+| Wrong / unknown counts of a quantity | measured rows (not `abstain`) with the quantity wrong / unknown | listed with the quantity's applicable rows |
+
+An applicable quantity left unknown is therefore never better than a wrong one: putting `null` in place of a bad scale changes neither the failures nor the coverage. A row the tracker declines to measure (an honest abstention) is not a failure; it lowers coverage. Until the review of `13caf3f` the decision's coverage counted global and region rows only, and a null scale neither passed nor failed a row; both are now as above. Displacement, scale and visibility errors, confidence on correct, inaccurate, incomplete and `measured_when_abstain` rows, time and memory are reported apart.
+
+## Regression controls (seed 4) and acceptance criteria
+
+`retina gen --scenario motion-rm03 --seed 4` writes regression controls for the review of `13caf3f`. They were frozen, with the scoring definitions above and the criteria below, before any of that review's fixes was evaluated. The renderer, the textures (band-limited, as in seed 3) and the label policy are those of the other seeds; seeds 1 to 3 are unchanged.
+
+| Case | What happens |
+| --- | --- |
+| `y-panel{55,66,6675,75,85}` | A panel 55, 66, 66.75, 75 or 85 % of the width slides in from the right and eases to rest over 30 frames, over a still background, beside a still 32 px button. |
+| `y-panel75-left`, `y-panel75-up`, `y-panel75-broadbg` | The same at 75 % from the left, from the bottom (75 % of the height), and with a broadband background under a narrow-band panel. |
+| `y-panel70-subpixel` | A panel already covering 70 % eases 9 px to the left, at most 0.45 px per pair, beside a still button. |
+| `y-panel66-grow24`, `y-panel55-grow20` | A 24 px button growing to 1.25 beside a 66 % panel; a 20 px button growing to 1.3 beside a 55 % panel. |
+| `y-grow20`, `y-grow20-moving` | A 20 px button growing to 1.3 over 29 pairs, still and moving 3 px per pair. |
+| `y-pulse{16,20,22,24,32}` | A button of that size growing to 1.25 and back over 29 pairs. |
+| `y-grow20-occluded`, `y-grow20-cut`, `y-grow20-rotate`, `y-grow20-mixed` | The growing 20 px button with a bar sliding over it, a cut after which it is gone, a turn of 4 degrees per pair, and a 40x20 box that holds as much background. |
+| `y-pan-smallfg`, `y-scroll-header`, `y-zoom`, `y-slow-pan` | Controls that must stay measured: a pan with a small untargeted object moving its own way, a scroll of 6 px per pair under a header of 11 % of the height, a zoom of 1 % per pair, a pan of 0.3 px per pair. |
+
+Acceptance criteria, for both trackers unless stated:
+
+1. On every pair whose global expectation is `abstain` (moving content other than the background covers half the picture or more, moving by more than 0.5 px), the global motion is not measured and no residual is measured.
+2. The still buttons get no invented movement: no false motion, and no measured residual over 0.25 px where the global motion is measured.
+3. The growing buttons beside a panel are measured with good local evidence: the 24 px one with a fitted scale within tolerance on at least 90 % of its measurable pairs; the 20 px one with a correct displacement on at least 90 %.
+4. The small growing and pulsing targets (16 to 32 px) have a correct displacement on at least 90 % of their measurable pairs, a scale only where it is applicable and right, and no measured row where the expectation is `abstain` (occlusion, cut, rotation, mixed box).
+5. The pan, scroll, zoom and slow-pan controls are measured on every measurable pair with no failure.
+6. On seed 3, the default tracker keeps no failure; block has at most 5 region scales outside the 0.01 tolerance and none off by more than 0.02.
 
 ## Expanded set (seed 3) and the protocol for the review fixes
 

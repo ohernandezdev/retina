@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Controls for the repository's scripts, with small shell scripts in place of FFmpeg and
 Retina: `python3 scripts/test_scripts.py` (CI runs it in the lint job)."""
-import os, subprocess, sys, tempfile, unittest
+import json, os, subprocess, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -151,9 +151,36 @@ def rm03_truth(n=25, ref=True):
         expect["r2"] = "measurable"
     return {
         "case": "toy", "size": [100, 60], "regions": regions,
-        "frames": [{"pos": k, "objects": {o: {"visible": 1.0} for o in objs}} for k in range(n)],
+        "frames": [{"pos": k, "objects": {o: {"visible": 1.0, "box": [10, 10, 30, 30]} for o in objs}} for k in range(n)],
         "pairs": [{"pos": k, "next": k + 1, "global": {"s": 1.0, "t": [0.0, 0.0]}, "objects": copy.deepcopy(objs), "expect": dict(expect)} for k in range(n - 1)],
     }
+
+
+def rm03_controls():
+    with open(os.path.join(HERE, "..", "bench", "motion", "rm03", "scoring-controls.json")) as f:
+        return json.load(f)
+
+
+def pointer_set(doc, ptr, value):
+    """Sets the JSON pointer `ptr` (RFC 6901) in doc."""
+    parts = [p.replace("~1", "/").replace("~0", "~") for p in ptr.split("/")[1:]]
+    for p in parts[:-1]:
+        doc = doc[int(p)] if isinstance(doc, list) else doc[p]
+    last = parts[-1]
+    if isinstance(doc, list):
+        doc[int(last)] = value
+    else:
+        doc[last] = value
+
+
+def rm03_control_inputs(doc, c):
+    truth = copy.deepcopy(doc["truths"][c["truth"]])
+    rep = copy.deepcopy(doc["reports"][c["report"]])
+    for ptr, v in c["truth_patches"]:
+        pointer_set(truth, ptr, v)
+    for ptr, v in c["report_patches"]:
+        pointer_set(rep, ptr, v)
+    return truth, rep
 
 
 def rm03_report(truth, d=2.0):
@@ -165,7 +192,7 @@ def rm03_report(truth, d=2.0):
         for r in truth["regions"]:
             dd = [d, 0.0] if r["role"] == "target" else [0.0, 0.0]
             rows.append({"id": r["id"], "status": "measured", "reasons": [], "box": [10, 10, 20, 20], "displacement_px": dd, "scale": 1.0,
-                         "appearance_match": 1.0, "confidence": 1.0, "residual": {"status": "measured", "displacement_px": dd}})
+                         "appearance_match": 1.0, "confidence": 1.0, "residual": {"status": "measured", "displacement_px": dd, "scale_ratio": 1.0}})
         p = {"pos": tp["pos"], "next": tp["pos"] + 1, "global": {"status": "measured", "reasons": [], "scale": 1.0, "translation_px": [0.0, 0.0], "confidence": 1.0}, "regions": rows}
         if ref:
             p["differential"] = [{"target": "r1", "reference": "r2", "status": "shown", "displacement_px": [d, 0.0], "scale_ratio": 1.0}]
@@ -259,12 +286,60 @@ class Rm03Scoring(unittest.TestCase):
         for p in r["pairs"]:
             p["regions"][0]["scale"] = None
         j = self.score(r, truth)["regions"].json()
-        self.assertEqual((j["scale"]["unknown"], j["scale"]["scored"], j["scale"]["coverage"]), (24, 0, 0.0))
+        self.assertEqual((j["scale"]["unknown"], j["scale"]["correct"], j["scale"]["coverage"]), (24, 0, 0.0))
+        self.assertEqual((j["outcomes"]["incomplete"], j["failures"], j["usable_coverage"]), (24, 24, 0.0))
         self.assertEqual(j["displacement"]["coverage"], 1.0)
         for p in r["pairs"]:
             p["regions"][0]["scale"] = 1.0
-        j = self.score(r, truth)["regions"].json()
-        self.assertEqual((j["scale"]["failures"], j["outcomes"]["inaccurate"]), (24, 24))
+        w = self.score(r, truth)["regions"].json()
+        self.assertEqual((w["scale"]["wrong"], w["outcomes"]["inaccurate"]), (24, 24))
+        # Leaving the scale out instead of giving a wrong one changes neither the failures nor
+        # the coverage that the selection rule reads.
+        self.assertEqual((j["failures"], j["usable_coverage"]), (w["failures"], w["usable_coverage"]))
+
+    def test_shared_controls(self):
+        """bench/motion/rm03/scoring-controls.json: the counts the Rust scorer must give too."""
+        doc = rm03_controls()
+        for c in doc["controls"]:
+            with self.subTest(c["name"]):
+                truth, rep = rm03_control_inputs(doc, c)
+                t = self.score(rep, truth)
+                for k in rm03_score.KINDS:
+                    want = {o: c["expect"].get(k, {}).get(o, 0) for o in rm03_score.OUTCOMES}
+                    self.assertEqual(t[k].outcomes, want, k)
+                for key, want in c["quantities"].items():
+                    k, n = key.split(".")
+                    got = {s: t[k].q[n][s] for s in rm03_score.STATES}
+                    self.assertEqual(got, {s: want.get(s, 0) for s in rm03_score.STATES}, key)
+
+    def test_command_prints_the_summary(self):
+        doc = rm03_controls()
+        truth, rep = rm03_control_inputs(doc, doc["controls"][1])
+        with tempfile.TemporaryDirectory() as d:
+            paths = [os.path.join(d, x) for x in ("t.json", "r.json")]
+            for path, v in zip(paths, (truth, rep)):
+                with open(path, "w") as f:
+                    json.dump(v, f)
+            r = subprocess.run([sys.executable, os.path.join(HERE, "rm03_score.py"), "--truth", paths[0], "--report", paths[1]], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(out["regions"]["outcomes"]["incomplete"], 1)
+            self.assertEqual(out["regions"]["quantities"]["scale"]["unknown"], 1)
+            rep["pairs"].pop()
+            with open(paths[1], "w") as f:
+                json.dump(rep, f)
+            r = subprocess.run([sys.executable, os.path.join(HERE, "rm03_score.py"), "--truth", paths[0], "--report", paths[1]], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("error", json.loads(r.stdout))
+
+    def test_decision_inputs_cover_all_four_kinds(self):
+        truth = rm03_truth()
+        r = rm03_report(truth)
+        r["pairs"][3]["regions"][0]["residual"]["displacement_px"] = [9.0, 0.0]
+        t = self.score(r, truth)
+        d = rm03_score.decision_inputs(t)
+        self.assertEqual((d["scored"], d["measurable"], d["failures"]), (24 + 48 + 48 + 24, 24 + 48 + 48 + 24, 1))
+        self.assertEqual(d["correct_measurable"], 24 + 48 + 47 + 24)
 
     def test_rule_needs_equal_denominators(self):
         s = {"a": {"scored": 10, "failures": 0, "usable_coverage": 1.0, "median_cpu_ms_per_pair": 2},

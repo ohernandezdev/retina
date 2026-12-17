@@ -9,7 +9,7 @@ denominators fixed by the truth), and prints raw counts and error distributions 
 time and memory, and the default the README's rule picks.
 
     python3 scripts/motion_rm03_eval.py --retina BUILD --work DIR [--set DIR] [--reps 2] \
-        [--seed 1|2|3] [--cases a,b] [--methods block,flow]
+        [--seed 1|2|3|4] [--cases a,b] [--methods block,flow]
 
 Everything is written under DIR (which must not exist or be empty): the set, every report and
 results.json. The estimator never gets a label: it gets the session (or video), the region ids
@@ -67,7 +67,7 @@ def main():
     ap.add_argument("--retina", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--set", help="an existing motion-rm03 set (default: generate one in WORK)")
-    ap.add_argument("--seed", type=int, default=1, help="1: development; 2: held-out variant; 3: the expanded set")
+    ap.add_argument("--seed", type=int, default=1, help="1: development; 2: held-out variant; 3: the expanded set; 4: the regression controls")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--cases", help="comma-separated case names (default: all)")
     ap.add_argument("--methods", default="block,flow")
@@ -106,7 +106,7 @@ def main():
     results = {"protocol": {"seed": index.get("seed"), "reps": a.reps, "order": "warm-up each, then (block, flow, flow, block) per repetition",
                             "env": {k: os.environ.get(k) for k in ["RETINA_THREADS", "RAYON_NUM_THREADS"]}}, "cases": {}}
     bad = 0
-    totals = {m: {k: rm03_score.Tally() for k in rm03_score.KINDS} for m in methods}
+    totals = {m: {k: rm03_score.Tally(k) for k in rm03_score.KINDS} for m in methods}
     for c in cases:
         name = c["case"]
         argv = lambda m: [a.retina, "motion", "regions", os.path.join(root, c["input"]), *c["cli"], "--method", m, "--json"]
@@ -136,7 +136,7 @@ def main():
                 bad += 1
                 continue
             try:
-                t = rm03_score.score(reports[m], truth)
+                t = rm03_score.score(reports[m], truth, rm03_score.max_side_of(c["cli"]))
             except rm03_score.ScoreError as e:
                 print(f"{name} {m}: {e}", file=sys.stderr)
                 bad += 1
@@ -166,11 +166,15 @@ def main():
         e = j["displacement"]["endpoint_error_px"] or {}
         d = j["displacement"]["direction_error_deg"] or {}
         sc = j["scale"]
-        return (f"{o['correct']:>4} {o['inaccurate']:>4} {o['measured_when_abstain']:>4} {o['abstained']:>4} {o['correct_abstention']:>4} {o['either_abstained']:>4} "
+        return (f"{o['correct']:>4} {o['inaccurate']:>4} {o['incomplete']:>4} {o['measured_when_abstain']:>4} {o['abstained']:>4} {o['correct_abstention']:>4} {o['either_abstained']:>4} "
                 f"{e.get('median', '-'):>7} {e.get('max', '-'):>7} {d.get('max', '-'):>6} {str(j['displacement']['coverage']):>6} "
-                f"{(sc['error'] or {}).get('max', '-'):>7} {sc['unknown']:>4} {str(sc['coverage']):>6} {j['false_motion']:>3}/{j['static_measured']:<3} {str(j['usable_coverage']):>6}")
+                f"{(sc['error'] or {}).get('max', '-'):>7} {sc['wrong']:>4} {sc['unknown']:>4} {str(sc['coverage']):>6} {j['false_motion']:>3}/{j['static_measured']:<3} {str(j['usable_coverage']):>6}")
 
-    head = "case                        meth   ok  bad  mwa  abs  cab  eab epe_med epe_max dir_mx dcover scl_max sunk scover  fm/st  cover"
+    # ok correct, bad inaccurate, inc incomplete (an applicable quantity left unknown), mwa measured
+    # where abstention was required, abs abstained where measurable, cab correct abstention, eab
+    # either abstained; dcover/scover the displacement and scale (or scale ratio) coverage; swr and
+    # sunk the scale (or ratio) values wrong and left unknown where applicable; cover usable coverage.
+    head = "case                        meth   ok  bad  inc  mwa  abs  cab  eab epe_med epe_max dir_mx dcover scl_max  swr sunk scover  fm/st  cover"
     for part in rm03_score.KINDS:
         print(f"\n{part.upper()}\n{head}")
         for name, e in results["cases"].items():
@@ -190,16 +194,23 @@ def main():
     summary = {}
     for m in methods:
         t = totals[m]
-        scored = sum(t[k].scored() for k in rm03_score.KINDS)
-        if scored == 0:
+        d = rm03_score.decision_inputs(t)
+        if d["scored"] == 0:
             print("nothing scored: no decision", file=sys.stderr)
             return 1
-        fails = sum(t[k].failures() for k in rm03_score.KINDS)
-        meas = t["global"].measurable + t["regions"].measurable
-        cov = (t["global"].correct_measurable + t["regions"].correct_measurable) / meas if meas else 0.0
         cpu = [x["cpu_ms_per_pair"] for e in results["cases"].values() for mm, x in e["methods"].items() if mm == m]
         rss = [x["max_rss_mib"] for e in results["cases"].values() for mm, x in e["methods"].items() if mm == m]
-        summary[m] = {"scored": scored, "failures": fails, "usable_coverage": round(cov, 4), "median_cpu_ms_per_pair": statistics.median(cpu), "max_rss_mib": max(rss)}
+        # Failures over every scored row and usable coverage over every measurable row, all four
+        # kinds together (bench/motion/rm03/README.md, "Scoring").
+        summary[m] = {**d, "median_cpu_ms_per_pair": statistics.median(cpu), "max_rss_mib": max(rss)}
+    print("\nCOVERAGE BY KIND AND QUANTITY (correct over measurable rows where applicable)")
+    for m in methods:
+        parts = []
+        for k in rm03_score.KINDS:
+            j = totals[m][k].json()
+            qs = " ".join(f"{n} {v['coverage']} ({v['wrong']} wrong, {v['unknown']} unknown)" for n, v in j["quantities"].items())
+            parts.append(f"{k}: rows {j['correct_measurable']}/{j['measurable']} = {j['usable_coverage']}; {qs}")
+        print(f"{m:<5} " + "\n      ".join(parts))
     print("\nDECISION INPUT", json.dumps(summary))
     if len(methods) == 2:
         try:

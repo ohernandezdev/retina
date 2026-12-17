@@ -393,6 +393,6 @@ Each run allows 8 targets and one reference. Working memory holds two picture py
 | 1 | The input does not exist, cannot be decoded or is an image sequence. |
 | 2 | Bad arguments. |
 
-`retina gen --scenario motion-rm03 --seed 1|2|3 --out DIR` writes the synthetic scenes into a new or empty directory. A file, a symbolic link or a non-empty directory is refused (exit status 2). The set is built in a hidden directory beside `DIR` and moved into place only when complete, so a failed run leaves nothing at `DIR`.
+`retina gen --scenario motion-rm03 --seed 1|2|3|4 --out DIR` writes the synthetic scenes into a new or empty directory. A file, a symbolic link or a non-empty directory is refused (exit status 2). The set is built in a hidden directory beside `DIR` and moved into place only when complete, so a failed run leaves nothing at `DIR`.
 
 The synthetic scenes, their exported truth, the tolerances and the tracker comparison are in [bench/motion/rm03](../bench/motion/rm03/README.md).

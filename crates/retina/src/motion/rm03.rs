@@ -1129,13 +1129,211 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Vec<Value>> {
     Ok(case.variants.iter().map(|(suffix, extra)| entry(format!("{}@{suffix}", case.name), extra)).collect())
 }
 
+/// A panel `frac` of the picture wide (or tall, `from` "bottom") sliding in from `from` and easing
+/// to rest over the first second, over the whole height (or width).
+fn easing_panel(id: &'static str, tex: Tex, w: f64, h: f64, frac: f64, from: &'static str) -> Sprite {
+    let (half, pos): ([f64; 2], F2) = match from {
+        "right" => {
+            let hw = frac * w / 2.0;
+            ([hw, h / 2.0], Box::new(move |t| [w + hw - 2.0 * hw * ease(t, 0.0, 1.0), h / 2.0]))
+        }
+        "left" => {
+            let hw = frac * w / 2.0;
+            ([hw, h / 2.0], Box::new(move |t| [-hw + 2.0 * hw * ease(t, 0.0, 1.0), h / 2.0]))
+        }
+        _ => {
+            let hh = frac * h / 2.0;
+            ([w / 2.0, hh], Box::new(move |t| [w / 2.0, h + hh - 2.0 * hh * ease(t, 0.0, 1.0)]))
+        }
+    };
+    Sprite { id, attach: Attach::Screen, tex, half, pos, scale: constant(1.0), z: 3, flicker: false, scene: 2, rot: constant(0.0) }
+}
+
+/// Regression controls (seed 4), frozen with the scoring definitions before the fixes for the
+/// review of 13caf3f were evaluated (bench/motion/rm03/README.md, "Regression controls"):
+/// dominant layers easing to rest beside still and growing buttons, small growing and pulsing
+/// targets with occlusion, a cut, rotation and a mixed box, and pan, scroll, zoom and slow-motion
+/// controls that must stay measured.
+pub fn controls() -> Vec<Case> {
+    let mut v = vec![];
+    let (lw, lh) = (320usize, 180usize);
+    let (wf, hf) = (lw as f64, lh as f64);
+    let per_s = |px_per_pair: f64| px_per_pair * FPS;
+    // Panels of 55 to 85 % of the width easing in from the right over a still narrow-band
+    // background, beside a still 32 px button.
+    let mut i = 0u64;
+    for (pct, frac) in [("55", 0.55), ("66", 0.66), ("6675", 0.6675), ("75", 0.75), ("85", 0.85)] {
+        i += 1;
+        let name: &'static str = Box::leak(format!("y-panel{pct}").into_boxed_str());
+        let mut c = base_case(name, lw, lh, 36, still_cam(lw, lh));
+        c.bg = Bg::Tex(band(500 + i, NARROW[0], NARROW[1]));
+        c.sprites.push(easing_panel("panel", band(600 + i, BROAD[0], BROAD[1]), wf, hf, frac, "right"));
+        c.sprites.push(sprite("button", Attach::Screen, band(700 + i, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([30.0, 140.0]), 1));
+        c.regions = vec![("r1", "button", "target")];
+        v.push(c);
+    }
+    // Other directions and textures: from the left (button on the right), from the bottom
+    // (75 % of the height, button at the top), and a broadband background under a narrow-band
+    // panel.
+    let mut c = base_case("y-panel75-left", lw, lh, 36, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(511, NARROW[0], NARROW[1]));
+    c.sprites.push(easing_panel("panel", band(611, BROAD[0], BROAD[1]), wf, hf, 0.75, "left"));
+    c.sprites.push(sprite("button", Attach::Screen, band(711, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([290.0, 40.0]), 1));
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    let mut c = base_case("y-panel75-up", lw, lh, 36, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(512, BROAD[0], BROAD[1]));
+    c.sprites.push(easing_panel("panel", band(612, NARROW[0], NARROW[1]), wf, hf, 0.75, "bottom"));
+    c.sprites.push(sprite("button", Attach::Screen, band(712, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([200.0, 20.0]), 1));
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    let mut c = base_case("y-panel75-broadbg", lw, lh, 36, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(513, BROAD[0], BROAD[1]));
+    c.sprites.push(easing_panel("panel", band(613, NARROW[0], NARROW[1]), wf, hf, 0.75, "right"));
+    c.sprites.push(sprite("button", Attach::Screen, band(713, BROAD[0], BROAD[1]), [16.0, 16.0], fixed([30.0, 140.0]), 1));
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    // A panel already covering 70 % that eases 9 px to the left (at most 0.45 px per pair), beside
+    // a still button: layers that differ by less than half a pixel.
+    let mut c = base_case("y-panel70-subpixel", lw, lh, 31, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(514, NARROW[0], NARROW[1]));
+    let hw = 0.7 * wf / 2.0 + 10.0;
+    c.sprites.push(Sprite {
+        id: "panel",
+        attach: Attach::Screen,
+        tex: band(614, BROAD[0], BROAD[1]),
+        half: [hw, hf / 2.0],
+        pos: Box::new(move |t| [wf - 0.7 * wf + hw - 9.0 * ease(t, 0.0, 1.0), hf / 2.0]),
+        scale: constant(1.0),
+        z: 3,
+        flicker: false,
+        scene: 2,
+        rot: constant(0.0),
+    });
+    c.sprites.push(sprite("button", Attach::Screen, band(714, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([30.0, 140.0]), 1));
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    // Genuinely scaling buttons beside a panel: 24 px growing to 1.25 beside a 66 % panel, and
+    // 20 px growing to 1.3 beside a 55 % panel.
+    for (name, frac, size, grow, seed) in [("y-panel66-grow24", 0.66, 24.0, 1.25f64, 15u64), ("y-panel55-grow20", 0.55, 20.0, 1.3, 16)] {
+        let mut c = base_case(name, lw, lh, 30, still_cam(lw, lh));
+        c.bg = Bg::Tex(band(500 + seed, NARROW[0], NARROW[1]));
+        c.sprites.push(easing_panel("panel", band(600 + seed, BROAD[0], BROAD[1]), wf, hf, frac, "right"));
+        let mut s = sprite("button", Attach::Screen, band(700 + seed, NARROW[0], NARROW[1]), [size / 2.0, size / 2.0], fixed([40.0, 120.0]), 1);
+        let k = grow.ln() / (29.0 / FPS);
+        s.scale = Box::new(move |t| (k * t).exp());
+        c.sprites.push(s);
+        c.regions = vec![("r1", "button", "target")];
+        v.push(c);
+    }
+    // Small targets that change size on a still background: a 20 px button growing to 1.3 over
+    // 29 pairs (still, and moving 3 px per pair), and pulses 1 -> 1.25 -> 1 at 16 to 32 px.
+    for (name, moving_px) in [("y-grow20", 0.0), ("y-grow20-moving", 3.0)] {
+        let mut c = base_case(name, lw, lh, 30, still_cam(lw, lh));
+        c.bg = Bg::Tex(band(520, NARROW[0], NARROW[1]));
+        let mut s = sprite("button", Attach::Screen, band(720, NARROW[0], NARROW[1]), [10.0, 10.0], moving([100.0, 90.0], [per_s(moving_px), 0.0]), 1);
+        let k = 1.3f64.ln() / (29.0 / FPS);
+        s.scale = Box::new(move |t| (k * t).exp());
+        c.sprites.push(s);
+        c.regions = vec![("r1", "button", "target")];
+        v.push(c);
+    }
+    for (j, size) in [16.0, 20.0, 22.0, 24.0, 32.0].into_iter().enumerate() {
+        let name: &'static str = Box::leak(format!("y-pulse{}", size as u32).into_boxed_str());
+        let mut c = base_case(name, lw, lh, 30, still_cam(lw, lh));
+        c.bg = Bg::Tex(band(521 + j as u64, NARROW[0], NARROW[1]));
+        let mut s = sprite("button", Attach::Screen, band(721 + j as u64, NARROW[0], NARROW[1]), [size / 2.0, size / 2.0], fixed([160.0, 90.0]), 1);
+        s.scale = Box::new(|t| 1.0 + 0.25 * (std::f64::consts::PI * t / (29.0 / FPS)).sin().max(0.0));
+        c.sprites.push(s);
+        c.regions = vec![("r1", "button", "target")];
+        v.push(c);
+    }
+    // The growing 20 px button with a true occlusion (a bar slides over it and away), a cut after
+    // which it is gone, a turn of 4 degrees per pair, and a box that holds as much background.
+    let grow20 = |seed: u64| {
+        let mut s = sprite("button", Attach::Screen, band(seed, NARROW[0], NARROW[1]), [10.0, 10.0], fixed([160.0, 90.0]), 1);
+        let k = 1.3f64.ln() / (29.0 / FPS);
+        s.scale = Box::new(move |t| (k * t).exp());
+        s
+    };
+    let mut c = base_case("y-grow20-occluded", lw, lh, 30, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(530, NARROW[0], NARROW[1]));
+    c.sprites.push(grow20(730));
+    c.sprites.push(Sprite {
+        id: "bar",
+        attach: Attach::Screen,
+        tex: band(630, BROAD[0], BROAD[1]),
+        half: [20.0, 60.0],
+        pos: Box::new(|t| [50.0 + 220.0 * ease(t, 0.1, 0.9), 90.0]),
+        scale: constant(1.0),
+        z: 4,
+        flicker: false,
+        scene: 2,
+        rot: constant(0.0),
+    });
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    let mut c = base_case("y-grow20-cut", lw, lh, 30, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(531, NARROW[0], NARROW[1]));
+    c.bg2 = Some(band(631, NARROW[0], NARROW[1]));
+    c.cut = Some(15);
+    let mut s = grow20(731);
+    s.scene = 0;
+    c.sprites.push(s);
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    let mut c = base_case("y-grow20-rotate", lw, lh, 30, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(532, NARROW[0], NARROW[1]));
+    let mut s = grow20(732);
+    s.rot = Box::new(|t| f64::to_radians(4.0) * FPS * t);
+    c.sprites.push(s);
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    let mut c = base_case("y-grow20-mixed", lw, lh, 30, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(533, NARROW[0], NARROW[1]));
+    c.sprites.push(grow20(733));
+    c.regions = vec![("r1", "button", "target")];
+    c.boxes = vec![("r1", [150.0, 80.0, 40.0, 20.0])];
+    v.push(c);
+    // Controls that must stay measured: a pan with a world card and a small untargeted foreground
+    // object of its own, a scroll of 6 px per pair under a header of 11 % of the height, a zoom
+    // of 1 % per pair about the centre, and a pan of 0.3 px per pair.
+    let mut c = base_case("y-pan-smallfg", lw, lh, 20, pan_cam(lw, lh, [per_s(5.0), per_s(1.0)]));
+    c.bg = Bg::Tex(band(540, NARROW[0], NARROW[1]));
+    c.sprites.push(sprite("card", Attach::World, band(640, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([-80.0, 20.0]), 1));
+    c.sprites.push(sprite("bug", Attach::Screen, band(740, BROAD[0], BROAD[1]), [8.0, 8.0], moving([200.0, 40.0], [per_s(-6.0), per_s(2.0)]), 2));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    let mut c = base_case("y-scroll-header", lw, lh, 20, pan_cam(lw, lh, [0.0, per_s(6.0)]));
+    c.bg = Bg::Tex(band(541, BROAD[0], BROAD[1]));
+    c.sprites.push(sprite("header", Attach::Screen, band(641, NARROW[0], NARROW[1]), [160.0, 10.0], fixed([160.0, 10.0]), 5));
+    c.sprites.push(sprite("card", Attach::World, band(741, NARROW[0], NARROW[1]), [40.0, 16.0], fixed([0.0, 30.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    let mut c = base_case("y-zoom", lw, lh, 20, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(542, BROAD[0], BROAD[1]));
+    c.cam.zoom = Box::new(|t| (0.01 * FPS * t).exp());
+    c.sprites.push(sprite("card", Attach::World, band(642, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([60.0, -30.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    let mut c = base_case("y-slow-pan", lw, lh, 20, pan_cam(lw, lh, [per_s(0.3), 0.0]));
+    c.bg = Bg::Tex(band(543, NARROW[0], NARROW[1]));
+    c.sprites.push(sprite("card", Attach::World, band(643, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([40.0, 10.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    v
+}
+
 /// The scenes of a seed: 1 is the development set; 2 is a held-out variant with every texture
 /// drawn again and the scenes running 15 % faster (the same layouts, other pictures and speeds);
-/// 3 is the expanded set ([`expanded`]).
+/// 3 is the expanded set ([`expanded`]); 4 the regression controls ([`controls`]).
 pub fn cases_for(seed: u64) -> Result<Vec<Case>> {
-    anyhow::ensure!((1..=3).contains(&seed), "the {SCENARIO} set has seeds 1 (development), 2 (held out) and 3 (expanded)");
+    anyhow::ensure!((1..=4).contains(&seed), "the {SCENARIO} set has seeds 1 (development), 2 (held out), 3 (expanded) and 4 (regression controls)");
     if seed == 3 {
         return Ok(expanded());
+    }
+    if seed == 4 {
+        return Ok(controls());
     }
     let mut v = cases();
     if seed == 2 {

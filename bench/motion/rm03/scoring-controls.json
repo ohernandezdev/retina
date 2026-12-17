@@ -1,0 +1,1682 @@
+{
+ "about": "Shared controls for the RM-03 scorers (scripts/rm03_score.py and crates/retina/tests/rm03_score). Each control scores reports[report] patched by report_patches against truths[truth] patched by truth_patches (JSON pointers) and must give exactly the outcome counts in expect (unlisted outcomes 0) and, where listed, exactly the quantity states (unlisted states 0). The expectations were written by hand from the definitions in bench/motion/rm03/README.md, not taken from either scorer.",
+ "truths": {
+  "base": {
+   "case": "ctl-base",
+   "size": [
+    320,
+    180
+   ],
+   "regions": [
+    {
+     "id": "r1",
+     "object": "a",
+     "role": "target"
+    },
+    {
+     "id": "r2",
+     "object": "b",
+     "role": "reference"
+    }
+   ],
+   "frames": [
+    {
+     "objects": {
+      "a": {
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      }
+     }
+    },
+    {
+     "objects": {
+      "a": {
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      }
+     }
+    },
+    {
+     "objects": {
+      "a": {
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      }
+     }
+    }
+   ],
+   "pairs": [
+    {
+     "pos": 0,
+     "global": {
+      "s": 1.0,
+      "t": [
+       0.0,
+       0.0
+      ]
+     },
+     "objects": {
+      "a": {
+       "s": 1.0,
+       "t": [
+        2.0,
+        0.0
+       ]
+      },
+      "b": {
+       "s": 1.0,
+       "t": [
+        0.0,
+        0.0
+       ]
+      }
+     },
+     "expect": {
+      "global": "measurable",
+      "r1": "measurable",
+      "r2": "measurable"
+     }
+    },
+    {
+     "pos": 1,
+     "global": {
+      "s": 1.0,
+      "t": [
+       0.0,
+       0.0
+      ]
+     },
+     "objects": {
+      "a": {
+       "s": 1.0,
+       "t": [
+        2.0,
+        0.0
+       ]
+      },
+      "b": {
+       "s": 1.0,
+       "t": [
+        0.0,
+        0.0
+       ]
+      }
+     },
+     "expect": {
+      "global": "measurable",
+      "r1": "measurable",
+      "r2": "measurable"
+     }
+    }
+   ]
+  },
+  "tiny": {
+   "case": "ctl-tiny",
+   "size": [
+    320,
+    180
+   ],
+   "regions": [
+    {
+     "id": "r1",
+     "object": "a",
+     "role": "target"
+    },
+    {
+     "id": "r2",
+     "object": "b",
+     "role": "reference"
+    }
+   ],
+   "frames": [
+    {
+     "objects": {
+      "a": {
+       "box": [
+        110,
+        90,
+        12,
+        12
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        210,
+        90,
+        12,
+        12
+       ],
+       "visible": 1.0
+      }
+     }
+    },
+    {
+     "objects": {
+      "a": {
+       "box": [
+        110,
+        90,
+        12,
+        12
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        210,
+        90,
+        12,
+        12
+       ],
+       "visible": 1.0
+      }
+     }
+    },
+    {
+     "objects": {
+      "a": {
+       "box": [
+        110,
+        90,
+        12,
+        12
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        210,
+        90,
+        12,
+        12
+       ],
+       "visible": 1.0
+      }
+     }
+    }
+   ],
+   "pairs": [
+    {
+     "pos": 0,
+     "global": {
+      "s": 1.0,
+      "t": [
+       0.0,
+       0.0
+      ]
+     },
+     "objects": {
+      "a": {
+       "s": 1.0,
+       "t": [
+        2.0,
+        0.0
+       ]
+      },
+      "b": {
+       "s": 1.0,
+       "t": [
+        0.0,
+        0.0
+       ]
+      }
+     },
+     "expect": {
+      "global": "measurable",
+      "r1": "measurable",
+      "r2": "measurable"
+     }
+    },
+    {
+     "pos": 1,
+     "global": {
+      "s": 1.0,
+      "t": [
+       0.0,
+       0.0
+      ]
+     },
+     "objects": {
+      "a": {
+       "s": 1.0,
+       "t": [
+        2.0,
+        0.0
+       ]
+      },
+      "b": {
+       "s": 1.0,
+       "t": [
+        0.0,
+        0.0
+       ]
+      }
+     },
+     "expect": {
+      "global": "measurable",
+      "r1": "measurable",
+      "r2": "measurable"
+     }
+    }
+   ]
+  },
+  "zoom": {
+   "case": "ctl-zoom",
+   "size": [
+    320,
+    180
+   ],
+   "regions": [
+    {
+     "id": "r1",
+     "object": "a",
+     "role": "target"
+    },
+    {
+     "id": "r2",
+     "object": "b",
+     "role": "reference"
+    }
+   ],
+   "frames": [
+    {
+     "objects": {
+      "a": {
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      }
+     }
+    },
+    {
+     "objects": {
+      "a": {
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      }
+     }
+    },
+    {
+     "objects": {
+      "a": {
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      },
+      "b": {
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "visible": 1.0
+      }
+     }
+    }
+   ],
+   "pairs": [
+    {
+     "pos": 0,
+     "global": {
+      "s": 1.02,
+      "t": [
+       -3.2,
+       -1.8
+      ]
+     },
+     "objects": {
+      "a": {
+       "s": 1.02,
+       "t": [
+        -3.2,
+        -1.8
+       ]
+      },
+      "b": {
+       "s": 1.02,
+       "t": [
+        -3.2,
+        -1.8
+       ]
+      }
+     },
+     "expect": {
+      "global": "measurable",
+      "r1": "measurable",
+      "r2": "measurable"
+     }
+    },
+    {
+     "pos": 1,
+     "global": {
+      "s": 1.02,
+      "t": [
+       -3.2,
+       -1.8
+      ]
+     },
+     "objects": {
+      "a": {
+       "s": 1.02,
+       "t": [
+        -3.2,
+        -1.8
+       ]
+      },
+      "b": {
+       "s": 1.02,
+       "t": [
+        -3.2,
+        -1.8
+       ]
+      }
+     },
+     "expect": {
+      "global": "measurable",
+      "r1": "measurable",
+      "r2": "measurable"
+     }
+    }
+   ]
+  }
+ },
+ "reports": {
+  "base": {
+   "pairs_total": 2,
+   "pairs_listed": 2,
+   "pairs": [
+    {
+     "pos": 0,
+     "next": 1,
+     "global": {
+      "status": "measured",
+      "reasons": [],
+      "scale": 1.0,
+      "translation_px": [
+       0.0,
+       0.0
+      ],
+      "confidence": 1.0
+     },
+     "regions": [
+      {
+       "id": "r1",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale": 1.0,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         2.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      },
+      {
+       "id": "r2",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        0.0,
+        0.0
+       ],
+       "scale": 1.0,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      }
+     ],
+     "differential": [
+      {
+       "target": "r1",
+       "reference": "r2",
+       "status": "shown",
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale_ratio": 1.0
+      }
+     ]
+    },
+    {
+     "pos": 1,
+     "next": 2,
+     "global": {
+      "status": "measured",
+      "reasons": [],
+      "scale": 1.0,
+      "translation_px": [
+       0.0,
+       0.0
+      ],
+      "confidence": 1.0
+     },
+     "regions": [
+      {
+       "id": "r1",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale": 1.0,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         2.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      },
+      {
+       "id": "r2",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        0.0,
+        0.0
+       ],
+       "scale": 1.0,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      }
+     ],
+     "differential": [
+      {
+       "target": "r1",
+       "reference": "r2",
+       "status": "shown",
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale_ratio": 1.0
+      }
+     ]
+    }
+   ]
+  },
+  "tiny": {
+   "pairs_total": 2,
+   "pairs_listed": 2,
+   "pairs": [
+    {
+     "pos": 0,
+     "next": 1,
+     "global": {
+      "status": "measured",
+      "reasons": [],
+      "scale": 1.0,
+      "translation_px": [
+       0.0,
+       0.0
+      ],
+      "confidence": 1.0
+     },
+     "regions": [
+      {
+       "id": "r1",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        110,
+        90,
+        12,
+        12
+       ],
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale": null,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         2.0,
+         0.0
+        ],
+        "scale_ratio": null
+       }
+      },
+      {
+       "id": "r2",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        210,
+        90,
+        12,
+        12
+       ],
+       "displacement_px": [
+        0.0,
+        0.0
+       ],
+       "scale": null,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": null
+       }
+      }
+     ],
+     "differential": [
+      {
+       "target": "r1",
+       "reference": "r2",
+       "status": "shown",
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale_ratio": null
+      }
+     ]
+    },
+    {
+     "pos": 1,
+     "next": 2,
+     "global": {
+      "status": "measured",
+      "reasons": [],
+      "scale": 1.0,
+      "translation_px": [
+       0.0,
+       0.0
+      ],
+      "confidence": 1.0
+     },
+     "regions": [
+      {
+       "id": "r1",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        110,
+        90,
+        12,
+        12
+       ],
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale": null,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         2.0,
+         0.0
+        ],
+        "scale_ratio": null
+       }
+      },
+      {
+       "id": "r2",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        210,
+        90,
+        12,
+        12
+       ],
+       "displacement_px": [
+        0.0,
+        0.0
+       ],
+       "scale": null,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": null
+       }
+      }
+     ],
+     "differential": [
+      {
+       "target": "r1",
+       "reference": "r2",
+       "status": "shown",
+       "displacement_px": [
+        2.0,
+        0.0
+       ],
+       "scale_ratio": null
+      }
+     ]
+    }
+   ]
+  },
+  "zoom": {
+   "pairs_total": 2,
+   "pairs_listed": 2,
+   "pairs": [
+    {
+     "pos": 0,
+     "next": 1,
+     "global": {
+      "status": "measured",
+      "reasons": [],
+      "scale": 1.02,
+      "translation_px": [
+       -3.2,
+       -1.8
+      ],
+      "confidence": 1.0
+     },
+     "regions": [
+      {
+       "id": "r1",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        -0.88,
+        0.12
+       ],
+       "scale": 1.02,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      },
+      {
+       "id": "r2",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        1.12,
+        0.12
+       ],
+       "scale": 1.02,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      }
+     ],
+     "differential": [
+      {
+       "target": "r1",
+       "reference": "r2",
+       "status": "shown",
+       "displacement_px": null,
+       "scale_ratio": 1.0
+      }
+     ]
+    },
+    {
+     "pos": 1,
+     "next": 2,
+     "global": {
+      "status": "measured",
+      "reasons": [],
+      "scale": 1.02,
+      "translation_px": [
+       -3.2,
+       -1.8
+      ],
+      "confidence": 1.0
+     },
+     "regions": [
+      {
+       "id": "r1",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        100,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        -0.88,
+        0.12
+       ],
+       "scale": 1.02,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      },
+      {
+       "id": "r2",
+       "status": "measured",
+       "reasons": [],
+       "box": [
+        200,
+        80,
+        32,
+        32
+       ],
+       "displacement_px": [
+        1.12,
+        0.12
+       ],
+       "scale": 1.02,
+       "appearance_match": 1.0,
+       "confidence": 1.0,
+       "residual": {
+        "status": "measured",
+        "displacement_px": [
+         0.0,
+         0.0
+        ],
+        "scale_ratio": 1.0
+       }
+      }
+     ],
+     "differential": [
+      {
+       "target": "r1",
+       "reference": "r2",
+       "status": "shown",
+       "displacement_px": null,
+       "scale_ratio": 1.0
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "controls": [
+  {
+   "name": "exact",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "regions.scale": {
+     "correct": 4
+    },
+    "residual.scale_ratio": {
+     "correct": 4
+    },
+    "differential.displacement": {
+     "correct": 2
+    }
+   }
+  },
+  {
+   "name": "applicable region scale left null",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/scale",
+     null
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 3,
+     "incomplete": 1
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "regions.scale": {
+     "correct": 3,
+     "unknown": 1
+    }
+   }
+  },
+  {
+   "name": "applicable region scale wrong",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/scale",
+     1.05
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 3,
+     "inaccurate": 1
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "regions.scale": {
+     "correct": 3,
+     "wrong": 1
+    }
+   }
+  },
+  {
+   "name": "global scale left null",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/1/global/scale",
+     null
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 1,
+     "incomplete": 1
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "global.scale": {
+     "correct": 1,
+     "unknown": 1
+    }
+   }
+  },
+  {
+   "name": "residual ratio wrong",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/residual/scale_ratio",
+     5.0
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 3,
+     "inaccurate": 1
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "residual.scale_ratio": {
+     "correct": 3,
+     "wrong": 1
+    }
+   }
+  },
+  {
+   "name": "residual ratio just outside 0.012",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/1/residual/scale_ratio",
+     1.013
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 3,
+     "inaccurate": 1
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "residual ratio left null",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/residual/scale_ratio",
+     null
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 3,
+     "incomplete": 1
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "residual.scale_ratio": {
+     "correct": 3,
+     "unknown": 1
+    }
+   }
+  },
+  {
+   "name": "residual displacement wrong",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/1/regions/0/residual/displacement_px",
+     [
+      0.0,
+      0.0
+     ]
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 3,
+     "inaccurate": 1
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "residual.displacement": {
+     "correct": 3,
+     "wrong": 1
+    }
+   }
+  },
+  {
+   "name": "differential ratio wrong",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/differential/0/scale_ratio",
+     1.2
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 1,
+     "inaccurate": 1
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "scale-only differential in a zoom-free pair",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/differential/0/displacement_px",
+     null
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 1,
+     "incomplete": 1
+    }
+   },
+   "quantities": {
+    "differential.displacement": {
+     "correct": 1,
+     "unknown": 1
+    },
+    "differential.scale_ratio": {
+     "correct": 2
+    }
+   }
+  },
+  {
+   "name": "differential displacement wrong",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/1/differential/0/displacement_px",
+     [
+      5.0,
+      0.0
+     ]
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 1,
+     "inaccurate": 1
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "honest abstention",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/status",
+     "unknown"
+    ],
+    [
+     "/pairs/0/regions/0/residual",
+     {
+      "status": "unknown",
+      "why": [
+       "region unknown"
+      ]
+     }
+    ],
+    [
+     "/pairs/0/differential/0",
+     {
+      "target": "r1",
+      "reference": "r2",
+      "status": "not_justified",
+      "why": [
+       "target not measured"
+      ]
+     }
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 3,
+     "abstained": 1
+    },
+    "residual": {
+     "correct": 3,
+     "abstained": 1
+    },
+    "differential": {
+     "correct": 1,
+     "abstained": 1
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "measured where abstention was required",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [
+    [
+     "/pairs/0/expect/r1",
+     "abstain"
+    ]
+   ],
+   "report_patches": [],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 3,
+     "measured_when_abstain": 1
+    },
+    "residual": {
+     "correct": 3,
+     "measured_when_abstain": 1
+    },
+    "differential": {
+     "correct": 1,
+     "measured_when_abstain": 1
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "tiny boxes, scales left null",
+   "truth": "tiny",
+   "report": "tiny",
+   "truth_patches": [],
+   "report_patches": [],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "regions.scale": {
+     "inapplicable": 4
+    },
+    "residual.scale_ratio": {
+     "inapplicable": 4
+    },
+    "differential.scale_ratio": {
+     "inapplicable": 2
+    },
+    "differential.displacement": {
+     "correct": 2
+    }
+   }
+  },
+  {
+   "name": "tiny box, a wrong scale given",
+   "truth": "tiny",
+   "report": "tiny",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/scale",
+     1.05
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 3,
+     "inaccurate": 1
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "regions.scale": {
+     "wrong": 1,
+     "inapplicable": 3
+    }
+   }
+  },
+  {
+   "name": "tiny box, a right scale given",
+   "truth": "tiny",
+   "report": "tiny",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/scale",
+     1.0
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "regions.scale": {
+     "correct": 1,
+     "inapplicable": 3
+    }
+   }
+  },
+  {
+   "name": "zoom, scale-only differential",
+   "truth": "zoom",
+   "report": "zoom",
+   "truth_patches": [],
+   "report_patches": [],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "differential.displacement": {
+     "inapplicable": 2
+    },
+    "differential.scale_ratio": {
+     "correct": 2
+    }
+   }
+  },
+  {
+   "name": "zoom, a right displacement given anyway",
+   "truth": "zoom",
+   "report": "zoom",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/differential/0/displacement_px",
+     [
+      -2.0,
+      0.0
+     ]
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "differential.displacement": {
+     "correct": 1,
+     "inapplicable": 1
+    }
+   }
+  },
+  {
+   "name": "zoom, a wrong displacement given",
+   "truth": "zoom",
+   "report": "zoom",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/differential/0/displacement_px",
+     [
+      0.0,
+      0.0
+     ]
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 1,
+     "inaccurate": 1
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "zoom, region scale left null",
+   "truth": "zoom",
+   "report": "zoom",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/1/regions/1/scale",
+     null
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 3,
+     "incomplete": 1
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "zoom, both residual ratios wrong",
+   "truth": "zoom",
+   "report": "zoom",
+   "truth_patches": [],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/residual/scale_ratio",
+     1.02
+    ],
+    [
+     "/pairs/0/regions/1/residual/scale_ratio",
+     0.98
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 2,
+     "inaccurate": 2
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {}
+  },
+  {
+   "name": "partly visible target, scale left null",
+   "truth": "base",
+   "report": "base",
+   "truth_patches": [
+    [
+     "/pairs/0/objects/a/visible_min",
+     0.5
+    ]
+   ],
+   "report_patches": [
+    [
+     "/pairs/0/regions/0/scale",
+     null
+    ]
+   ],
+   "expect": {
+    "global": {
+     "correct": 2
+    },
+    "regions": {
+     "correct": 4
+    },
+    "residual": {
+     "correct": 4
+    },
+    "differential": {
+     "correct": 2
+    }
+   },
+   "quantities": {
+    "regions.scale": {
+     "correct": 3,
+     "inapplicable": 1
+    }
+   }
+  }
+ ]
+}
