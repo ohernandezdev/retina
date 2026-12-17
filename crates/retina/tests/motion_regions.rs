@@ -890,6 +890,23 @@ fn regression_controls_meet_their_criteria() {
                     fails.push(format!("{method} {name}: {rg:?}"));
                 }
             }
+            // M1: the box of a small growing or pulsing target whose scale cannot be measured
+            // follows its size from its appearance (a tracking estimate, never reported as a
+            // scale): within 2 px of the true size on every measured pair (at 13caf3f the box kept
+            // its first size, 4 to 5.8 px off).
+            if ["y-grow20", "y-grow20-moving", "y-pulse16", "y-pulse20", "y-panel55-grow20"].contains(&name) {
+                let obj = truth["regions"][0]["object"].as_str().unwrap();
+                for p in pairs.iter().filter(|p| p["regions"][0]["status"] == "measured") {
+                    let tw = f(&truth["frames"][p["pos"].as_u64().unwrap() as usize]["objects"][obj]["box"][2]);
+                    let bw = f(&p["regions"][0]["box"][2]);
+                    if (tw - bw).abs() > 2.0 {
+                        fails.push(format!("{method} {name}@{}: box {bw} px, object {tw} px", p["pos"]));
+                    }
+                }
+                if !pairs.iter().any(|p| p["regions"][0]["box_scale"] == "appearance") {
+                    fails.push(format!("{method} {name}: the box never followed the appearance"));
+                }
+            }
             // 5. Pan, scroll, zoom and slow pan: measured on every measurable pair, no failure.
             if ["y-pan-smallfg", "y-scroll-header", "y-zoom", "y-slow-pan"].contains(&name) {
                 let failures: usize = sc.kinds().iter().map(|k| k.1.failures()).sum();

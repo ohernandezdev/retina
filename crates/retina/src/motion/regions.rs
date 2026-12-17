@@ -513,7 +513,7 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
         "residual": "a region's displacement minus the global motion predicted at its centre, and its scale over the global scale",
         "positions": "pos is the absolute presentation index (`retina inspect --frame`), pts the stored timestamp in the media's time base; never an engine frame id",
         "scale": "a scale is reported only with evidence: fitted (a scale explains the matches significantly better), unit_supported (the points spread enough and no scale does) or unconstrained (null: a box under about 24 px, or two layers); a null scale makes the residual and differential scale ratios null, and a segment's scale null",
-        "box_scale": "how a followed box was resized: by the region's measured scale, by the global scale as an explicit prior when the region's is unknown (global_prior, an assumption, never reported as the region's scale), or unchanged",
+        "box_scale": "how a followed box was resized: by the region's measured scale; by the global scale as an explicit prior when the region's is unknown (global_prior, an assumption, never reported as the region's scale); by matching the region's appearance at a few sizes when its scale is unknown and the picture does not measurably zoom (appearance, a tracking estimate, never reported as a scale); or unchanged",
         "confidence": "the share of matched points that follow the estimate, capped by their number: support, not accuracy. A wrong estimate can have confidence 1.0; status and reasons say when an estimate is not usable",
         "appearance_match": "the share of the region's reference windows (sampled when it was given) found in its box: occlusion, leaving the picture, turning, deformation or a change of appearance all lower it; it is not a measured visible area",
         "layers": "a second coherent motion holding 15 % or more of the global points makes the global motion ambiguous (competing_motion) whatever the dominant layer's support, and it stays so on the next pairs while both layers persist: pixels alone do not tell which layer is the background (a panel covering most of the picture, or a page scrolling under a header). Its estimate is then the dominant layer's, with no residual, segment or scale prior. A still or moving layer holding less than 15 % from the start is taken as foreground. Layers closer than 0.2 working pixels per pair are not told apart (a measured global motion can then mix them); a fitted scale that two translations explain better is two layers, never a zoom",
@@ -527,6 +527,7 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
         "reacquire_appearance": estimate::REACQUIRE, "differential_confidence": DIFF_CONFIDENCE, "differential_appearance": DIFF_VISIBLE,
         "differential_zoom_free": ZOOM_FREE, "measure_appearance_min": estimate::MEASURE_VISIBLE, "follow_min": estimate::FOLLOW_MIN, "layers_ratio": estimate::LAYERS_RATIO,
         "layers_min_gap_working_px": estimate::LAYERS_MIN_GAP, "layer_follow_working_px": estimate::LAYER_FOLLOW_PX, "layer_follow_rel": estimate::LAYER_FOLLOW_REL,
+        "appearance_size_step": estimate::APPEARANCE_STEP, "appearance_size_min_change": estimate::APPEARANCE_MIN_CHANGE,
         "search_bound_working_px": estimate::SEARCH_PX,
     });
     r["regions"] = Value::Array(
@@ -751,7 +752,7 @@ fn pair(
             let m = rm.unwrap();
             // The box keeps its centre's motion; its size follows the region's own scale, or the
             // global scale as an explicit prior when the region's is unknown.
-            let (k, how) = match (rscale, gscale.filter(|_| gmeasured.is_some())) {
+            let (k, mut how) = match (rscale, gscale.filter(|_| gmeasured.is_some())) {
                 (Some(s), _) => (s.0, "measured"),
                 (None, Some(s)) => (s.0, "global_prior"),
                 (None, None) => (1.0, "unchanged"),
@@ -759,6 +760,19 @@ fn pair(
             let d = disp(m, c);
             let (w, h) = (bx_media[2] * k, bx_media[3] * k);
             r.bx = sc.to_working([c[0] + d[0] - w / 2.0, c[1] + d[1] - h / 2.0, w, h]);
+            // Without a measured scale, and unless the picture measurably zooms (then the global
+            // scale is the better evidence of the region's size), the size follows the region's
+            // appearance on the next picture (a growing or pulsing button), as a tracking estimate
+            // only: never reported as a scale, residual ratio or segment scale.
+            let zooms = how == "global_prior" && g.scale == estimate::ScaleState::Fitted && (k - 1.0).abs() > 1e-3;
+            if rscale.is_none() && !zooms {
+                if let Some(f) = r.reference.as_ref().and_then(|rf| rf.appearance_size(b, &r.bx)) {
+                    let cb = r.bx.centre();
+                    let (hw, hh) = (r.bx.w() * f / 2.0, r.bx.h() * f / 2.0);
+                    r.bx = WBox { x0: cb[0] - hw, y0: cb[1] - hh, x1: cb[0] + hw, y1: cb[1] + hh };
+                    how = "appearance";
+                }
+            }
             r.box_source = if e.status == "measured" { "followed" } else { "followed_estimate" };
             r.box_scale = how;
             r.lost = false;

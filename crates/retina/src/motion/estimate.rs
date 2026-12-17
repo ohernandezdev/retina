@@ -132,6 +132,11 @@ pub const LAYERS_MIN_GAP: f64 = 0.2;
 pub const MEASURE_VISIBLE: f64 = 0.75;
 /// A region's estimate needs at least this share of its visible windows to follow it.
 pub const FOLLOW_MIN: f64 = 0.3;
+/// When a region's scale cannot be measured, its box's size follows its appearance
+/// ([`Reference::appearance_size`]): probed APPEARANCE_STEP either side, changed by at least
+/// APPEARANCE_MIN_CHANGE. A tracking estimate, never reported as a scale.
+pub const APPEARANCE_STEP: f64 = 0.03;
+pub const APPEARANCE_MIN_CHANGE: f64 = 0.01;
 
 /// A luma plane, values in full-range 0-255.
 #[derive(Clone, Debug)]
@@ -1314,6 +1319,48 @@ impl Reference {
     /// Where each reference window is now (box `b`), whether it is in the picture, and whether
     /// its appearance is there (correlation with the window scaled to the box's size).
     fn locate(&self, f: &Frame, b: &WBox) -> Vec<([f32; 2], bool, bool)> {
+        self.correlate(f, b).into_iter().map(|(p, c)| (p, c.is_some(), c.is_some_and(|c| c >= VIS_NCC))).collect()
+    }
+
+    /// How well the region's appearance matches box `b` on `f`: the mean correlation of the
+    /// reference windows inside the picture, or None when none is.
+    pub fn appearance(&self, f: &Frame, b: &WBox) -> Option<f64> {
+        let c: Vec<f32> = self.correlate(f, b).into_iter().filter_map(|x| x.1).collect();
+        (!c.is_empty()).then(|| c.iter().map(|&x| x as f64).sum::<f64>() / c.len() as f64)
+    }
+
+    /// A tracking estimate of the region's size on `f`, never a measured scale: the factor by
+    /// which box `b` (about its centre) best matches the region's appearance. The mean correlation
+    /// is taken at 1 and 1 +- APPEARANCE_STEP; a parabola through the three gives the peak (at most
+    /// two steps away), kept when it is at least APPEARANCE_MIN_CHANGE from 1 and matches at
+    /// least as well as 1. None otherwise (no peak, or the size is already right).
+    pub fn appearance_size(&self, f: &Frame, b: &WBox) -> Option<f64> {
+        let at = |k: f64| {
+            let c = b.centre();
+            let (w, h) = (b.w() * k / 2.0, b.h() * k / 2.0);
+            self.appearance(f, &WBox { x0: c[0] - w, y0: c[1] - h, x1: c[0] + w, y1: c[1] + h })
+        };
+        let d = APPEARANCE_STEP;
+        let (lo, mid, hi) = (at(1.0 - d)?, at(1.0)?, at(1.0 + d)?);
+        let curv = lo - 2.0 * mid + hi;
+        let k = if curv < 0.0 {
+            1.0 + (d * (lo - hi) / (2.0 * curv)).clamp(-2.0 * d, 2.0 * d)
+        } else if lo.max(hi) > mid {
+            // No peak between the three: the better side, as far as two steps.
+            if hi > lo {
+                1.0 + 2.0 * d
+            } else {
+                1.0 - 2.0 * d
+            }
+        } else {
+            return None;
+        };
+        ((k - 1.0).abs() >= APPEARANCE_MIN_CHANGE && at(k)? >= mid).then_some(k)
+    }
+
+    /// Each reference window's position in box `b`, and its correlation with `f` there when the
+    /// window is inside the picture.
+    fn correlate(&self, f: &Frame, b: &WBox) -> Vec<([f32; 2], Option<f32>)> {
         let k = b.w() / self.size[0];
         let ri = self.r as i32;
         self.windows
@@ -1323,7 +1370,7 @@ impl Reference {
                 let rr = (self.r as f64 * k).ceil() as usize;
                 let inside = f.levels[0].holds(p[0], p[1], rr.max(1));
                 if !inside {
-                    return (p, false, false);
+                    return (p, None);
                 }
                 let mut v = [0f32; WIN];
                 let mut n = 0;
@@ -1344,7 +1391,7 @@ impl Reference {
                 let rm = vals.iter().sum::<f32>() / n as f32;
                 let rsd = (vals.iter().map(|s| (s - rm) * (s - rm)).sum::<f32>() / n as f32).sqrt();
                 let refw = Win { v: rv, n, mean: rm, sd: rsd };
-                (p, true, ncc(&refw, &now) >= VIS_NCC)
+                (p, Some(ncc(&refw, &now)))
             })
             .collect()
     }
@@ -1567,6 +1614,25 @@ mod tests {
         // A region keeps its dominance rule: a 75 / 25 split is measured.
         let pts = grid(&|p| if p[0] < 80.0 { p } else { [p[0] - 8.0, p[1]] });
         assert_eq!(judge(&tracks(&pts), pts.len(), pts.len(), MIN_REGION_POINTS, false, 3).status, "measured");
+    }
+
+    #[test]
+    fn appearance_sets_the_size_of_a_box_without_a_scale() {
+        // A 20 px patch grown by 8 % about its centre: the reference taken at the first size
+        // matches best beyond 1.04 (two steps at most), and no change is found when it did not grow.
+        let (w, h) = (80, 60);
+        let a = Frame::new(picture(w, h, noise));
+        let grown = Frame::new(picture(w, h, |x, y| noise(40.0 + (x - 40.0) / 1.08, 30.0 + (y - 30.0) / 1.08)));
+        let b = WBox { x0: 29.5, y0: 19.5, x1: 49.5, y1: 39.5 };
+        let rf = Reference::new(&a, &b);
+        assert!(rf.textured() >= MIN_REGION_POINTS);
+        assert_eq!(rf.appearance_size(&a, &b), None);
+        let k = rf.appearance_size(&grown, &b).unwrap();
+        assert!((1.04..=1.06).contains(&k), "{k}");
+        // Shrunk by 4 %: found too.
+        let shrunk = Frame::new(picture(w, h, |x, y| noise(40.0 + (x - 40.0) / 0.96, 30.0 + (y - 30.0) / 0.96)));
+        let k = rf.appearance_size(&shrunk, &b).unwrap();
+        assert!((0.95..=0.975).contains(&k), "{k}");
     }
 
     #[test]
