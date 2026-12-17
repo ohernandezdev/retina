@@ -115,7 +115,8 @@ samples equal byte for byte, alpha and bit depth included), exact recurrences (a
 returns; with --repeat-search-window <frames>), near-identical changes (proven unequal, motion
 score <= 0.10) and possible stutter (the heuristic behind repeat_frames). Each has
 [first,end) frame ranges, uncapped totals and the first 20 events; --repeat-events <file>
-writes every event as NDJSON. Pairs it cannot settle are counted as unknown. It decodes on
+writes every event as NDJSON when the command succeeds (a file it reads or writes is
+refused, exit 2). Pairs it cannot settle are counted as unknown. It decodes on
 the CPU. The other keys, verdicts and exit status are unchanged. docs/repeat-details.md.
 
 Exit status: 0 PASS or WARN, 3 FAIL, 1 the check could not run, 2 bad arguments.
@@ -216,7 +217,8 @@ samples equal byte for byte, alpha and bit depth included), exact recurrences (a
 returns; with --repeat-search-window <frames>), near-identical changes (proven unequal, motion
 score <= 0.10) and possible stutter (the heuristic behind repeats). Each has
 [first,end) frame ranges, uncapped totals and the first 20 events; --repeat-events <file>
-writes every event as NDJSON. Pairs it cannot settle are counted as unknown. It reads from the first frame to 12 frames past the window (the heuristic's
+writes every event as NDJSON when the command succeeds (a file it reads or writes is
+refused, exit 2). Pairs it cannot settle are counted as unknown. It reads from the first frame to 12 frames past the window (the heuristic's
 context) and reports the window's pairs, including the one into its first frame; it decodes on
 the CPU. The other keys, verdicts and exit status are unchanged. docs/repeat-details.md.
 
@@ -272,9 +274,9 @@ the render rows' own value (frame work) when present. Reports with minus without
 with the median, min and max over the pairs.
 
 status: measured; mismatch (the runs differ by more than the recording: mode, clock, build,
-viewport, animations, run count, render unit, or both durations and frame counts beyond
-20 %); insufficient_evidence
-(an invalid session, no render_frame channel, fewer than 31 render rows); not_applicable (a
+viewport, animations, run count, render unit, target_rate, or both durations and frame
+counts beyond 20 %); insufficient_evidence (an invalid session, no target_rate, no
+render_frame channel, fewer than 31 render rows); not_applicable (a
 fixed simulation step measures no realtime overhead).
 
 Examples:
@@ -284,21 +286,30 @@ Examples:
 const MOTION_CADENCE_HELP: &str = "Reads a session (or a video on its own) like `motion validate`, decodes its video once,
 and reports, apart:
   observations  the stored timestamps in their own ticks: spacing, whether one constant rate
-                explains them within the tick quantization, the expected frame period and
-                where it comes from (a declared step, render telemetry, the container), timing
-                gaps counted against it (an interval the quantization can explain is only a
-                possible gap), and holds (exact copies of the decoded samples) and pauses
+                explains them within the tick quantization, the expected frame period of the
+                recording and where it comes from (a declared step, the capture rows, a whole
+                multiple of the render rows that the media's median interval confirms, the
+                container), the render cadence apart (a recorder may keep one frame in k),
+                timing gaps counted against the recording's period (an interval the
+                quantization can explain is only a possible gap), and holds (exact copies of
+                the decoded samples) and pauses
   repeat_details  exact copies, near-identical changes and the stutter heuristic, as in
                 `qa --repeat-details`
   alignment     engine time on the media from the manifest's anchors only: none, an offset
-                (one anchor; never a drift), or a fit with drift bounds, residuals and the
-                time quantization; contradictory anchors are named or refused
+                (one moment, the intersection of its anchors; never a drift), or a fit with
+                drift bounds, residuals and the time quantization; contradictory anchors are
+                named or refused; the manifest's order never matters
   clock_quality drift and loss of sync (drift moving the clocks 40 ms apart, or a jump)
   capture_coverage  the engine's span on the media: uncovered head and tail, missing time
+                (null, with the covered fraction, when no period lets gaps be counted)
   attribution   for each hold and timing gap: what the intent, render and capture telemetry
                 say, and a cause only when they agree (intentional_hold, app_stall,
-                recorder_gap), else unknown. A video alone is always unknown. A fixed
-                simulation step never establishes a realtime stall.
+                recorder_gap), else unknown. An intended hold explains repeated pictures,
+                never missing timestamps. A stop over part of an event is unknown. A video
+                alone is always unknown. A fixed simulation step never establishes a
+                realtime stall.
+--repeat-events FILE: refused (exit 2) when it names the manifest, the trace, the video or an
+image sequence's file, by any name; written only when the command succeeds.
 Telemetry roles (manifest telemetry[].role): render_frame (one row per frame the application
 rendered), capture_frame (one row per frame the recorder captured), intent_motion (value 1:
 motion intended from this row on, 0: a hold). Without intent rows, animation runs stand in.

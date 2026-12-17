@@ -172,7 +172,7 @@ pub fn reserve(name: &str) -> Result<()> {
 }
 
 /// The open descriptor a name stands for (`-`, `pipe:3`, `/dev/stdout`, `/dev/fd/3`).
-fn descriptor(path: &str) -> Option<i32> {
+pub(crate) fn descriptor(path: &str) -> Option<i32> {
     match path {
         "-" | "pipe:" | "/dev/stdout" => Some(1),
         "/dev/stderr" => Some(2),
@@ -220,7 +220,7 @@ pub fn open_direct(path: &str) -> Result<Box<dyn Write + Send>> {
 }
 
 /// The file a name leads to: a symlink keeps its place and the file it names is replaced.
-fn followed(path: &Path) -> PathBuf {
+pub(crate) fn followed(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
     for _ in 0..40 {
         match std::fs::read_link(&p) {

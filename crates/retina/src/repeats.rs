@@ -358,6 +358,8 @@ pub struct Collector {
     io_error: Option<String>,
     /// Test hook: a fingerprint that collides on purpose.
     pub collide: bool,
+    /// Every exact adjacent run, when kept (cap, runs).
+    exact_runs: Option<(usize, Vec<(usize, usize)>)>,
 }
 
 impl Collector {
@@ -383,12 +385,14 @@ impl Collector {
             representation: None,
             io_error: None,
             collide: false,
+            exact_runs: None,
         }
     }
 
-    /// Lists up to `n` events per kind (instead of [`LISTED`]).
-    pub fn set_listing(&mut self, n: usize) {
-        self.o.listed = n;
+    /// Also keeps every exact adjacent run (up to `cap`) for [`Collector::finish_with_runs`];
+    /// the report's listing stays at its limit.
+    pub fn keep_exact_runs(&mut self, cap: usize) {
+        self.exact_runs = Some((cap, vec![]));
     }
 
     /// Whether fingerprints are needed on the decoder's threads.
@@ -446,6 +450,13 @@ impl Collector {
             _ => (&mut self.unknown, "unknown_pair"),
         };
         let r = k.record(r, self.o.listed);
+        if which == 0 {
+            if let Some((cap, v)) = self.exact_runs.as_mut() {
+                if v.len() < *cap {
+                    v.push((r.start, r.end));
+                }
+            }
+        }
         self.emit(name, &r);
     }
 
@@ -552,11 +563,7 @@ impl Collector {
             self.missing(expected.max(1), id + 1);
             self.flush_stutter(true);
             self.seg_base = id;
-            if let Some(r) = &mut self.recur {
-                r.index.clear();
-                r.cache_used = 0;
-                r.restarts += 1;
-            }
+            // The recurrence index restarts in `recurrence` (the pair is unknown), once.
         } else if id > 0 {
             self.pair(id, pair, score);
         }
@@ -653,7 +660,17 @@ impl Collector {
 
     /// The pass ended at `decoded_end` (exclusive): frames after it up to `context_end` were not
     /// decoded (lost), and `context_end` below the file's end means the context stopped there.
-    pub fn finish(mut self, context_end: usize) -> Result<Value> {
+    /// [`Collector::finish`], with the exact runs kept by [`Collector::keep_exact_runs`].
+    pub fn finish_with_runs(self, context_end: usize) -> Result<(Value, Vec<(usize, usize)>)> {
+        let (v, runs) = self.finish_inner(context_end)?;
+        Ok((v, runs.map(|r| r.1).unwrap_or_default()))
+    }
+
+    pub fn finish(self, context_end: usize) -> Result<Value> {
+        Ok(self.finish_inner(context_end)?.0)
+    }
+
+    fn finish_inner(mut self, context_end: usize) -> Result<(Value, Option<(usize, Vec<(usize, usize)>)>)> {
         let expected = self.last.map_or(0, |l| l + 1);
         let lost = expected < context_end;
         if lost {
@@ -667,9 +684,10 @@ impl Collector {
             anyhow::bail!("cannot write the repeat events: {e}");
         }
         if let Some(w) = self.o.events.as_mut() {
-            w.flush()?;
+            w.flush().map_err(|e| anyhow::anyhow!("cannot write the repeat events: {e}"))?;
         }
-        Ok(self.report(context_end))
+        let v = self.report(context_end);
+        Ok((v, self.exact_runs.take()))
     }
 
     fn kind_json(&self, k: &Kind, near: bool) -> Value {
@@ -776,26 +794,107 @@ pub struct Request {
     pub events: Option<std::path::PathBuf>,
 }
 
-impl Request {
-    /// Checks the settings (before anything is read).
-    pub fn check(&self, input: &std::path::Path) -> Result<()> {
-        if let Some(w) = self.search_window {
-            anyhow::ensure!((1..=MAX_SEARCH_WINDOW).contains(&w), "--repeat-search-window must be 1 to {MAX_SEARCH_WINDOW} frames");
+/// What a command reads and writes besides the event file: the event file must be none of them.
+#[derive(Default)]
+pub struct Claims<'a> {
+    /// Files the command reads (the video, a manifest, a trace).
+    pub inputs: Vec<std::path::PathBuf>,
+    /// Files the command writes (they may not exist yet).
+    pub outputs: Vec<std::path::PathBuf>,
+    /// Directories the command writes into or cleans: nothing inside them.
+    pub dirs: Vec<std::path::PathBuf>,
+    /// Any other name the command reads (an image sequence's files), by its normalized path.
+    pub other: Option<&'a dyn Fn(&std::path::Path) -> bool>,
+}
+
+/// An absolute name for `p` with symbolic links followed, whether or not it exists yet.
+pub fn normalize(p: &std::path::Path) -> std::path::PathBuf {
+    let f = crate::ff::stage::followed(p);
+    if let Ok(c) = f.canonicalize() {
+        return c;
+    }
+    let abs = if f.is_absolute() { f } else { std::env::current_dir().unwrap_or_default().join(f) };
+    match (abs.parent(), abs.file_name()) {
+        (Some(d), Some(n)) => d.canonicalize().map(|d| d.join(n)).unwrap_or(abs),
+        _ => abs,
+    }
+}
+
+/// An event file being written: it replaces the destination only when the command succeeds.
+pub struct Pending(Option<crate::ff::stage::Staged>);
+
+impl Pending {
+    /// Publish the events (after the command's own work and the final flush succeeded).
+    pub fn commit(self) -> Result<()> {
+        match self.0 {
+            Some(s) => s.commit(true),
+            None => Ok(()),
         }
-        if let Some(e) = &self.events {
-            crate::edit::check_output(e, &[input])?;
+    }
+}
+
+impl Request {
+    /// Checks the settings before anything is read or written: the window, and that the event
+    /// file is a writable name that is none of the command's inputs or other outputs (by
+    /// identity, so a hard link, a symbolic link or another spelling is the same file). A
+    /// collision is a usage error (exit status 2).
+    pub fn check(&self, claims: &Claims) -> Result<()> {
+        let usage = |m: String| -> anyhow::Error { crate::motion::validate::UsageError(m).into() };
+        if let Some(w) = self.search_window {
+            if !(1..=MAX_SEARCH_WINDOW).contains(&w) {
+                return Err(usage(format!("--repeat-search-window must be 1 to {MAX_SEARCH_WINDOW} frames")));
+            }
+        }
+        let Some(e) = &self.events else { return Ok(()) };
+        let name = e.to_string_lossy();
+        let same = crate::ff::stage::same_file;
+        if name.is_empty()
+            || crate::ff::stage::descriptor(&name).is_some()
+            || same(e, std::path::Path::new("/dev/stdout"))
+            || same(e, std::path::Path::new("/dev/stderr"))
+        {
+            return Err(usage(format!("--repeat-events {name}: give a file; standard output and error carry the report")));
+        }
+        if std::fs::metadata(e).is_ok_and(|m| m.is_dir()) {
+            return Err(usage(format!("--repeat-events {name} is a directory")));
+        }
+        let n = normalize(e);
+        for i in &claims.inputs {
+            if same(e, i) || normalize(i) == n {
+                return Err(usage(format!("--repeat-events {name} is an input of this command ({}): write the events to another file", i.display())));
+            }
+        }
+        for o in &claims.outputs {
+            if same(e, o) || normalize(o) == n {
+                return Err(usage(format!("--repeat-events {name} is another output of this command ({}): write the events to another file", o.display())));
+            }
+        }
+        for d in &claims.dirs {
+            let nd = normalize(d);
+            let inside = n.starts_with(&nd) || std::fs::read_dir(d).is_ok_and(|rd| rd.take(100_000).flatten().any(|x| same(e, &x.path())));
+            if inside {
+                return Err(usage(format!("--repeat-events {name} is inside {}, which this command writes: write the events elsewhere", d.display())));
+            }
+        }
+        if claims.other.is_some_and(|f| f(&n)) {
+            return Err(usage(format!("--repeat-events {name} is one of the files this command reads: write the events to another file")));
         }
         Ok(())
     }
 
-    /// A collector for the later ids `report` of `src`.
-    pub fn collector(&self, src: &crate::backend::VideoSource, report: (usize, usize), scope: &'static str) -> Result<Collector> {
+    /// A collector for the later ids `report` of `src`, and the event file being written (it
+    /// replaces its destination only on [`Pending::commit`]; dropped, it is removed).
+    pub fn collector(&self, src: &crate::backend::VideoSource, report: (usize, usize), scope: &'static str) -> Result<(Collector, Pending)> {
         let n = src.frames();
-        let events: Option<Box<dyn Write + Send>> = match &self.events {
-            Some(p) => Some(Box::new(std::io::BufWriter::new(std::fs::File::create(p).map_err(|e| anyhow::anyhow!("cannot write {}: {e}", p.display()))?))),
-            None => None,
+        let (events, pending): (Option<Box<dyn Write + Send>>, Pending) = match &self.events {
+            Some(p) => {
+                let st = crate::ff::stage::whole(&p.to_string_lossy(), false)?;
+                let f = std::fs::OpenOptions::new().write(true).open(st.path()).map_err(|e| anyhow::anyhow!("cannot write {}: {e}", p.display()))?;
+                (Some(Box::new(std::io::BufWriter::new(f))), Pending(Some(st)))
+            }
+            None => (None, Pending(None)),
         };
-        Ok(Collector::new(Opts {
+        let col = Collector::new(Opts {
             report,
             frames: n,
             search_window: self.search_window,
@@ -805,7 +904,8 @@ impl Request {
             scope,
             times: (0..=n).map(|i| crate::fast::time_of(src, i)).collect(),
             listed: LISTED,
-        }))
+        });
+        Ok((col, pending))
     }
 }
 
@@ -979,6 +1079,17 @@ mod tests {
         assert_eq!(r["unknown_pairs"]["runs"][0]["reason"], json!("missing_frame"));
         assert_eq!(r["adjacent_coverage"]["eligible_pairs"], json!(5));
         assert_eq!(r["adjacent_coverage"]["unknown_pairs"], json!(3));
+    }
+
+    /// One stretch of missing frames restarts the recurrence search once.
+    #[test]
+    fn a_gap_restarts_the_search_once() {
+        let mut c = collector(6, Some(8));
+        for i in [0usize, 1, 2, 4, 5] {
+            c.push(i, 5.0, exact(&[i as u8; 8]));
+        }
+        let r = c.finish(6).unwrap();
+        assert_eq!(r["exact_recurrences"]["restarts"], json!(1));
     }
 
     #[test]

@@ -47,7 +47,15 @@ Unless a case says otherwise, a live session has these properties:
 | `mkv-default-duration`, `-rounded` | 30 fps WebM with DefaultDuration 33 333 333 ns, or 33 000 000 ns (rounded to the tick). | No gap |
 | `long-hold` | A 5 s intended hold. | `intentional_hold`, one pause |
 | `long-gap` | 3 s (90 frames) missing from the media. | One gap of 90 frames, `recorder_gap` |
+| `gap-during-hold`, `-no-capture` | `recorder-gap` with intent hold over the gap; the twin has no capture rows. | `recorder_gap`: an intended hold explains repeated pictures, never missing timestamps |
+| `render60-media30`, `-no-capture` | A 60 Hz application recorded at 30 fps, with and without capture rows. | No gap, no attribution, coverage at least 0.99; the render period is 1/2 of the media's |
+| `render120-media30-no-capture`, `render144-media48-no-capture`, `render60-media24-no-capture` | Other render and recording rates (ratios 4, 3 and 2.5). | No gap, no attribution |
+| `render60-media30-drop`, `-no-capture` | The 60/30 case with one media frame dropped (capture row missing, or no capture rows). | One gap of exactly one frame, `recorder_gap` |
+| `vfr-anchored` | `true-vfr` with two anchors and intent rows only. | Coverage `partial`: missing time and covered fraction unknown, not zero |
+| `stall-first-half`, `stall-second-half` | Render rows missing for only half of the hold. | `unknown`, never `app_stall` for the whole hold |
+| `anchors-same-moment` | Three anchors at one engine time, ±1 ms and ±50 ms. | `offset_only`: −100 s inside ±1.5 ms, all three anchors listed |
 | `overhead-*` | 240 render rows at 60 Hz with frame work of 4 ms (without recording) and 6 ms (with recording), deterministic jitter. One run has another build and one has five rows. | `measured` (+2.0 ms frame work), `mismatch`, `insufficient_evidence` |
+| `overhead-target-30`, `overhead-no-target` | A recorded run aimed at 30 fps, and one that declares no `target_rate`. | `mismatch` against the 60 fps run; `insufficient_evidence` |
 
 ## A paired local experiment
 
@@ -64,13 +72,13 @@ retina motion overhead --json \
 retina motion cadence runs/with-1 --json
 ```
 
-In the recorded runs the encoder runs on the render loop's own thread. The difference in frame interval therefore measures the cost of recording on the same machine and in the same run order. Results depend on the machine and its load. They are not published here.
+Each run declares its target rate (`target_rate`), and runs aimed at different rates are a `mismatch`. In the recorded runs the encoder runs on the render loop's own thread. The difference in frame interval therefore measures the cost of recording on the same machine and in the same run order. Results depend on the machine and its load. They are not published here.
 
 ## Limitations
 
 - The sessions are small synthetic scenes. They check the timing model, the alignment and the attribution rules, not a detector on real footage.
 - Telemetry roles are a development-preview addition to `motion/0.1`. Real applications must write render, capture and intent rows for a cause to be attributed.
 - Attribution needs at least two consistent anchors. One anchor only gives an offset, and the error away from it is unbounded.
-- Gaps are counted against an expected period from a declared step, render telemetry or the container, on a grid of that period. Recorders whose frames do not sit on a grid produce off-grid intervals, which are counted by rounding.
+- Gaps are counted against an expected period from a declared step, capture telemetry, a whole multiple of the render period that the media's median interval confirms, or the container, on a grid of that period. Without one, missing time inside the media is reported as unknown. Recorders whose frames do not sit on a grid produce off-grid intervals, which are counted by rounding.
 - `motion overhead` compares the medians of matched runs in order. It does not model scheduling noise, and its range is only the spread over the pairs given.
 - Image sequences are timed by their file numbers. Their pictures are not compared in this version.

@@ -154,6 +154,8 @@ struct Prep {
     stutters: Vec<(u32, u32)>,
     /// `repeat_details`, when asked for.
     repeat_details: Option<Value>,
+    /// The event file of `--repeat-events`, published when the whole command succeeded.
+    repeat_events: Option<crate::repeats::Pending>,
     discontinuities: Vec<crate::continuity::Change>,
     /// Last displayed frame for endpoint questions.
     final_state: Option<u32>,
@@ -1264,6 +1266,7 @@ fn prepare(src: &VideoSource, scan: &Scan, tracked: Option<&TrackerOutput>, o: &
         tail_changed: tail_changed(&scan.watch),
         stutters: scan.repeats.iter().map(|r| (r.f_start, r.frames)).collect(),
         repeat_details: None,
+        repeat_events: None,
         discontinuities: vec![],
         content,
         notes,
@@ -2329,9 +2332,12 @@ fn full_prep(src: &mut VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static s
     // The audio is decoded and measured while the video is scanned.
     let (w, h) = fast::scan_size(src);
     let mut continuity = crate::continuity::Detector::new(w, h);
-    let mut col = match &o.repeat {
-        Some(r) => Some(r.collector(src, (0, src.frames()), "full")?),
-        None => None,
+    let (mut col, events) = match &o.repeat {
+        Some(r) => {
+            let (c, e) = r.collector(src, (0, src.frames()), "full")?;
+            (Some(c), Some(e))
+        }
+        None => (None, None),
     };
     let (scan, audio) = rayon::join(
         || fast::scan_frames_tapped(src, &o.tuning, Some(&mut continuity), col.as_mut()),
@@ -2379,6 +2385,7 @@ fn full_prep(src: &mut VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static s
     let mut prep = prepare(src, &scan, tracked.as_ref(), o, content, notes)?;
     prep.discontinuities = continuity.finish();
     prep.repeat_details = repeat_details;
+    prep.repeat_events = events;
     prep.end = end;
     Ok((prep, selector, audio))
 }
@@ -2410,7 +2417,13 @@ fn build(o: &AnalyzeOpts, out_dir: impl FnOnce() -> Result<PathBuf>) -> Result<B
         if keys {
             bail!("--repeat-details reads every frame: add --scan full (this video would be read at its key frames)");
         }
-        r.check(&o.video)?;
+        // Before anything is written: the WAV, the output directory (cleaned and filled).
+        r.check(&crate::repeats::Claims {
+            inputs: vec![o.video.clone()],
+            outputs: o.extract_wav.iter().cloned().collect(),
+            dirs: vec![o.out.clone()],
+            other: None,
+        })?;
     }
     let (mut prep, selector, audio) = if keys { keys_prep(&src, o)? } else { full_prep(&mut src, o)? };
     let src = src;
@@ -2628,6 +2641,7 @@ fn keys_prep(src: &VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static str, 
         transcripts: vec![],
         stutters: vec![],
         repeat_details: None,
+        repeat_events: None,
         discontinuities: vec![],
         final_state: None,
         tail_changed: false,
@@ -2754,7 +2768,8 @@ fn cadence_stops_at_missing_or_multi_frame_repeats() {
 fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
     let t0 = Instant::now();
     let b = build(o, || absolute(&o.out))?;
-    let (src, prep, plan, mut m, out_abs) = (b.src, b.prep, b.plan, b.manifest, b.out_abs);
+    let (src, mut prep, plan, mut m, out_abs) = (b.src, b.prep, b.plan, b.manifest, b.out_abs);
+    let events = prep.repeat_events.take();
     start_clean(&out_abs, "manifest.json");
     // Added after the plan is fitted: the opt-in evidence never changes what is selected.
     if let Some(d) = &prep.repeat_details {
@@ -2796,6 +2811,9 @@ fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
     m["elapsed_ms"] = json!(t0.elapsed().as_millis() as u64);
     write_index(&out_abs, "manifest.json", &m)?;
     if !compact {
+        if let Some(e) = events {
+            e.commit()?;
+        }
         return Ok(m);
     }
     let mut b = brief(&m);
@@ -2814,6 +2832,9 @@ fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
         || m["coverage"]["recommended"]["gaps_total"].as_u64().unwrap_or(0) > 0
     {
         b["omissions"] = json!(true);
+    }
+    if let Some(e) = events {
+        e.commit()?;
     }
     Ok(b)
 }

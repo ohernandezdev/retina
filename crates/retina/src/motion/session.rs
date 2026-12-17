@@ -123,6 +123,8 @@ pub struct Manifest {
     pub sources: Vec<&'static str>,
     pub units: Vec<String>,
     pub capture_permission: Option<String>,
+    /// The frame rate the application aimed at, `num/den` frames per second (RM-02).
+    pub target_rate: Option<(u64, u64)>,
     pub echo: Map<String, Value>,
 }
 
@@ -148,6 +150,7 @@ impl Manifest {
             sources: vec![],
             units: vec![],
             capture_permission: None,
+            target_rate: None,
             echo: Map::new(),
         }
     }
@@ -158,7 +161,7 @@ impl Manifest {
     }
 }
 
-const KNOWN: [&str; 24] = [
+const KNOWN: [&str; 25] = [
     "schema",
     "mode",
     "media",
@@ -183,6 +186,7 @@ const KNOWN: [&str; 24] = [
     "capture",
     "description",
     "notes",
+    "target_rate",
 ];
 
 fn type_name(v: &Value) -> &'static str {
@@ -427,6 +431,15 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
             echo.insert("seed".into(), v.clone());
         } else {
             issues.error("field_invalid", "seed must be an integer or a string", &at("seed"));
+        }
+    }
+    if let Some(v) = o.get("target_rate") {
+        match (v.get("num").and_then(|n| pos_int(n, u32::MAX as u64)), v.get("den").and_then(|d| pos_int(d, u32::MAX as u64))) {
+            (Some(n), Some(d)) if v.as_object().is_some_and(|x| x.len() == 2) => {
+                m.target_rate = Some((n, d));
+                echo.insert("target_rate".into(), json!({"num": n, "den": d, "fps": super::r9(n as f64 / d as f64)}));
+            }
+            _ => issues.error("field_invalid", "target_rate is {\"num\": frames, \"den\": seconds}, positive integers", &at("target_rate")),
         }
     }
     // Free-form metadata, echoed without its labels (removed above).

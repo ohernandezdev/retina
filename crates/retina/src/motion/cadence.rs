@@ -21,7 +21,12 @@ use super::align::{self, Alignment, Anchor, Fit};
 use super::session::{ClockKind, Manifest, Mode};
 use super::trace::Trace;
 use super::validate::{self, Loaded};
-use super::{r9, SCHEMA};
+use super::SCHEMA;
+
+/// Seconds rounded to the nanosecond, never -0.
+fn r9(x: f64) -> f64 {
+    super::r9(x) + 0.0
+}
 use anyhow::Result;
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -274,10 +279,15 @@ fn channel_over(times: &[f64], c: &Cadence, outer: (f64, f64), core: Option<(f64
     if times.is_empty() || outer.0 < times[0] - p || outer.1 > times[times.len() - 1] + p {
         return Ev::Unknown("outside the rows' span");
     }
-    // Interrupted: one long interval spans at least half of the event's certain core.
+    // Interrupted: one long interval spans the event's whole certain core, but for one period
+    // of the channel at each edge (a row lands at most one period from where it would be).
     if let Some((a, b)) = core {
-        if c.long.iter().any(|&(k, _)| times[k + 1].min(b) - times[k].max(a) >= 0.5 * (b - a)) {
+        let (ia, ib) = if b - a > 2.0 * p { (a + p, b - p) } else { ((a + b) / 2.0, (a + b) / 2.0) };
+        if c.long.iter().any(|&(k, _)| times[k] <= ia && times[k + 1] >= ib) {
             return Ev::Interrupted;
+        }
+        if c.long.iter().any(|&(k, _)| times[k + 1] > a && times[k] < b) {
+            return Ev::Unknown("interrupted for part of the event only");
         }
     }
     // The longest interval that overlaps the event.
@@ -396,7 +406,24 @@ fn engine_range(fit: &Fit, m: f64) -> (f64, f64) {
 /// Reads a session and reports its timing and recording quality. Returns (report, valid).
 pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
     let l = validate::load(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false }, true)?;
-    let Loaded { report: vr, valid, manifest: m, video, media_path, sequence, trace: tr, bare } = l;
+    let Loaded { report: vr, valid, manifest: m, video, media_path, sequence, trace: tr, bare, manifest_path, trace_path, sequence_files } = l;
+    // The event file is checked against everything the session reads before anything is
+    // written: the manifest, the trace, the video (or the --media override) and an image
+    // sequence's files.
+    let req = crate::repeats::Request { search_window: o.search_window, events: o.events.clone() };
+    if !o.timing_only {
+        let seq = |n: &std::path::Path| {
+            sequence_files.as_ref().is_some_and(|(dir, p)| {
+                n.parent() == Some(crate::repeats::normalize(dir).as_path()) && n.file_name().and_then(|f| f.to_str()).is_some_and(|f| p.number(f).is_some())
+            })
+        };
+        let inputs: Vec<PathBuf> = [manifest_path.clone(), trace_path.clone(), media_path.clone(), o.media.clone(), Some(o.input.clone())]
+            .into_iter()
+            .flatten()
+            .filter(|p| p.is_file())
+            .collect();
+        req.check(&crate::repeats::Claims { inputs, outputs: vec![], dirs: vec![], other: Some(&seq) })?;
+    }
     let live = matches!(m.mode, Mode::RealtimeDevice | Mode::Imported) && matches!(m.clock, ClockKind::Monotonic | ClockKind::Wall);
     let mut notes: Vec<String> = vec![];
 
@@ -458,25 +485,60 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
     if let (Some(st), Mode::FixedOffscreen) = (m.step_s(), m.mode) {
         nominals.push(Nominal { source: "manifest_step", period_s: st, bound_s: 0.0, independent: true, note: "declared: one engine step per frame".into() });
     }
-    if let (Some(r), Some(c)) = (&render, &render_c) {
-        if let Some(p) = c.period {
-            // On the media clock: the engine period times the aligned rate, when the drift is
-            // material (a tenth of a percent); below that the engine period is used as it is.
-            let rate = fit.map_or(1.0, |f| f.b).clamp(0.0, f64::MAX);
-            let rate = if (rate - 1.0).abs() > 1e-3 { rate } else { 1.0 };
-            let iv: Vec<f64> = r.times.windows(2).map(|w| w[1] - w[0]).filter(|d| *d < c.factor * p).collect();
-            let spread = iv.iter().map(|d| (d - p).abs()).fold(0.0, f64::max);
+    // On the media clock: an engine period times the aligned rate, when the drift is material
+    // (a tenth of a percent); below that the engine period is used as it is.
+    let rate = fit.map_or(1.0, |f| f.b).clamp(0.0, f64::MAX);
+    let rate = if (rate - 1.0).abs() > 1e-3 { rate } else { 1.0 };
+    let telemetry_period = |s: &Series, c: &Cadence| -> Option<(f64, f64)> {
+        let p = c.period?;
+        let iv: Vec<f64> = s.times.windows(2).map(|w| w[1] - w[0]).filter(|d| *d < c.factor * p).collect();
+        let spread = iv.iter().map(|d| (d - p).abs()).fold(0.0, f64::max);
+        Some((p * rate, (spread * rate).min(p / 4.0)))
+    };
+    // The capture rows describe the recording's own cadence.
+    if let (Some(s), Some(c)) = (&capture, &capture_c) {
+        if let Some((p, b)) = telemetry_period(s, c) {
             nominals.push(Nominal {
-                source: "render_telemetry",
-                period_s: p * rate,
-                bound_s: (spread * rate).min(p / 4.0),
+                source: "capture_telemetry",
+                period_s: p,
+                bound_s: b,
                 independent: true,
                 note: format!(
-                    "median interval of {} render_frame rows{}",
-                    r.times.len(),
+                    "median interval of {} capture_frame rows{}",
+                    s.times.len(),
                     if rate != 1.0 { ", at the aligned rate" } else { ", on the engine clock" }
                 ),
             });
+        }
+    }
+    // The render rows describe the application, not the recording: a recorder may keep every
+    // second frame of a 60 Hz application. They give the media's period only as a whole multiple
+    // that the media's own median interval confirms.
+    let mut render_cadence = Value::Null;
+    if let (Some(s), Some(c), Some(md)) = (&render, &render_c, &media) {
+        if let Some((p, b)) = telemetry_period(s, c) {
+            let mut iv: Vec<i64> = md.pts.windows(2).map(|w| w[1] - w[0]).filter(|&d| d > 0).collect();
+            iv.sort_unstable();
+            let med = iv.get(iv.len() / 2).map(|&d| d as f64 * md.tick_s);
+            let k = med.map(|m| (m / p).round()).filter(|&k| k >= 1.0);
+            let matched = med.zip(k).filter(|&(m, k)| (m - k * p).abs() <= 2.0 * md.q * md.tick_s + k * b + 1e-6 * m);
+            render_cadence = json!({
+                "period_s": r9(p), "rate_fps": r9(1.0 / p), "rows": s.times.len(),
+                "media_median_interval_s": med.map(r9),
+                "media_per_render": med.map(|m| r9(m / p)),
+                "whole_multiple": matched.map(|(_, k)| k as u64),
+                "subsampled": matched.is_some_and(|(_, k)| k >= 2.0),
+                "note": "the recording may keep one frame in k of the application's; the render period is never the media's period on its own",
+            });
+            if let Some((_, k)) = matched {
+                nominals.push(Nominal {
+                    source: "render_telemetry_multiple",
+                    period_s: k * p,
+                    bound_s: k * b,
+                    independent: true,
+                    note: format!("{k} render periods ({} render_frame rows), matching the media's median interval", s.times.len()),
+                });
+            }
         }
     }
     if let Some(md) = &media {
@@ -528,24 +590,27 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
     };
 
     // ---- pixels ----
-    let repeat: Value;
+    let mut repeat: Value;
     let mut holds: Vec<(usize, usize)> = vec![];
     let mut holds_total = 0u64;
+    let mut events: Option<crate::repeats::Pending> = None;
     if o.timing_only {
         repeat = json!({"status": "not_measured", "why": "--timing-only"});
     } else if let (Some(p), Some(v)) = (&media_path, &video) {
-        match pixel_evidence(p, v.frames.len(), o) {
-            Ok(d) => {
+        // A decoding limit makes the pixel evidence unknown; an output failure fails the command.
+        match pixel_evidence(p, v.frames.len(), &req)? {
+            Pixels::Measured(d, runs, e) => {
                 holds_total = d["exact_adjacent"]["runs_total"].as_u64().unwrap_or(0);
-                holds = d["exact_adjacent"]["runs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|r| Some((r["frame_range"][0].as_u64()? as usize, r["frame_range"][1].as_u64()? as usize)))
-                    .collect();
+                holds = runs;
                 repeat = d;
+                events = Some(e);
             }
-            Err(e) => repeat = json!({"status": "unknown", "why": format!("the video could not be decoded: {e:#}")}),
+            Pixels::Unknown(why) => {
+                repeat = json!({"status": "unknown", "why": why});
+                if o.events.is_some() {
+                    repeat["events_written"] = json!(false);
+                }
+            }
         }
     } else if sequence.is_some() {
         repeat = json!({"status": "unknown", "why": "image sequences are read by their file numbers only; their pictures are not compared in this version"});
@@ -600,6 +665,7 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
                     "duplicate_timestamps": dup,
                     "off_grid": off_grid,
                 },
+                "render_cadence": render_cadence,
                 "constant_rate": match fit_range_s {
                     Some((lo, hi)) => json!({"status": "consistent", "period_s": [r9(lo), r9(hi)], "rate_fps": [json!(r9(1.0 / hi)), if lo > 0.0 { json!(r9(1.0 / lo)) } else { Value::Null }], "standard_rates_admitted": rates}),
                     None if md.pts.len() < 3 => json!({"status": "too_few_frames"}),
@@ -731,16 +797,16 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
     // ---- clock quality ----
     let span_s = media.as_ref().map(|md| md.abs_s(md.end.unwrap_or(*md.pts.last().unwrap())) - md.abs_s(md.pts[0]));
     let sync = match (&al, span_s) {
-        (Alignment::Fitted { fit, rejected }, Some(span)) => {
+        (Alignment::Fitted { fit, rejected, omitted }, Some(span)) => {
             let lo = if fit.b_lo <= 1.0 && fit.b_hi >= 1.0 { 0.0 } else { (fit.b_lo - 1.0).abs().min((fit.b_hi - 1.0).abs()) * span };
             let hi = (fit.b_lo - 1.0).abs().max((fit.b_hi - 1.0).abs()) * span;
             let worst = fit.residuals().iter().map(|r| r.1.abs()).fold(0.0, f64::max);
             json!({
-                "status": if !rejected.is_empty() || lo > SYNC_S { "detected" } else if hi <= SYNC_S { "none_detected" } else { "possible" },
+                "status": if !rejected.is_empty() || !omitted.inconsistent.is_empty() || lo > SYNC_S { "detected" } else if hi <= SYNC_S { "none_detected" } else { "possible" },
                 "threshold_s": SYNC_S,
                 "drift_over_media_s": [r9(lo), r9(hi)],
                 "max_abs_residual_s": r9(worst),
-                "why": if !rejected.is_empty() { "an anchor lies beyond its bound from the others: the clocks jumped apart there" } else { "the drift bounds over the media's span" },
+                "why": if !rejected.is_empty() || !omitted.inconsistent.is_empty() { "an anchor lies beyond its bound from the others: the clocks jumped apart there" } else { "the drift bounds over the media's span" },
             })
         }
         (Alignment::Contradictory { reason, .. }, _) => json!({"status": "detected", "threshold_s": SYNC_S, "why": reason}),
@@ -802,22 +868,35 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
         "errors": vr["errors"],
         "warnings": vr["warnings"],
     });
+    if let Some(e) = events {
+        e.commit()?;
+    }
     Ok((report, valid))
 }
 
-fn pixel_evidence(path: &std::path::Path, frames: usize, o: &Opts) -> Result<Value> {
-    let req = crate::repeats::Request { search_window: o.search_window, events: o.events.clone() };
-    req.check(path)?;
-    let mut v = crate::media::decode::Video::open(path)?;
-    anyhow::ensure!(v.frames() == frames, "the decoder sees {} frames and the timestamps {frames}", v.frames());
+/// The pixel evidence of a video, or why there is none.
+enum Pixels {
+    /// The shared repeat details, every exact run (up to [`MAX_HOLDS`]), the pending event file.
+    Measured(Value, Vec<(usize, usize)>, crate::repeats::Pending),
+    Unknown(String),
+}
+
+fn pixel_evidence(path: &std::path::Path, frames: usize, req: &crate::repeats::Request) -> Result<Pixels> {
+    let mut v = match crate::media::decode::Video::open(path) {
+        Ok(v) => v,
+        Err(e) => return Ok(Pixels::Unknown(format!("the video could not be opened for decoding: {e:#}"))),
+    };
+    if v.frames() != frames {
+        return Ok(Pixels::Unknown(format!("the decoder sees {} frames and the timestamps {frames}", v.frames())));
+    }
     crate::repeats::prepare(&mut v);
     let (src, _) = crate::video::source_of(&v, path);
-    let mut col = req.collector(&src, (0, src.frames()), "full")?;
-    col.set_listing(MAX_HOLDS);
+    let (mut col, pending) = req.collector(&src, (0, src.frames()), "full")?;
+    col.keep_exact_runs(MAX_HOLDS);
     let (w, h) = crate::fast::scan_size(&src);
     let hash = col.wants_hash();
     let mut prev: Option<crate::media::frame::Yuv> = None;
-    crate::video::decode_yuv_tapped(
+    let decoded = crate::video::decode_yuv_tapped(
         &v,
         w,
         h,
@@ -829,8 +908,14 @@ fn pixel_evidence(path: &std::path::Path, frames: usize, o: &Opts) -> Result<Val
             col.push(k, s, native);
             prev = Some(y);
         },
-    )?;
-    col.finish(src.frames())
+    );
+    // Writing the events can fail here (exit status 1), whatever the decoding did.
+    let (d, runs) = col.finish_with_runs(src.frames())?;
+    match decoded {
+        Ok(_) => Ok(Pixels::Measured(d, runs, pending)),
+        // The pending event file is dropped (removed): the destination keeps what it had.
+        Err(e) => Ok(Pixels::Unknown(format!("the video could not be decoded: {e:#}"))),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -893,30 +978,52 @@ fn attribute(
         ev["alignment_note"] = json!("the alignment bound is wider than the event: the event has no certain core");
     }
     // A timing gap is itself evidence that the media lacks frames there.
-    let capture_missing = cp == Ev::Interrupted || (kind == "timing_gap" && cp != Ev::Continuous);
-    let (cause, why): (&'static str, String) = match (it, rd) {
-        (Intent::Hold, _) => ("intentional_hold", "the intent rows say hold over the whole event".into()),
-        (Intent::Motion, Ev::Interrupted) if m.mode == Mode::FixedOffscreen => {
-            ("unknown", "render rows stop on a simulation clock: a fixed step cannot establish a realtime stall".into())
+    let fixed = m.mode == Mode::FixedOffscreen;
+    let (cause, why): (&'static str, String) = if kind == "timing_gap" {
+        // Missing timestamps: an intended hold cannot explain them; the channels decide.
+        match (rd, cp, it) {
+            (Ev::Continuous, Ev::Interrupted, _) => ("recorder_gap", "the application kept rendering while the recorder's capture rows stopped".into()),
+            (Ev::Continuous, Ev::Unknown(_), _) => {
+                ("recorder_gap", "the application kept rendering while the media has no frame for this interval (counted at the media's own period)".into())
+            }
+            (Ev::Continuous, Ev::Continuous, _) => {
+                ("unknown", "the capture rows continue but the media has no frame here: the recorder's rows and the media disagree".into())
+            }
+            (Ev::Interrupted, _, _) if fixed => ("unknown", "render rows stop on a simulation clock: a fixed step cannot establish a realtime stall".into()),
+            (Ev::Interrupted, _, Intent::Motion) if live => ("app_stall", "motion was intended and the application stopped rendering across the gap".into()),
+            (Ev::Interrupted, _, Intent::Hold) => {
+                ("unknown", "the application stopped rendering during an intended hold; an intended hold does not explain missing timestamps".into())
+            }
+            (Ev::Interrupted, _, Intent::Motion) => ("unknown", "render rows stop, but the clock is not a live clock".into()),
+            (Ev::Interrupted, _, Intent::Unknown(w)) => ("unknown", format!("render rows stop and the intent is unknown ({w})")),
+            (Ev::Interrupted, _, Intent::Mixed) => ("unknown", "render rows stop and the intent changes during the gap".into()),
+            (Ev::Unknown(w), _, _) => ("unknown", format!("render evidence unknown ({w})")),
         }
-        (Intent::Motion, Ev::Interrupted) if live => ("app_stall", "motion was intended and the application stopped rendering across the event".into()),
-        (Intent::Motion, Ev::Interrupted) => ("unknown", "render rows stop, but the clock is not a live clock".into()),
-        (_, Ev::Continuous) if capture_missing => (
-            "recorder_gap",
-            if cp == Ev::Interrupted {
-                "the application kept rendering while the recorder's capture rows stopped".into()
-            } else {
-                "the application kept rendering while the media has no frame for this interval".into()
-            },
-        ),
-        (_, Ev::Continuous) if kind == "hold" => (
-            "unknown",
-            "the application kept rendering and the picture repeats; without a capture gap, unchanged content and recorder copies cannot be told apart".into(),
-        ),
-        (Intent::Unknown(w), _) => ("unknown", format!("intent unknown ({w})")),
-        (Intent::Mixed, _) => ("unknown", "intent changes during the event".into()),
-        (_, Ev::Unknown(w)) => ("unknown", format!("render evidence unknown ({w})")),
-        _ => ("unknown", "the evidence does not agree on a cause".into()),
+    } else {
+        // Repeated pictures.
+        match (it, rd, cp) {
+            (Intent::Hold, _, Ev::Interrupted) => {
+                ("unknown", "a hold was intended, but the recorder's capture rows also stop: the repeated pictures may be recorder copies".into())
+            }
+            (Intent::Hold, _, _) => ("intentional_hold", "the intent rows say hold over the whole event".into()),
+            (Intent::Motion, Ev::Interrupted, _) if fixed => {
+                ("unknown", "render rows stop on a simulation clock: a fixed step cannot establish a realtime stall".into())
+            }
+            (Intent::Motion, Ev::Interrupted, Ev::Interrupted) => ("unknown", "both the render rows and the capture rows stop across the hold".into()),
+            (Intent::Motion, Ev::Interrupted, _) if live => ("app_stall", "motion was intended and the application stopped rendering across the hold".into()),
+            (Intent::Motion, Ev::Interrupted, _) => ("unknown", "render rows stop, but the clock is not a live clock".into()),
+            (Intent::Motion | Intent::Unknown(_) | Intent::Mixed, Ev::Continuous, Ev::Interrupted) => {
+                ("recorder_gap", "the application kept rendering while the recorder's capture rows stopped: the recorder repeated its last frame".into())
+            }
+            (_, Ev::Continuous, _) => (
+                "unknown",
+                "the application kept rendering and the picture repeats; without a capture gap, unchanged content and recorder copies cannot be told apart"
+                    .into(),
+            ),
+            (Intent::Unknown(w), _, _) => ("unknown", format!("intent unknown ({w})")),
+            (Intent::Mixed, _, _) => ("unknown", "intent changes during the event".into()),
+            (_, Ev::Unknown(w), _) => ("unknown", format!("render evidence unknown ({w})")),
+        }
     };
     (cause, why, ev)
 }
@@ -927,12 +1034,16 @@ fn coverage_json(media: Option<&Media>, engine: Option<(f64, f64)>, fit: Option<
     };
     let m0 = md.abs_s(md.pts[0]);
     let m1 = md.abs_s(md.end.unwrap_or(*md.pts.last().unwrap()));
-    let missing_s = |frames: u64| frames as f64 * expected.map_or(0.0, |e| e.period_s);
-    let inner_lo: f64 = gaps.iter().filter(|g| g.status == "gap").map(|g| missing_s(g.missing.0)).sum();
-    let inner_hi: f64 = gaps.iter().map(|g| missing_s(g.missing.1)).sum();
+    // Without an expected period, missing frames cannot be counted: the time they would take
+    // is unknown, and so is the covered fraction.
+    let inner: Option<(f64, f64)> = expected.map(|e| {
+        let lo: f64 = gaps.iter().filter(|g| g.status == "gap").map(|g| g.missing.0 as f64 * e.period_s).sum();
+        let hi: f64 = gaps.iter().map(|g| g.missing.1 as f64 * e.period_s).sum();
+        (lo, hi)
+    });
     let mut v = json!({
         "media_s": [r9(m0), r9(m1)],
-        "missing_inside_media_s": [r9(inner_lo), r9(inner_hi)],
+        "missing_inside_media_s": inner.map(|(lo, hi)| json!([r9(lo), r9(hi)])),
         "engine_s": engine.map(|(a, b)| json!([r9(a), r9(b)])),
     });
     match (engine, fit) {
@@ -943,14 +1054,22 @@ fn coverage_json(media: Option<&Media>, engine: Option<(f64, f64)>, fit: Option<
             let head = ((m0 - a_hi).max(0.0), (m0 - a_lo).max(0.0));
             let tail = ((b_lo - m1).max(0.0), (b_hi - m1).max(0.0));
             let span = (b_lo - a_hi, b_hi - a_lo);
-            let covered_lo = (span.0 - head.1 - tail.1 - inner_hi).max(0.0);
-            let covered_hi = (span.1 - head.0 - tail.0 - inner_lo).max(0.0);
-            v["status"] = json!("measured");
             let (s0, s1) = f.span();
             v["extrapolated"] = json!(e0 < s0 || e1 > s1);
             v["engine_on_media_s"] = json!([[r9(a_lo), r9(a_hi)], [r9(b_lo), r9(b_hi)]]);
             v["uncovered_head_s"] = json!([r9(head.0), r9(head.1)]);
             v["uncovered_tail_s"] = json!([r9(tail.0), r9(tail.1)]);
+            let Some((inner_lo, inner_hi)) = inner else {
+                v["status"] = json!("partial");
+                v["covered_fraction"] = Value::Null;
+                v["why"] = json!(
+                    "no expected period: frames missing inside the media cannot be counted, so the covered fraction is unknown; the head and tail are measured"
+                );
+                return v;
+            };
+            let covered_lo = (span.0 - head.1 - tail.1 - inner_hi).max(0.0);
+            let covered_hi = (span.1 - head.0 - tail.0 - inner_lo).max(0.0);
+            v["status"] = json!("measured");
             v["covered_fraction"] = json!([r9((covered_lo / span.1.max(1e-12)).min(1.0)), r9((covered_hi / span.0.max(1e-12)).min(1.0))]);
         }
         (Some(_), None) => {

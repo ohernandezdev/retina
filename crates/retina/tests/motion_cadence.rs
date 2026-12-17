@@ -124,6 +124,38 @@ fn labelled_controls_match() {
                 bad("pauses".into());
             }
         }
+        if c.get("no_events") == Some(&json!(true)) && !r["attribution"]["events"].as_array().unwrap().is_empty() {
+            bad(format!("events {}", r["attribution"]["events"]));
+        }
+        if let Some(x) = c.get("covered_min") {
+            let cf = &r["capture_coverage"]["covered_fraction"];
+            if !cf[0].as_f64().is_some_and(|v| v >= x.as_f64().unwrap()) {
+                bad(format!("coverage {}", r["capture_coverage"]));
+            }
+        }
+        if let Some(x) = c.get("render_media_multiple") {
+            if &r["observations"]["timing"]["render_cadence"]["whole_multiple"] != x {
+                bad(format!("render cadence {}", r["observations"]["timing"]["render_cadence"]));
+            }
+        }
+        if c.get("missing_unknown") == Some(&json!(true)) {
+            let cc = &r["capture_coverage"];
+            if !cc["missing_inside_media_s"].is_null() || !cc["covered_fraction"].is_null() || cc["status"] != "partial" {
+                bad(format!("coverage {cc}"));
+            }
+        }
+        if let Some(x) = c.get("offset_within") {
+            let o = &r["alignment"]["offset_s"];
+            let (v, b) = (o["value"].as_f64().unwrap_or(f64::NAN), o["bound_s"].as_f64().unwrap_or(f64::NAN));
+            if !(v - b >= x[0].as_f64().unwrap() - 1e-9 && v + b <= x[1].as_f64().unwrap() + 1e-9) {
+                bad(format!("offset interval {o}"));
+            }
+        }
+        if let Some(x) = c.get("anchors_used") {
+            if &r["alignment"]["anchors_used"] != x {
+                bad(format!("anchors used {}", r["alignment"]["anchors_used"]));
+            }
+        }
         if let Some(x) = c.get("interactive_performance") {
             if !r["claims"]["interactive_performance"].as_str().unwrap().starts_with(x.as_str().unwrap()) {
                 bad(format!("claims {}", r["claims"]));
@@ -283,4 +315,57 @@ fn rm01_sessions_read_the_same() {
     assert_eq!(r["observations"]["timing"]["expected_period"]["used"]["source"], json!("manifest_step"));
     assert_eq!((t["gaps_total"].clone(), t["missing_frames_min"].clone(), t["missing_frames_max"].clone()), (json!(1), json!(1), json!(1)), "{t}");
     assert_eq!(r["repeat_details"]["status"], json!("unknown"));
+}
+
+/// R3: past the anchor cap, the manifest order does not change the answer.
+#[test]
+fn anchor_order_does_not_change_the_answer() {
+    let (root, _) = set("anchor_order");
+    let base: Value = serde_json::from_str(&std::fs::read_to_string(root.join("offset/session.json")).unwrap()).unwrap();
+    let anchors: Vec<Value> = (0..1200)
+        .map(|i| {
+            let m = i as f64 * 0.002 + if i >= 1000 { 0.3 } else { 0.0 };
+            json!({"engine_s": 100.0 + i as f64 * 0.002, "media_pts_s": m, "uncertainty_s": 0.002, "reference": format!("a{i}")})
+        })
+        .collect();
+    let mut answers = vec![];
+    for (name, rev) in [("in-order", false), ("reversed", true)] {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["clip.webm", "events.jsonl"] {
+            std::fs::copy(root.join("offset").join(f), d.join(f)).unwrap();
+        }
+        let mut m = base.clone();
+        let mut a = anchors.clone();
+        if rev {
+            a.reverse();
+        }
+        m["anchors"] = Value::Array(a);
+        std::fs::write(d.join("session.json"), m.to_string()).unwrap();
+        let (code, r) = cadence(&d, &["--timing-only"]);
+        assert_eq!(code, 0, "{r}");
+        answers.push((r["alignment"]["status"].clone(), r["alignment"]["confidence"].clone(), r["clock_quality"]["loss_of_sync"]["status"].clone()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].0, json!("contradictory"));
+    assert_eq!(answers[0].2, json!("detected"));
+}
+
+/// R5: runs aimed at different frame rates are not overhead.
+#[test]
+fn workload_target_rates_must_match() {
+    let dir = tmp("motion_cadence", "targets");
+    let (a, b) = (dir.join("w60"), dir.join("r30"));
+    for (p, fps, rec) in [(&a, "60", false), (&b, "30", true)] {
+        let mut args = vec!["motion", "workload", "--out", s(p), "--seconds", "2", "--fps", fps, "--size", "96x64", "--json"];
+        if rec {
+            args.push("--record");
+        }
+        let (code, v) = json_run(&args);
+        assert_eq!(code, 0, "{v}");
+    }
+    let (code, r) = json_run(&["motion", "overhead", "--without", s(&a), "--with", s(&b), "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(r["status"], json!("mismatch"), "{r}");
+    assert!(r["checks"]["mismatch"].to_string().contains("target rate differs"), "{r}");
 }

@@ -311,7 +311,9 @@ fn defaults_and_usage_are_unchanged() {
     let o = run(&["analyze", s(&p), "--scan", "keys", "--out", s(&dir.join("k")), "--json", "--repeat-details"]);
     assert_eq!(o.status.code(), Some(1));
     let o = run(&["qa", s(&p), "--json", "--repeat-details", "--repeat-events", s(&p)]);
-    assert_eq!(o.status.code(), Some(1), "the event file cannot be the input");
+    assert_eq!(o.status.code(), Some(2), "the event file cannot be the input (a usage error)");
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["usage"], json!(true));
     let (code, v) = json_of(&["qa", s(&p), "--json", "--no-audio"]);
     assert_eq!(code, 0);
     assert!(v.get("repeat_details").is_none());

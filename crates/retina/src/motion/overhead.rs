@@ -23,6 +23,8 @@ pub const DURATION_TOLERANCE: f64 = 0.2;
 struct Run {
     path: String,
     valid: bool,
+    /// The declared target frame rate, num/den.
+    target: Option<(u64, u64)>,
     mode: Mode,
     clock: String,
     build: Value,
@@ -74,6 +76,7 @@ fn read(path: &Path) -> Result<Run> {
         mode: m.mode,
         clock: m.clock.name().into(),
         build: m.echo.get("build").cloned().unwrap_or(Value::Null),
+        target: m.target_rate,
         viewport: m.echo.get("viewport").cloned().unwrap_or(Value::Null),
         catalog: json!(m.animations),
         runs: l.trace.as_ref().map_or(0, |t| t.runs.len()),
@@ -100,6 +103,7 @@ fn stats(r: &Run) -> Value {
         "duration_s": r.times.first().zip(r.times.last()).map(|(a, b)| r3(Some(b - a))),
         "frame_interval_ms": {"median": r3(med), "p95": r3(pct(&iv, 0.95)), "max": r3(pct(&iv, 1.0))},
         "long_intervals": med.map(|m| iv.iter().filter(|&&d| d >= 2.5 * m).count()),
+        "target_rate": r.target.map(|(n, d)| json!({"num": n, "den": d})),
         "render_value": if r.values.is_empty() { Value::Null } else { json!({"unit": r.unit, "median": r3(pct(&r.values, 0.5)), "p95": r3(pct(&r.values, 0.95))}) },
         "capture_value": if r.capture_values.is_empty() { Value::Null } else { json!({"unit": r.capture_unit, "median": r3(pct(&r.capture_values, 0.5)), "p95": r3(pct(&r.capture_values, 0.95))}) },
     })
@@ -119,6 +123,15 @@ pub fn overhead(without: &[PathBuf], with: &[PathBuf]) -> Result<Value> {
     for r in &all {
         if !r.valid {
             insufficient.push(format!("{} is not a valid session", r.path));
+        }
+        // Equal rates, whatever the fraction (60/1 and 120/2).
+        if let (Some((a, b)), Some((c, d))) = (r.target, first.target) {
+            if a as u128 * d as u128 != c as u128 * b as u128 {
+                mismatch.push(format!("target rate differs: {} aims at {a}/{b} fps, {} at {c}/{d} fps", r.path, first.path));
+            }
+        }
+        if r.target.is_none() {
+            insufficient.push(format!("{} declares no target_rate: runs aimed at different frame rates cannot be told apart from overhead", r.path));
         }
         if r.unit.is_none() {
             insufficient.push(format!("{} has no render_frame telemetry", r.path));
@@ -253,15 +266,46 @@ pub struct WorkloadOpts {
 /// encodes the frame with Retina's H.264 encoder and logs a capture_frame row. Writes a motion
 /// session to `out`. Nothing is shown on screen and nothing outside the process is recorded.
 pub fn workload(o: &WorkloadOpts) -> Result<Value> {
+    if !(0.5..=30.0).contains(&o.seconds) || !(1..=240).contains(&o.fps) || o.width < 16 || o.height < 16 || o.width > 1920 || o.height > 1080 {
+        bail!(super::validate::UsageError("--seconds 0.5..30, --fps 1..240, a size from 16x16 to 1920x1080".into()));
+    }
+    let created = prepare_out(&o.out)?;
+    let r = workload_into(o);
+    if r.is_err() && created {
+        // Nothing was published: the directory this run created goes too.
+        let _ = std::fs::remove_dir(&o.out);
+    }
+    r
+}
+
+/// The workload's destination: a new directory, or an existing empty one. Anything else is
+/// refused before any file is written (exit status 2). Returns whether it was created.
+fn prepare_out(out: &Path) -> Result<bool> {
+    let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
+    match std::fs::symlink_metadata(out) {
+        Ok(m) if m.file_type().is_symlink() => Err(usage(format!("--out {} is a symbolic link: give a new or empty directory", out.display()))),
+        Ok(m) if !m.is_dir() => Err(usage(format!("--out {} exists and is not a directory", out.display()))),
+        Ok(_) => {
+            if std::fs::read_dir(out)?.next().is_some() {
+                Err(usage(format!("--out {} is not empty: the workload writes a new session into a new or empty directory", out.display())))
+            } else {
+                Ok(false)
+            }
+        }
+        Err(_) => {
+            std::fs::create_dir_all(out)?;
+            Ok(true)
+        }
+    }
+}
+
+fn workload_into(o: &WorkloadOpts) -> Result<Value> {
+    use crate::ff::stage::Staged;
     use crate::media::encode::{EncodeOpts, H264Writer};
     use crate::util::Rgb;
     use std::fmt::Write as _;
     use std::time::{Duration, Instant};
-    if !(0.5..=30.0).contains(&o.seconds) || !(1..=240).contains(&o.fps) || o.width < 16 || o.height < 16 || o.width > 1920 || o.height > 1080 {
-        bail!(super::validate::UsageError("--seconds 0.5..30, --fps 1..240, a size from 16x16 to 1920x1080".into()));
-    }
     let (w, h) = (o.width & !1, o.height & !1);
-    std::fs::create_dir_all(&o.out)?;
     let n = (o.seconds * o.fps as f64).round() as usize;
     let mut enc = if o.record { Some(H264Writer::new(w, h, o.fps as f64, &EncodeOpts { qp: 24, keyint: o.fps, screen: false, bt709: false })?) } else { None };
     let mut img = Rgb::new(w, h);
@@ -320,10 +364,15 @@ pub fn workload(o: &WorkloadOpts) -> Result<Value> {
         ],
         "capture": {"source": if o.record { "engine_recorder" } else { "unknown" }, "scope": "target_only", "permission": "not_required", "instrumentation": "development_build"},
         "build": o.build,
+        "target_rate": {"num": o.fps, "den": 1},
         "description": "retina motion workload: a bounded synthetic render loop",
     });
+    // Every file is written beside its place and published at the end.
+    let mut staged: Vec<Staged> = vec![];
     if let Some(e) = enc {
-        e.finish(&o.out.join("clip.mp4"), vec![], &[])?;
+        let clip = Staged::new(o.out.join("clip.mp4"))?;
+        e.finish(clip.path(), vec![], &[])?;
+        staged.push(clip);
         m["media"] = json!("clip.mp4");
         // Frame i is encoded at i / fps: the first and last frames match their render times,
         // within the time it took to draw and encode them (one period at most is claimed).
@@ -333,7 +382,14 @@ pub fn workload(o: &WorkloadOpts) -> Result<Value> {
             {"engine_s": renders[n - 1], "media_pts_s": (n - 1) as f64 * p, "uncertainty_s": p, "reference": "last frame, encoded at its index"},
         ]);
     }
-    std::fs::write(o.out.join("events.jsonl"), rows)?;
-    std::fs::write(o.out.join("session.json"), serde_json::to_string_pretty(&m)? + "\n")?;
-    Ok(json!({"out": o.out, "frames": n, "recorded": o.record, "elapsed_s": (end * 1e3).round() / 1e3}))
+    let ev = Staged::new(o.out.join("events.jsonl"))?;
+    std::fs::write(ev.path(), rows)?;
+    staged.push(ev);
+    let sess = Staged::new(o.out.join("session.json"))?;
+    std::fs::write(sess.path(), serde_json::to_string_pretty(&m)? + "\n")?;
+    staged.push(sess);
+    for st in staged {
+        st.commit(true)?;
+    }
+    Ok(json!({"out": o.out, "frames": n, "recorded": o.record, "target_rate": [o.fps, 1], "elapsed_s": (end * 1e3).round() / 1e3}))
 }

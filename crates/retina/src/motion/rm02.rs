@@ -198,14 +198,15 @@ fn held(lo: u32, hi: u32) -> impl Fn(u32) -> u32 {
 
 /// A render-timing session for the overhead comparison: `n` frames at 60 Hz, frame work `work`
 /// ms plus deterministic jitter; `recorded` adds media and capture rows.
-fn overhead_session(dir: &Path, n: u32, work: f64, seed: u64, recorded: bool, build: &str) -> Result<()> {
+fn overhead_session(dir: &Path, n: u32, work: f64, seed: u64, recorded: bool, build: &str, target: Option<u32>) -> Result<()> {
+    let hz = target.unwrap_or(60) as f64;
     let mut rng = Pcg64::new(seed, 7);
     let mut r = Rows::default();
     let mut t = E0;
     for k in 0..n {
         let w = work + (rng.f64() - 0.5) * 0.8;
         // A frame that overruns 16.7 ms waits for the next vsync.
-        let iv = if w > 16.0 { 2.0 / 60.0 } else { 1.0 / 60.0 };
+        let iv = if w > 1000.0 / hz { 2.0 / hz } else { 1.0 / hz };
         r.at(t, format!("\"ev\":\"telemetry\",\"channel\":\"render\",\"value\":{}", ts(w)));
         if recorded {
             r.capture(t + 0.004);
@@ -226,6 +227,9 @@ fn overhead_session(dir: &Path, n: u32, work: f64, seed: u64, recorded: bool, bu
         "capture": {"source": if recorded { "device_recorder" } else { "unknown" }, "scope": "target_only", "permission": "not_required", "instrumentation": "development_build"},
         "build": build,
     });
+    if let Some(t) = target {
+        m["target_rate"] = json!({"num": t, "den": 1});
+    }
     if recorded {
         m["media"] = json!("clip.mp4");
         let content: Vec<u32> = (0..n.min(60)).collect();
@@ -444,20 +448,122 @@ pub fn write_set(root: &Path) -> Result<Value> {
     cases.push(json!({"case": "long-gap", "input": "long-gap", "gaps_total": 1, "missing_frames": [90, 90],
         "attribution": [{"observation": "timing_gap", "frames": [59, 60], "cause": "recorder_gap"}]}));
 
+    // ---- controls added after the review of 1dfc6a7 ----
+
+    // B3: a recorder gap during an intended hold is still a recorder gap (an intended hold
+    // explains repeated pictures, not missing timestamps); and its twin without capture rows.
+    for (name, capture_rows) in [("gap-during-hold", true), ("gap-during-hold-no-capture", false)] {
+        let d = root.join(name);
+        let content: Vec<u32> = (0..n).filter(|k| !(40..50).contains(k)).collect();
+        let ms: Vec<i64> = content.iter().map(|&k| (k as f64 * 1000.0 / FPS).round() as i64).collect();
+        webm(&d.join("clip.webm"), &content, Some(&ms))?;
+        let mut r = usual(n, |_| false, |k| !capture_rows || (40..50).contains(&k));
+        r.intent(E0 + 35.0 / FPS, false);
+        r.intent(E0 + 55.0 / FPS, true);
+        live(&d, ends.clone(), true, r, json!({}))?;
+        cases.push(json!({"case": name, "input": name, "gaps_total": 1, "missing_frames": [10, 10],
+            "attribution": [{"observation": "timing_gap", "frames": [39, 40], "cause": "recorder_gap"}]}));
+    }
+
+    // B4: an application rendering faster than the recording (a recorder that keeps one frame in
+    // k). Clean media has no gap; a real dropped media frame is exactly one gap of one frame.
+    let rated = |name: &str, render_hz: f64, media_fps: f64, frames: u32, capture_rows: bool, drop: Option<u32>| -> Result<()> {
+        let d = root.join(name);
+        let ks: Vec<u32> = (0..frames).filter(|k| Some(*k) != drop).collect();
+        let ms: Vec<i64> = ks.iter().map(|&k| (k as f64 * 1000.0 / media_fps).round() as i64).collect();
+        webm(&d.join("clip.webm"), &ks, Some(&ms))?;
+        let last = (frames - 1) as f64 / media_fps;
+        let mut r = Rows::default();
+        r.intent(E0, true);
+        let renders = (last * render_hz).round() as u32 + 1;
+        for j in 0..renders {
+            r.render(E0 + j as f64 / render_hz);
+        }
+        if capture_rows {
+            for k in 0..frames {
+                if Some(k) != drop {
+                    r.capture(E0 + k as f64 / media_fps + 0.002);
+                }
+            }
+        }
+        live(&d, anchors_at(&[0.0, last]), true, r, json!({}))
+    };
+    for (name, rh, mf, cap) in [
+        ("render60-media30", 60.0, 30.0, true),
+        ("render60-media30-no-capture", 60.0, 30.0, false),
+        ("render120-media30-no-capture", 120.0, 30.0, false),
+        ("render144-media48-no-capture", 144.0, 48.0, false),
+        ("render60-media24-no-capture", 60.0, 24.0, false),
+    ] {
+        rated(name, rh, mf, 90, cap, None)?;
+        cases.push(json!({"case": name, "input": name, "gaps_total": 0, "possible_total": 0, "no_events": true, "covered_min": 0.99,
+            "render_media_multiple": if (mf * (rh / mf).round() - rh).abs() < 1e-9 { json!((rh / mf).round() as u64) } else { Value::Null }}));
+    }
+    for (name, cap) in [("render60-media30-drop", true), ("render60-media30-drop-no-capture", false)] {
+        rated(name, 60.0, 30.0, 90, cap, Some(45))?;
+        cases.push(json!({"case": name, "input": name, "gaps_total": 1, "missing_frames": [1, 1],
+            "attribution": [{"observation": "timing_gap", "frames": [44, 45], "cause": "recorder_gap"}]}));
+    }
+
+    // R2: variable spacing with anchors and no expected period: the missing time and the
+    // covered fraction are unknown, not zero.
+    let d = root.join("vfr-anchored");
+    let ms: Vec<i64> = vec![0, 17, 33, 67, 100, 117, 217, 233, 250, 283, 383, 400];
+    let pics: Vec<_> = (0..ms.len()).map(|i| vp9::bar(i, 64, 48)).collect();
+    std::fs::create_dir_all(&d)?;
+    vp9::write_webm_at(&d.join("clip.webm"), &pics, &ms, 30, None, None)?;
+    let mut r = Rows::default();
+    for t in [0.0, 0.2, 0.4] {
+        r.intent(E0 + t, true);
+    }
+    let an = json!([{"engine_s": E0, "media_pts_s": 0.0, "uncertainty_s": 0.002, "reference": "a"}, {"engine_s": E0 + 0.4, "media_pts_s": 0.4, "uncertainty_s": 0.002, "reference": "b"}]);
+    let m = json!({
+        "schema": "motion/0.1", "mode": "realtime_device", "clock": "monotonic", "media": "clip.webm", "events": "events.jsonl",
+        "anchors": an, "telemetry": [{"channel": "intent", "unit": "flag", "source": "engine", "role": "intent_motion"}],
+    });
+    write(&d.join("session.json"), (serde_json::to_string_pretty(&m)? + "\n").as_bytes())?;
+    write(&d.join("events.jsonl"), r.text(None).as_bytes())?;
+    cases.push(json!({"case": "vfr-anchored", "input": "vfr-anchored", "alignment": "aligned", "expected": null, "missing_unknown": true}));
+
+    // R4: render rows missing for only half of a hold: not a stall of the whole hold.
+    for (name, lo, hi) in [("stall-first-half", 30u32, 45u32), ("stall-second-half", 45, 60)] {
+        let d = root.join(name);
+        webm(&d.join("clip.webm"), &(0..n).map(held(30, 60)).collect::<Vec<_>>(), None)?;
+        live(&d, ends.clone(), true, usual(n, |k| (lo..hi).contains(&k), |_| false), json!({}))?;
+        cases.push(json!({"case": name, "input": name, "attribution": [hold(30, 60, "unknown")]}));
+    }
+
+    // B2: three anchors at one engine time; the precise one decides the offset.
+    let d = root.join("anchors-same-moment");
+    webm(&d.join("clip.webm"), &(0..n).collect::<Vec<_>>(), None)?;
+    let an = json!([
+        {"engine_s": 101.0, "media_pts_s": 1.0, "uncertainty_s": 0.001, "reference": "a"},
+        {"engine_s": 101.0, "media_pts_s": 1.04, "uncertainty_s": 0.05, "reference": "b"},
+        {"engine_s": 101.0, "media_pts_s": 1.04, "uncertainty_s": 0.05, "reference": "c"},
+    ]);
+    live(&d, an, true, usual(n, |_| false, |_| false), json!({}))?;
+    cases.push(json!({"case": "anchors-same-moment", "input": "anchors-same-moment", "alignment": "offset_only", "offset_s": -100.0,
+        "offset_within": [-100.0015, -99.9985], "anchors_used": [0, 1, 2]}));
+
     // Matched runs without and with recording (frame work 4 ms, and 6 ms while recording), a
     // mismatched build, and too few rows.
-    for (name, work, seed, rec, build, rows) in [
-        ("overhead-without", 4.0, 1, false, "rm02-synthetic", 240u32),
-        ("overhead-with", 6.0, 2, true, "rm02-synthetic", 240),
-        ("overhead-other-build", 6.0, 3, true, "another-build", 240),
-        ("overhead-few", 6.0, 4, true, "rm02-synthetic", 5),
+    // Every run declares its target frame rate (60 fps), except one; one aims at 30 fps.
+    for (name, work, seed, rec, build, rows, target) in [
+        ("overhead-without", 4.0, 1, false, "rm02-synthetic", 240u32, Some(60)),
+        ("overhead-with", 6.0, 2, true, "rm02-synthetic", 240, Some(60)),
+        ("overhead-other-build", 6.0, 3, true, "another-build", 240, Some(60)),
+        ("overhead-few", 6.0, 4, true, "rm02-synthetic", 5, Some(60)),
+        ("overhead-target-30", 6.0, 5, true, "rm02-synthetic", 120, Some(30)),
+        ("overhead-no-target", 6.0, 6, true, "rm02-synthetic", 240, None),
     ] {
-        overhead_session(&root.join(name), rows, work, seed, rec, build)?;
+        overhead_session(&root.join(name), rows, work, seed, rec, build, target)?;
     }
     let overhead = json!([
         {"without": ["overhead-without"], "with": ["overhead-with"], "status": "measured", "frame_work_ms": [1.6, 2.4]},
         {"without": ["overhead-without"], "with": ["overhead-other-build"], "status": "mismatch"},
         {"without": ["overhead-without"], "with": ["overhead-few"], "status": "insufficient_evidence"},
+        {"without": ["overhead-without"], "with": ["overhead-target-30"], "status": "mismatch"},
+        {"without": ["overhead-without"], "with": ["overhead-no-target"], "status": "insufficient_evidence"},
     ]);
     let labels = json!({
         "set": SCENARIO,

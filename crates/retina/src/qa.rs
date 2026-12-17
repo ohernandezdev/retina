@@ -256,13 +256,14 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
     let clock_drift = drift > 0.000001 && worst * 2 > movie;
     // Keep thumbnail read-ahead modest while decoding jobs in parallel.
     video.mapped_buffer = Some(16 << 20);
-    let mut col = match &o.repeat {
+    let (mut col, events) = match &o.repeat {
         Some(r) => {
-            r.check(&o.video)?;
+            r.check(&crate::repeats::Claims { inputs: vec![o.video.clone()], ..Default::default() })?;
             crate::repeats::prepare(&mut video);
-            Some(r.collector(&src, (0, src.frames()), "full")?)
+            let (c, e) = r.collector(&src, (0, src.frames()), "full")?;
+            (Some(c), Some(e))
         }
-        None => None,
+        None => (None, None),
     };
     let (p, audio_res) = if o.no_audio {
         (pass(&video, &src, col.as_mut()), Ok(None))
@@ -562,6 +563,10 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
         if let Some(d) = details {
             result["repeat_details"] = d;
         }
+        // A finished check (whatever its verdict) publishes its events.
+        if let Some(e) = events {
+            e.commit()?;
+        }
         return Ok(result);
     }
     let mut m = json!({
@@ -575,6 +580,9 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
     });
     if let Some(d) = details {
         m["repeat_details"] = d;
+    }
+    if let Some(e) = events {
+        e.commit()?;
     }
     m["elapsed_ms"] = json!(t0.elapsed().as_millis() as u64);
     Ok(m)

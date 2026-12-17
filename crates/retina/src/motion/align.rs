@@ -50,12 +50,21 @@ pub struct Fit {
 pub enum Alignment {
     /// No anchor.
     None,
-    /// One anchor: `media = engine + offset` at that anchor only.
-    OffsetOnly { anchor: Anchor, offset_s: f64 },
+    /// One moment (one anchor, or agreeing anchors at one engine time): `media = engine +
+    /// offset` there only, within `bound_s` (the intersection of their intervals).
+    OffsetOnly { anchors: Vec<usize>, engine_s: f64, offset_s: f64, bound_s: f64 },
     /// Two or more consistent anchors.
-    Fitted { fit: Fit, rejected: Vec<(usize, &'static str)> },
+    Fitted { fit: Fit, rejected: Vec<(usize, &'static str)>, omitted: Omitted },
     /// The anchors contradict each other.
-    Contradictory { reason: &'static str, rejected: Vec<(usize, &'static str)> },
+    Contradictory { reason: &'static str, rejected: Vec<(usize, &'static str)>, omitted: Omitted },
+}
+
+/// Anchors past [`MAX_ANCHORS`]: not fitted, but checked against the fit.
+#[derive(Clone, Debug, Default)]
+pub struct Omitted {
+    pub total: usize,
+    /// Manifest indices of omitted anchors that no admissible line reaches.
+    pub inconsistent: Vec<usize>,
 }
 
 /// Slope bounds of the lines that pass within every anchor's bound; `None` when there is none.
@@ -98,12 +107,53 @@ fn fit(an: &[Anchor], b_lo: f64, b_hi: f64) -> Fit {
     Fit { anchors: an.to_vec(), b_lo, b_hi, b, a, e_ref }
 }
 
-/// Aligns from the anchors.
+/// Aligns from the anchors. The result does not depend on their order in the manifest: they
+/// are sorted by engine time first. Past [`MAX_ANCHORS`], an evenly spread subset (with both
+/// ends) is fitted, and every other anchor is checked against the fit.
 pub fn align(anchors: &[Anchor]) -> Alignment {
-    let an: Vec<Anchor> = anchors.iter().take(MAX_ANCHORS).copied().collect();
+    let mut sorted: Vec<Anchor> = anchors.to_vec();
+    sorted.sort_by(|a, b| {
+        a.engine_s.total_cmp(&b.engine_s).then(a.media_s.total_cmp(&b.media_s)).then(a.bound_s.total_cmp(&b.bound_s)).then(a.index.cmp(&b.index))
+    });
+    let n = sorted.len();
+    let (an, rest): (Vec<Anchor>, Vec<Anchor>) = if n > MAX_ANCHORS {
+        let keep: std::collections::BTreeSet<usize> = (0..MAX_ANCHORS).map(|k| ((k * (n - 1)) as f64 / (MAX_ANCHORS - 1) as f64).round() as usize).collect();
+        let (a, b): (Vec<_>, Vec<_>) = sorted.iter().enumerate().partition(|(i, _)| keep.contains(i));
+        (a.into_iter().map(|x| *x.1).collect(), b.into_iter().map(|x| *x.1).collect())
+    } else {
+        (sorted, vec![])
+    };
+    let mut omitted = Omitted { total: rest.len(), inconsistent: vec![] };
+    let al = align_set(&an);
+    match al {
+        Alignment::Fitted { fit, rejected, .. } => {
+            for x in &rest {
+                let (_, lo, hi) = fit.map(x.engine_s);
+                if x.media_s - x.bound_s > hi || x.media_s + x.bound_s < lo {
+                    omitted.inconsistent.push(x.index);
+                }
+            }
+            omitted.inconsistent.sort_unstable();
+            Alignment::Fitted { fit, rejected, omitted }
+        }
+        Alignment::Contradictory { reason, rejected, .. } => Alignment::Contradictory { reason, rejected, omitted },
+        x => x,
+    }
+}
+
+/// One moment from agreeing anchors at one engine time: the intersection of their intervals.
+fn moment(an: &[Anchor]) -> Alignment {
+    let lo = an.iter().map(|a| a.media_s - a.bound_s).fold(f64::NEG_INFINITY, f64::max);
+    let hi = an.iter().map(|a| a.media_s + a.bound_s).fold(f64::INFINITY, f64::min);
+    let mut idx: Vec<usize> = an.iter().map(|a| a.index).collect();
+    idx.sort_unstable();
+    Alignment::OffsetOnly { anchors: idx, engine_s: an[0].engine_s, offset_s: (lo + hi) / 2.0 - an[0].engine_s, bound_s: ((hi - lo) / 2.0).max(0.0) }
+}
+
+fn align_set(an: &[Anchor]) -> Alignment {
     match an.len() {
         0 => return Alignment::None,
-        1 => return Alignment::OffsetOnly { anchor: an[0], offset_s: an[0].media_s - an[0].engine_s },
+        1 => return moment(an),
         _ => {}
     }
     let distinct = |v: &[Anchor]| v.iter().any(|a| (a.engine_s - v[0].engine_s).abs() > 1e-12);
@@ -114,20 +164,16 @@ pub fn align(anchors: &[Anchor]) -> Alignment {
         }
         Some(fit(v, lo.max(0.0), hi))
     };
-    if let Some(f) = try_set(&an) {
-        if !distinct(&an) {
-            // Agreeing duplicates of one moment: still a single offset.
-            let m = an.iter().map(|a| a.media_s).sum::<f64>() / an.len() as f64;
-            let mut anchor = an[0];
-            anchor.media_s = m;
-            anchor.bound_s = an.iter().map(|a| a.bound_s).fold(f64::INFINITY, f64::min);
-            let _ = f;
-            return Alignment::OffsetOnly { anchor, offset_s: m - anchor.engine_s };
-        }
-        return Alignment::Fitted { fit: f, rejected: vec![] };
+    let consistent = slope_bounds(an).is_some();
+    if !distinct(an) && consistent {
+        // Agreeing anchors of one moment: an offset there, never a drift.
+        return moment(an);
+    }
+    if let Some(f) = try_set(an).filter(|_| distinct(an)) {
+        return Alignment::Fitted { fit: f, rejected: vec![], omitted: Omitted::default() };
     }
     // Contradiction: is there exactly one anchor whose removal resolves it?
-    let reset = slope_bounds(&an).is_some_and(|(_, hi)| hi <= 0.0);
+    let reset = slope_bounds(an).is_some_and(|(_, hi)| hi <= 0.0);
     let mut fixes = vec![];
     if an.len() >= 3 {
         for k in 0..an.len() {
@@ -141,7 +187,11 @@ pub fn align(anchors: &[Anchor]) -> Alignment {
         let k = fixes[0];
         let rest: Vec<Anchor> = an.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, a)| *a).collect();
         let f = try_set(&rest).unwrap();
-        return Alignment::Fitted { fit: f, rejected: vec![(an[k].index, "inconsistent with the other anchors beyond their bounds")] };
+        return Alignment::Fitted {
+            fit: f,
+            rejected: vec![(an[k].index, "inconsistent with the other anchors beyond their bounds")],
+            omitted: Omitted::default(),
+        };
     }
     Alignment::Contradictory {
         reason: if reset {
@@ -152,6 +202,7 @@ pub fn align(anchors: &[Anchor]) -> Alignment {
             "no line passes within every anchor's bound"
         },
         rejected: vec![],
+        omitted: Omitted::default(),
     }
 }
 
@@ -213,15 +264,15 @@ pub fn report(al: &Alignment, anchors_total: usize, tick_s: f64, wall: bool) -> 
             "offset_s": null,
             "drift": {"status": "unknown", "why": "no anchors"},
         }),
-        Alignment::OffsetOnly { anchor, offset_s } => json!({
+        Alignment::OffsetOnly { anchors, engine_s, offset_s, bound_s } => json!({
             "status": "offset_only",
-            "why": "one moment matched: an offset at that moment; drift needs a second anchor, so no time away from it has a bound",
+            "why": "one moment matched: an offset at that moment (the intersection of the anchors' intervals there); drift needs a second moment, so no time away from it has a bound",
             "confidence": "low",
-            "anchors_used": [anchor.index],
-            "offset_s": {"value": r9(*offset_s), "bound_s": r9(anchor.bound_s), "at_engine_s": r9(anchor.engine_s)},
-            "drift": {"status": "unknown", "why": "one anchor permits an offset, never a drift"},
+            "anchors_used": anchors,
+            "offset_s": {"value": r9(*offset_s), "bound_s": r9(*bound_s), "at_engine_s": r9(*engine_s)},
+            "drift": {"status": "unknown", "why": "anchors at one engine time permit an offset, never a drift"},
         }),
-        Alignment::Fitted { fit, rejected } => {
+        Alignment::Fitted { fit, rejected, omitted } => {
             let (d, dlo, dhi) = fit.drift_ppm();
             let width = fit.b_hi - fit.b_lo;
             let (s0, s1) = fit.span();
@@ -230,7 +281,10 @@ pub fn report(al: &Alignment, anchors_total: usize, tick_s: f64, wall: bool) -> 
             let (_, lo, hi) = fit.map((s0 + s1) / 2.0);
             json!({
                 "status": "aligned",
-                "confidence": if !rejected.is_empty() || width > POOR_DRIFT { "low" } else if fit.anchors.len() >= 3 { "high" } else { "medium" },
+                "confidence": if !rejected.is_empty() || width > POOR_DRIFT || !omitted.inconsistent.is_empty() { "low" } else if fit.anchors.len() >= 3 && omitted.total == 0 { "high" } else { "medium" },
+                "anchors_omitted": {"total": omitted.total, "inconsistent_total": omitted.inconsistent.len(),
+                    "inconsistent": omitted.inconsistent.iter().take(100).collect::<Vec<_>>(),
+                    "note": "past the cap an evenly spread subset of the anchors, sorted by engine time, is fitted; the others are checked against it"},
                 "anchors_used": fit.anchors.iter().map(|a| a.index).collect::<Vec<_>>(),
                 "anchors_rejected": rejected.iter().map(|(i, why)| json!({"anchor": i, "why": why})).collect::<Vec<_>>(),
                 "model": "media_s = reference_media_s + rate * (engine_s - reference_engine_s)",
@@ -252,7 +306,8 @@ pub fn report(al: &Alignment, anchors_total: usize, tick_s: f64, wall: bool) -> 
                 },
             })
         }
-        Alignment::Contradictory { reason, rejected } => json!({
+        Alignment::Contradictory { reason, rejected, omitted } => json!({
+            "anchors_omitted": {"total": omitted.total},
             "status": "contradictory",
             "why": reason,
             "confidence": "none",
@@ -294,7 +349,7 @@ mod tests {
     fn drift_is_bounded_by_the_anchors() {
         // 500 ppm, offset 0.5 s, anchors every 10 s with ±1 ms.
         let a: Vec<Anchor> = (0..5).map(|k| an(10.0 * k as f64, 0.5 + 1.0005 * 10.0 * k as f64, 0.001, k)).collect();
-        let Alignment::Fitted { fit, rejected } = align(&a) else { panic!() };
+        let Alignment::Fitted { fit, rejected, .. } = align(&a) else { panic!() };
         assert!(rejected.is_empty());
         let (d, lo, hi) = fit.drift_ppm();
         assert!((d - 500.0).abs() < 1.0 && lo <= 500.0 && hi >= 500.0 && lo > 0.0, "{d} {lo} {hi}");
@@ -310,7 +365,7 @@ mod tests {
         let mut a: Vec<Anchor> = (0..4).map(|k| an(k as f64, 2.0 + k as f64, 0.001, k)).collect();
         a[2].media_s += 0.2;
         match align(&a) {
-            Alignment::Fitted { rejected, fit } => {
+            Alignment::Fitted { rejected, fit, .. } => {
                 assert_eq!(rejected.len(), 1);
                 assert_eq!(rejected[0].0, 2);
                 assert_eq!(fit.anchors.len(), 3);
@@ -325,11 +380,68 @@ mod tests {
         assert!(matches!(r, Alignment::Contradictory { .. }), "{r:?}");
     }
 
+    /// Duplicates of one moment: the intersection of their intervals, every anchor named.
+    #[test]
+    fn duplicate_anchors_intersect() {
+        let tick = 0.0005;
+        match align(&[an(100.0, 0.25, 0.001 + tick, 0), an(100.0, 0.29, 0.05 + tick, 1)]) {
+            Alignment::OffsetOnly { anchors, offset_s, bound_s, .. } => {
+                assert_eq!(anchors, [0, 1]);
+                let (lo, hi) = (offset_s + 100.0 - bound_s, offset_s + 100.0 + bound_s);
+                assert!(lo >= 0.2485 - 1e-12 && hi <= 0.2515 + 1e-12, "{lo} {hi}");
+            }
+            x => panic!("{x:?}"),
+        }
+        // Random consistent duplicates: the reported interval is inside every anchor's.
+        let mut rng = crate::util::Pcg64::new(11, 2);
+        for _ in 0..500 {
+            let truth = rng.f64();
+            let k = 2 + rng.below(5);
+            let set: Vec<Anchor> = (0..k)
+                .map(|i| {
+                    let b = 0.0005 + rng.f64() * 0.05;
+                    an(7.0, truth + (rng.f64() * 2.0 - 1.0) * b * 0.999, b, i)
+                })
+                .collect();
+            let Alignment::OffsetOnly { offset_s, bound_s, anchors, .. } = align(&set) else { panic!() };
+            assert_eq!(anchors.len(), k);
+            for a in &set {
+                assert!(offset_s + 7.0 - bound_s >= a.media_s - a.bound_s - 1e-12 && offset_s + 7.0 + bound_s <= a.media_s + a.bound_s + 1e-12);
+            }
+        }
+    }
+
+    /// Past the cap, the manifest order does not change the conclusion, and anchors that were
+    /// not fitted are still checked.
+    #[test]
+    fn the_cap_is_order_independent() {
+        let mk = |rev: bool| {
+            let mut v: Vec<Anchor> = (0..1200).map(|i| an(i as f64 * 0.002, i as f64 * 0.002 + if i >= 1000 { 0.3 } else { 0.0 }, 0.002, i)).collect();
+            if rev {
+                v.reverse();
+            }
+            align(&v)
+        };
+        let (a, b) = (mk(false), mk(true));
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        assert!(matches!(a, Alignment::Contradictory { .. }), "{a:?}");
+        // One line, 1200 anchors, one that is not fitted is off by 0.3 s: it is still found.
+        let v: Vec<Anchor> = (0..1200).map(|i| an(i as f64 * 0.002, i as f64 * 0.002 + if i == 3 { 0.3 } else { 0.0 }, 0.002, i)).collect();
+        match align(&v) {
+            Alignment::Fitted { omitted, rejected, .. } => {
+                assert_eq!((omitted.total, omitted.inconsistent.clone(), rejected.len()), (200, vec![3], 0));
+                let r = report(&align(&v), 1200, 0.001, false);
+                assert_eq!(r["confidence"], json!("low"));
+            }
+            x => panic!("{x:?}"),
+        }
+    }
+
     #[test]
     fn close_noisy_anchors_leave_drift_poorly_constrained() {
         let Alignment::Fitted { fit, .. } = align(&[an(0.0, 1.0, 0.005, 0), an(0.01, 1.01, 0.005, 1)]) else { panic!() };
         assert!(fit.b_hi - fit.b_lo > POOR_DRIFT);
-        let v = report(&Alignment::Fitted { fit, rejected: vec![] }, 2, 1.0 / 90000.0, false);
+        let v = report(&Alignment::Fitted { fit, rejected: vec![], omitted: Omitted::default() }, 2, 1.0 / 90000.0, false);
         assert_eq!(v["drift"]["status"], json!("poorly_constrained"));
         assert_eq!(v["confidence"], json!("low"));
     }
