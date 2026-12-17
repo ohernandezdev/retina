@@ -78,7 +78,7 @@ Each estimate is scored once per pair:
 | --- | --- |
 | correct | Measured where `measurable` or `either`, within every tolerance below. |
 | inaccurate (failure) | Measured where `measurable` or `either`, outside a tolerance. |
-| false confidence (failure) | Measured where `abstain`. |
+| measured where abstention was required (failure; formerly "false confidence") | Measured where `abstain`. |
 | abstained | Not measured where `measurable`. Lowers coverage; not a failure. |
 | correct abstention | Not measured where `abstain`. |
 | either, abstained | Not measured where `either`. |
@@ -100,11 +100,29 @@ Each estimate is scored once per pair:
 
 Usable coverage is correct over `measurable`. Direction errors in degrees, magnitude and endpoint errors in pixels, scale errors, confidence, visibility, time and memory are reported as distributions per scene, with raw counts.
 
+## Scoring
+
+`scripts/rm03_score.py` scores the reports, and the `motion_regions` test scores them again in Rust with the same rules. Both walk the truth, not the report, and score these rows:
+
+- every truth pair;
+- every region the scene names;
+- one residual per region and pair;
+- one differential per target and pair when the scene has a reference.
+
+A report that misses, repeats or adds a pair, a region row, a residual or a differential row is rejected, and so is one that lists fewer pairs than it analysed. A run with nothing scored, or a `--cases` name the set does not have, ends the evaluation without a decision (exit status 1 or 2). The denominators are therefore fixed by the truth and are the same for both trackers. The rule refuses to compare trackers scored on different denominators.
+
+The expectation of a derived row:
+
+- A residual is `measurable` when the global motion and the region are both `measurable`. It is `abstain` when either is `abstain` or the background has no single transform, and `either` otherwise.
+- A differential is `measurable` when the target and the reference are both `measurable`. It is `abstain` when either is `abstain`, and `either` otherwise.
+
+An estimate is correct when its displacement and direction are within the tolerances below and, when the report gives a scale and the truth has one, its scale is too. A scale the report leaves unknown (`null`) neither passes nor fails an estimate. It is counted as `scale.unknown`, and the scale coverage (scale correct over `measurable`) leaves it out. Displacement, scale and visibility are reported apart: errors, failures and coverage. Confidence is reported apart for correct estimates, for inaccurate ones and for estimates made where abstention was required (`measured_when_abstain`, formerly `false_confidence`).
+
 ## Choosing the default tracker
 
 Both trackers get the same points, windows, validity checks and fits. The rule, fixed before the evaluation:
 
-1. The tracker with fewer failures (inaccurate plus false confidence) over every scene.
+1. The tracker with fewer failures (inaccurate plus measured where abstention was required) over every scene.
 2. If the failures differ by at most 2 % of the scored estimates, the one with more usable coverage.
 3. If coverage differs by at most 2 percentage points, the one with less CPU time per pair.
 

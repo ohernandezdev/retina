@@ -53,9 +53,20 @@ fn f(v: &Value) -> f64 {
 fn v2(v: &Value) -> [f64; 2] {
     [f(&v[0]), f(&v[1])]
 }
+/// Where a truth transform (`s`, `t`, optional 2x2 `a`) takes `c`, minus `c`.
 fn disp(t: &Value, c: [f64; 2]) -> [f64; 2] {
-    let s = f(&t["s"]);
-    [(s - 1.0) * c[0] + f(&t["t"][0]), (s - 1.0) * c[1] + f(&t["t"][1])]
+    let q = match t.get("a").filter(|a| !a.is_null()) {
+        Some(a) => [f(&a[0][0]) * c[0] + f(&a[0][1]) * c[1] + f(&t["t"][0]), f(&a[1][0]) * c[0] + f(&a[1][1]) * c[1] + f(&t["t"][1])],
+        None => [f(&t["s"]) * c[0] + f(&t["t"][0]), f(&t["s"]) * c[1] + f(&t["t"][1])],
+    };
+    [q[0] - c[0], q[1] - c[1]]
+}
+/// The truth's uniform scale, or None for a rotation or shear.
+fn tscale(t: &Value) -> Option<f64> {
+    match t.get("a").filter(|a| !a.is_null()) {
+        Some(a) => ((f(&a[0][1])).abs() < 1e-9 && (f(&a[1][0])).abs() < 1e-9 && (f(&a[0][0]) - f(&a[1][1])).abs() < 1e-9).then(|| f(&a[0][0])),
+        None => Some(f(&t["s"])),
+    }
 }
 fn norm(v: [f64; 2]) -> f64 {
     v[0].hypot(v[1])
@@ -65,128 +76,353 @@ fn angle(a: [f64; 2], b: [f64; 2]) -> f64 {
     ((d + 180.0).rem_euclid(360.0) - 180.0).abs()
 }
 
-/// Outcomes per scene, with the tolerances of bench/motion/rm03/README.md.
+/// Outcomes of one kind of estimate (global, regions, residual, differential), with the
+/// tolerances of bench/motion/rm03/README.md. The same aggregation as scripts/rm03_score.py:
+/// denominators come from the truth; a scale left unknown neither passes nor fails.
 #[derive(Default, Debug)]
 struct Score {
+    scored: u32,
     correct: u32,
-    inaccurate: Vec<String>,
-    false_confidence: Vec<String>,
+    measurable: u32,
     abstained: u32,
     correct_abstention: u32,
     either_abstained: u32,
+    displacement_failures: Vec<String>,
+    scale_failures: Vec<String>,
+    measured_when_abstain: Vec<String>,
     visibility_failures: Vec<String>,
     false_motion: Vec<String>,
+    scale_unknown: u32,
+    scale_scored: u32,
 }
 
 impl Score {
-    fn add(&mut self, expect: &str, measured: bool, ok: bool, label: String) {
+    fn add(&mut self, label: String, expect: &str, measured: bool, disp_ok: bool, scale_ok: Option<bool>) {
+        assert!(["measurable", "either", "abstain"].contains(&expect), "{label}: expectation {expect}");
+        self.scored += 1;
+        self.measurable += (expect == "measurable") as u32;
         match (measured, expect) {
-            (true, "abstain") => self.false_confidence.push(label),
-            (true, _) if ok => self.correct += 1,
-            (true, _) => self.inaccurate.push(label),
+            (true, "abstain") => self.measured_when_abstain.push(label),
+            (true, _) => {
+                if !disp_ok {
+                    self.displacement_failures.push(label.clone());
+                }
+                if scale_ok == Some(false) {
+                    self.scale_failures.push(label);
+                }
+                self.correct += (disp_ok && scale_ok != Some(false)) as u32;
+            }
             (false, "measurable") => self.abstained += 1,
             (false, "abstain") => self.correct_abstention += 1,
             (false, _) => self.either_abstained += 1,
         }
     }
+    fn failures(&self) -> usize {
+        self.displacement_failures.len() + self.scale_failures.len() + self.measured_when_abstain.len()
+    }
 }
 
-fn score(r: &Value, truth: &Value) -> (Score, Score) {
-    let (mut g, mut rg) = (Score::default(), Score::default());
+/// The four kinds scored for one report.
+#[derive(Default, Debug)]
+struct Scores {
+    global: Score,
+    regions: Score,
+    residual: Score,
+    differential: Score,
+}
+
+/// Checks that the report covers exactly the truth's pairs, regions, residuals and
+/// differentials (nothing missing, repeated, added or cut), then scores every truth row.
+fn score(r: &Value, truth: &Value) -> Result<Scores, String> {
+    let case = truth["case"].as_str().unwrap_or("?");
+    let tpairs = truth["pairs"].as_array().filter(|a| !a.is_empty()).ok_or(format!("{case}: no truth pairs"))?;
+    let pairs = r["pairs"].as_array().filter(|a| !a.is_empty()).ok_or(format!("{case}: no pairs"))?;
+    let n = tpairs.len() as u64;
+    if r["pairs_total"].as_u64() != Some(n) || r["pairs_listed"].as_u64() != Some(n) || pairs.len() as u64 != n {
+        return Err(format!("{case}: {} pairs listed, total {}, listed {}; truth {n}", pairs.len(), r["pairs_total"], r["pairs_listed"]));
+    }
+    let mut by_pos = std::collections::BTreeMap::new();
+    for p in pairs {
+        let pos = p["pos"].as_u64().ok_or(format!("{case}: a pair without pos"))?;
+        if by_pos.insert(pos, p).is_some() {
+            return Err(format!("{case}@{pos}: repeated"));
+        }
+        if p["next"].as_u64() != Some(pos + 1) {
+            return Err(format!("{case}@{pos}: next {}", p["next"]));
+        }
+    }
+    let regions: Vec<(&str, &str, &str)> =
+        truth["regions"].as_array().unwrap().iter().map(|x| (x["id"].as_str().unwrap(), x["object"].as_str().unwrap(), x["role"].as_str().unwrap())).collect();
+    let reference = regions.iter().find(|x| x.2 == "reference").map(|x| x.0);
     let (w, h) = (f(&truth["size"][0]), f(&truth["size"][1]));
     let centre = [w / 2.0, h / 2.0];
-    let objects: std::collections::HashMap<&str, &str> =
-        truth["regions"].as_array().unwrap().iter().map(|x| (x["id"].as_str().unwrap(), x["object"].as_str().unwrap())).collect();
-    for p in r["pairs"].as_array().unwrap() {
-        let pos = p["pos"].as_u64().unwrap() as usize;
-        let tp = &truth["pairs"][pos];
-        assert_eq!(tp["pos"], p["pos"]);
+    let mut sc = Scores::default();
+    for tp in tpairs {
+        let pos = tp["pos"].as_u64().unwrap();
+        let p = by_pos.get(&pos).ok_or(format!("{case}@{pos}: missing"))?;
+        let label = format!("{case}@{pos}");
+        let gt = &tp["global"];
         let ge = &p["global"];
-        let measured = ge["status"] == "measured";
-        let mut ok = true;
-        let case = truth["case"].as_str().unwrap();
-        let label = format!("{case}@{pos} global");
-        if measured && !tp["global"].is_null() {
-            let (st, se) = (f(&tp["global"]["s"]), f(&ge["scale"]));
+        let gexp = tp["expect"]["global"].as_str().unwrap();
+        let gstatus = ge["status"].as_str().filter(|s| ["measured", "ambiguous", "unknown"].contains(s)).ok_or(format!("{label}: no global row"))?;
+        let measured = gstatus == "measured";
+        let (mut dok, mut sok) = (true, None);
+        if measured && !gt.is_null() {
             let te = v2(&ge["translation_px"]);
-            let tt = v2(&tp["global"]["t"]);
+            let se = ge["scale"].as_f64();
+            let s_used = se.unwrap_or(1.0);
             let mut epe = 0.0;
             for i in 0..5 {
                 for j in 0..5 {
                     let q = [w * i as f64 / 4.0, h * j as f64 / 4.0];
-                    epe += norm([(se - st) * q[0] + te[0] - tt[0], (se - st) * q[1] + te[1] - tt[1]]) / 25.0;
+                    let d = disp(gt, q);
+                    epe += norm([(s_used - 1.0) * q[0] + te[0] - d[0], (s_used - 1.0) * q[1] + te[1] - d[1]]) / 25.0;
                 }
             }
-            let dt = disp(&tp["global"], centre);
-            let de = [(se - 1.0) * centre[0] + te[0], (se - 1.0) * centre[1] + te[1]];
-            ok = epe <= 0.25 + 0.02 * norm(dt) && (se - st).abs() <= 0.002 && !(norm(dt) >= 2.0 && angle(de, dt) > 5.0);
-            if st == 1.0 && norm(tt) < 0.01 && (norm(de) > 0.5 || (se - 1.0).abs() > 0.002) {
-                g.false_motion.push(label.clone());
+            let dt = disp(gt, centre);
+            let de = [(s_used - 1.0) * centre[0] + te[0], (s_used - 1.0) * centre[1] + te[1]];
+            dok = epe <= 0.25 + 0.02 * norm(dt) && !(norm(dt) >= 2.0 && angle(de, dt) > 5.0);
+            match (se, tscale(gt)) {
+                (None, _) => sc.global.scale_unknown += 1,
+                (Some(se), Some(st)) => {
+                    sc.global.scale_scored += 1;
+                    sok = Some((se - st).abs() <= 0.002);
+                }
+                _ => {}
+            }
+            if tscale(gt) == Some(1.0) && norm(v2(&gt["t"])) < 0.01 && (norm(de) > 0.5 || se.is_some_and(|s| (s - 1.0).abs() > 0.002)) {
+                sc.global.false_motion.push(label.clone());
             }
         }
-        g.add(tp["expect"]["global"].as_str().unwrap(), measured, ok, label);
-        for re in p["regions"].as_array().unwrap() {
-            let rid = re["id"].as_str().unwrap();
-            let obj = objects[rid];
-            let expect = tp["expect"][rid].as_str().unwrap();
-            let measured = re["status"] == "measured";
-            let label = format!("{case}@{pos} {rid}");
-            let mut ok = true;
+        sc.global.add(format!("{label} global"), gexp, measured, dok, sok);
+
+        let rows = p["regions"].as_array().ok_or(format!("{label}: no region rows"))?;
+        let mut by_id = std::collections::BTreeMap::new();
+        for row in rows {
+            if by_id.insert(row["id"].as_str().unwrap_or(""), row).is_some() {
+                return Err(format!("{label}: region {} repeated", row["id"]));
+            }
+        }
+        if by_id.len() != regions.len() || regions.iter().any(|x| !by_id.contains_key(x.0)) {
+            return Err(format!("{label}: region rows {:?}", by_id.keys().collect::<Vec<_>>()));
+        }
+        let mut centres = std::collections::BTreeMap::new();
+        for &(rid, obj, _) in &regions {
+            let row = by_id[rid];
+            let rexp = tp["expect"][rid].as_str().unwrap();
+            let status = row["status"].as_str().filter(|s| ["measured", "ambiguous", "unknown"].contains(s)).ok_or(format!("{label} {rid}: no status"))?;
+            let measured = status == "measured";
+            let ot = tp["objects"].get(obj);
+            let (mut dok, mut sok) = (true, None);
+            let mut c = None;
             if measured {
-                if let Some(ot) = tp["objects"].get(obj) {
-                    let b = &re["box"];
-                    let c = [f(&b[0]) + f(&b[2]) / 2.0, f(&b[1]) + f(&b[3]) / 2.0];
-                    let dt = disp(ot, c);
-                    let de = v2(&re["displacement_px"]);
-                    let e = norm([de[0] - dt[0], de[1] - dt[1]]);
-                    let se = (f(&re["scale"]) - f(&ot["s"])).abs();
-                    ok = e <= 0.5 + 0.05 * norm(dt) && se <= 0.01 && !(norm(dt) >= 2.0 && angle(de, dt) > 10.0);
-                    if f(&ot["s"]) == 1.0 && norm(v2(&ot["t"])) < 0.01 && (norm(de) > 0.5 || (f(&re["scale"]) - 1.0).abs() > 0.005) {
-                        rg.false_motion.push(label.clone());
+                let b = row["box"].as_array().ok_or(format!("{label} {rid}: no box"))?;
+                c = Some([f(&b[0]) + f(&b[2]) / 2.0, f(&b[1]) + f(&b[3]) / 2.0]);
+                centres.insert(rid, c.unwrap());
+            }
+            if let (true, Some(ot), Some(c)) = (measured, ot, c) {
+                if row["displacement_px"].is_null() {
+                    return Err(format!("{label} {rid}: measured without a displacement"));
+                }
+                let dt = disp(ot, c);
+                let de = v2(&row["displacement_px"]);
+                dok = norm([de[0] - dt[0], de[1] - dt[1]]) <= 0.5 + 0.05 * norm(dt) && !(norm(dt) >= 2.0 && angle(de, dt) > 10.0);
+                let se = row["scale"].as_f64();
+                match (se, tscale(ot)) {
+                    (None, _) => sc.regions.scale_unknown += 1,
+                    (Some(se), Some(st)) => {
+                        sc.regions.scale_scored += 1;
+                        sok = Some((se - st).abs() <= 0.01);
                     }
-                    let vt = f(&truth["frames"][pos]["objects"][obj]["visible"]);
-                    if (f(&re["visible_fraction"]) - vt).abs() > 0.25 {
-                        rg.visibility_failures.push(label.clone());
-                    }
+                    _ => {}
+                }
+                if tscale(ot) == Some(1.0) && norm(v2(&ot["t"])) < 0.01 && (norm(de) > 0.5 || se.is_some_and(|s| (s - 1.0).abs() > 0.005)) {
+                    sc.regions.false_motion.push(format!("{label} {rid}"));
+                }
+                let vt = f(&truth["frames"][pos as usize]["objects"][obj]["visible"]);
+                let seen = if row["appearance_match"].is_null() { &row["visible_fraction"] } else { &row["appearance_match"] };
+                if (f(seen) - vt).abs() > 0.25 {
+                    sc.regions.visibility_failures.push(format!("{label} {rid}"));
                 }
             }
-            rg.add(expect, measured, ok, label);
+            sc.regions.add(format!("{label} {rid}"), rexp, measured, dok, sok);
+            // Residual: one per region and pair.
+            let res = &row["residual"];
+            let rmeas = match res["status"].as_str() {
+                Some("measured") => true,
+                Some("unknown") => false,
+                _ => return Err(format!("{label} {rid}: no residual row")),
+            };
+            let xexp = if gt.is_null() || ot.is_none() || gexp == "abstain" || rexp == "abstain" {
+                "abstain"
+            } else if gexp == "measurable" && rexp == "measurable" {
+                "measurable"
+            } else {
+                "either"
+            };
+            let mut xok = true;
+            if rmeas {
+                let c = c.ok_or(format!("{label} {rid}: a residual for a region that is not measured"))?;
+                if let Some(ot) = ot.filter(|_| !gt.is_null()) {
+                    let (a, b) = (disp(ot, c), disp(gt, c));
+                    let rt = [a[0] - b[0], a[1] - b[1]];
+                    let rd = v2(&res["displacement_px"]);
+                    xok = norm([rd[0] - rt[0], rd[1] - rt[1]]) <= 0.6 + 0.05 * norm(rt);
+                }
+            }
+            sc.residual.add(format!("{label} {rid} residual"), xexp, rmeas, xok, None);
+        }
+        // Differential: one per target and pair when there is a reference.
+        let diffs = p["differential"].as_array().cloned().unwrap_or_default();
+        match reference {
+            None if !diffs.is_empty() => return Err(format!("{label}: differential rows without a reference")),
+            None => {}
+            Some(rf) => {
+                let targets: Vec<&str> = regions.iter().filter(|x| x.2 == "target").map(|x| x.0).collect();
+                if diffs.len() != targets.len() || targets.iter().any(|t| diffs.iter().filter(|d| d["target"] == *t).count() != 1) {
+                    return Err(format!("{label}: differential rows do not match the targets"));
+                }
+                let obj = |id: &str| regions.iter().find(|x| x.0 == id).unwrap().1;
+                for t in targets {
+                    let d = diffs.iter().find(|d| d["target"] == t).unwrap();
+                    let (ea, er) = (tp["expect"][t].as_str().unwrap(), tp["expect"][rf].as_str().unwrap());
+                    let (oa, orf) = (tp["objects"].get(obj(t)), tp["objects"].get(obj(rf)));
+                    let xexp = if ea == "abstain" || er == "abstain" || oa.is_none() || orf.is_none() {
+                        "abstain"
+                    } else if ea == "measurable" && er == "measurable" {
+                        "measurable"
+                    } else {
+                        "either"
+                    };
+                    let shown = d["status"] == "shown";
+                    let (mut dok, mut sok) = (true, None);
+                    if let (true, Some(oa), Some(orf)) = (shown, oa, orf) {
+                        let (ca, cr) = (
+                            *centres.get(t).ok_or(format!("{label} {t}: shown for a target not measured"))?,
+                            *centres.get(rf).ok_or(format!("{label} {t}: shown for a reference not measured"))?,
+                        );
+                        if d["displacement_px"].is_null() && d["scale_ratio"].is_null() {
+                            return Err(format!("{label} {t}: shown with neither quantity"));
+                        }
+                        if !d["displacement_px"].is_null() {
+                            let (a, b) = (disp(oa, ca), disp(orf, cr));
+                            let want = [a[0] - b[0], a[1] - b[1]];
+                            let dd = v2(&d["displacement_px"]);
+                            dok = norm([dd[0] - want[0], dd[1] - want[1]]) <= 0.75 + 0.05 * norm(want);
+                        }
+                        match (d["scale_ratio"].as_f64(), tscale(oa), tscale(orf)) {
+                            (None, ..) => sc.differential.scale_unknown += 1,
+                            (Some(sr), Some(sa), Some(sb)) => sok = Some((sr - sa / sb).abs() <= 0.015),
+                            _ => {}
+                        }
+                    }
+                    sc.differential.add(format!("{label} {t} differential"), xexp, shown, dok, sok);
+                }
+            }
         }
     }
-    (g, rg)
+    Ok(sc)
 }
 
-/// Failures the evaluation reports and the limitations section explains: a 20x20 region in lossy
-/// H.264 has per-pair scale noise of about 1 %, and one pair exceeds the 0.01 tolerance.
-const KNOWN_FAILURES: [&str; 1] = ["pan-h264@20 r1"];
-
-/// Every small scene with the default tracker: no inaccurate estimate (but the known one), no
-/// false confidence, no false motion on a still control, no visibility error over 0.25, within
-/// the tolerances fixed in bench/motion/rm03/README.md.
+/// Every small scene with the default tracker, scored on the truth: no displacement or scale
+/// outside the tolerances fixed in bench/motion/rm03/README.md, no estimate where abstention was
+/// required, no false motion on a still control, no visibility error over 0.25, for the global
+/// motion, the regions, the residuals and the differentials.
 #[test]
 fn default_tracker_meets_the_tolerances_on_every_scene() {
     let (_, index) = set();
-    let mut report = vec![];
+    let mut lines = vec![];
     let mut fails = vec![];
     for c in index["cases"].as_array().unwrap() {
         let name = c["case"].as_str().unwrap();
         let (r, truth) = run_case(name, &[]);
-        assert_eq!(r["method"]["tracker"], "flow");
         assert_eq!(r["method"]["chosen_by"], "default");
-        let (g, rg) = score(&r, &truth);
-        report.push(format!(
-            "{name}: global ok {} abst {} cab {} eab {} | region ok {} abst {} cab {} eab {}",
-            g.correct, g.abstained, g.correct_abstention, g.either_abstained, rg.correct, rg.abstained, rg.correct_abstention, rg.either_abstained
+        let sc = score(&r, &truth).unwrap_or_else(|e| panic!("{e}"));
+        lines.push(format!(
+            "{name}: global ok {}/{} | regions ok {}/{} abst {} scale unknown {} | residual ok {}/{} | differential ok {}/{}",
+            sc.global.correct,
+            sc.global.scored,
+            sc.regions.correct,
+            sc.regions.scored,
+            sc.regions.abstained,
+            sc.regions.scale_unknown,
+            sc.residual.correct,
+            sc.residual.scored,
+            sc.differential.correct,
+            sc.differential.scored
         ));
-        for (what, sc) in [("global", &g), ("region", &rg)] {
-            let unexpected = sc.inaccurate.iter().filter(|l| !KNOWN_FAILURES.contains(&l.as_str())).count();
-            if unexpected > 0 || !sc.false_confidence.is_empty() || !sc.false_motion.is_empty() || !sc.visibility_failures.is_empty() {
-                fails.push(format!("{name} {what}: {sc:?}"));
+        for (what, k) in [("global", &sc.global), ("regions", &sc.regions), ("residual", &sc.residual), ("differential", &sc.differential)] {
+            // Until the scale of small regions is reported as unknown (next commit): the one
+            // known pair, a 20x20 H.264 region whose per-pair scale is 0.0113 off.
+            let known = k.scale_failures.iter().filter(|l| l.as_str() == "pan-h264@20 r1").count();
+            if k.failures() > known || !k.false_motion.is_empty() || !k.visibility_failures.is_empty() {
+                fails.push(format!("{name} {what}: {k:?}"));
             }
         }
     }
-    eprintln!("{}", report.join("\n"));
+    eprintln!("{}", lines.join("\n"));
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The scoring itself: a report that drops, repeats, adds or cuts rows is refused, so a missing
+/// row can never improve a score; an honest abstention keeps the denominators.
+#[test]
+fn scoring_refuses_incomplete_reports() {
+    let (r, truth) = run_case("distinct-reference", &[]);
+    let base = score(&r, &truth).unwrap();
+    let mutate = |f: &dyn Fn(&mut Value)| {
+        let mut x = r.clone();
+        f(&mut x);
+        score(&x, &truth)
+    };
+    let pairs = |x: &mut Value| x["pairs"].as_array_mut().unwrap().len();
+    let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("pair 20 deleted", Box::new(|x: &mut Value| drop(x["pairs"].as_array_mut().unwrap().remove(20)))),
+        (
+            "pair 20 deleted, totals adjusted",
+            Box::new(|x: &mut Value| {
+                x["pairs"].as_array_mut().unwrap().remove(20);
+                let n = pairs(x);
+                x["pairs_total"] = json!(n);
+                x["pairs_listed"] = json!(n);
+            }),
+        ),
+        ("region row of pair 20 deleted", Box::new(|x: &mut Value| drop(x["pairs"][20]["regions"].as_array_mut().unwrap().remove(0)))),
+        ("first 5 pairs only", Box::new(|x: &mut Value| x["pairs"].as_array_mut().unwrap().truncate(5))),
+        ("pair repeated", Box::new(|x: &mut Value| x["pairs"][3] = x["pairs"][2].clone())),
+        (
+            "unexpected region",
+            Box::new(|x: &mut Value| {
+                let mut extra = x["pairs"][4]["regions"][0].clone();
+                extra["id"] = json!("zz");
+                x["pairs"][4]["regions"].as_array_mut().unwrap().push(extra);
+            }),
+        ),
+        ("residual missing", Box::new(|x: &mut Value| drop(x["pairs"][6]["regions"][0].as_object_mut().unwrap().remove("residual")))),
+        ("differential missing", Box::new(|x: &mut Value| drop(x["pairs"][7].as_object_mut().unwrap().remove("differential")))),
+        ("empty", Box::new(|x: &mut Value| x["pairs"] = json!([]))),
+    ];
+    for (name, m) in &cases {
+        assert!(mutate(m.as_ref()).is_err(), "{name} was accepted");
+    }
+    // An honest abstention: the same denominators, one more abstention.
+    let a = mutate(&|x: &mut Value| {
+        let row = &mut x["pairs"][20]["regions"][0];
+        row["status"] = json!("unknown");
+        row["residual"] = json!({"status": "unknown", "why": ["region unknown"]});
+        x["pairs"][20]["differential"][0] = json!({"target": "r1", "reference": "r2", "status": "not_justified", "why": ["target not measured"]});
+    })
+    .unwrap();
+    assert_eq!((a.regions.scored, a.residual.scored, a.differential.scored), (base.regions.scored, base.residual.scored, base.differential.scored));
+    assert_eq!(
+        (a.regions.abstained, a.residual.abstained, a.differential.abstained),
+        (base.regions.abstained + 1, base.residual.abstained + 1, base.differential.abstained + 1)
+    );
+    // A wrong displacement fails; an unknown scale does not pass.
+    let w = mutate(&|x: &mut Value| x["pairs"][20]["regions"][0]["displacement_px"] = json!([9.0, 9.0])).unwrap();
+    assert_eq!(w.regions.displacement_failures.len(), 1);
+    let u = mutate(&|x: &mut Value| x["pairs"][20]["regions"][0]["scale"] = Value::Null).unwrap();
+    assert_eq!(u.regions.scale_unknown, base.regions.scale_unknown + 1);
 }
 
 /// What each scene must say, beyond the tolerances: the reasons and the attribution.

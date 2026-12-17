@@ -8,6 +8,8 @@ sys.path.insert(0, HERE)
 import release_notes
 import speed
 import benchmark_tables
+import copy
+import rm03_score
 
 
 class Benchmark(unittest.TestCase):
@@ -135,6 +137,144 @@ class Release(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("is not empty", r.stderr)
             self.assertTrue(os.path.exists(keep))
+
+
+def rm03_truth(n=25, ref=True):
+    """A small RM-03 truth: a still background, a target moving 2 px per pair, a still reference."""
+    objs = {"a": {"s": 1.0, "t": [2.0, 0.0], "visible_min": 1.0}}
+    regions = [{"id": "r1", "object": "a", "role": "target"}]
+    if ref:
+        objs["b"] = {"s": 1.0, "t": [0.0, 0.0], "visible_min": 1.0}
+        regions.append({"id": "r2", "object": "b", "role": "reference"})
+    expect = {"global": "measurable", "r1": "measurable"}
+    if ref:
+        expect["r2"] = "measurable"
+    return {
+        "case": "toy", "size": [100, 60], "regions": regions,
+        "frames": [{"pos": k, "objects": {o: {"visible": 1.0} for o in objs}} for k in range(n)],
+        "pairs": [{"pos": k, "next": k + 1, "global": {"s": 1.0, "t": [0.0, 0.0]}, "objects": copy.deepcopy(objs), "expect": dict(expect)} for k in range(n - 1)],
+    }
+
+
+def rm03_report(truth, d=2.0):
+    """A report that measures everything in `truth` exactly, the target moving `d` px."""
+    ref = any(r["role"] == "reference" for r in truth["regions"])
+    pairs = []
+    for tp in truth["pairs"]:
+        rows = []
+        for r in truth["regions"]:
+            dd = [d, 0.0] if r["role"] == "target" else [0.0, 0.0]
+            rows.append({"id": r["id"], "status": "measured", "reasons": [], "box": [10, 10, 20, 20], "displacement_px": dd, "scale": 1.0,
+                         "appearance_match": 1.0, "confidence": 1.0, "residual": {"status": "measured", "displacement_px": dd}})
+        p = {"pos": tp["pos"], "next": tp["pos"] + 1, "global": {"status": "measured", "reasons": [], "scale": 1.0, "translation_px": [0.0, 0.0], "confidence": 1.0}, "regions": rows}
+        if ref:
+            p["differential"] = [{"target": "r1", "reference": "r2", "status": "shown", "displacement_px": [d, 0.0], "scale_ratio": 1.0}]
+        pairs.append(p)
+    return {"pairs_total": len(pairs), "pairs_listed": len(pairs), "pairs": pairs}
+
+
+class Rm03Scoring(unittest.TestCase):
+    """The RM-03 evaluator scores the truth, so that a missing row can never help a tracker."""
+
+    def score(self, rep, truth):
+        return rm03_score.score(rep, truth)
+
+    def test_exact_report_scores_every_truth_row(self):
+        truth = rm03_truth()
+        t = self.score(rm03_report(truth), truth)
+        self.assertEqual([t[k].scored() for k in rm03_score.KINDS], [24, 48, 48, 24])
+        self.assertEqual(sum(t[k].failures() for k in rm03_score.KINDS), 0)
+        self.assertEqual(t["regions"].json()["usable_coverage"], 1.0)
+
+    def test_missing_duplicate_unexpected_and_truncated_rows_are_rejected(self):
+        truth = rm03_truth()
+        good = rm03_report(truth)
+        def mutated(f):
+            r = copy.deepcopy(good)
+            f(r)
+            return r
+        cases = {
+            "pair 20 deleted": lambda r: r["pairs"].pop(20),
+            "pair 20 deleted, totals adjusted": lambda r: (r["pairs"].pop(20), r.update(pairs_total=23, pairs_listed=23)),
+            "region row of pair 20 deleted": lambda r: r["pairs"][20]["regions"].pop(0),
+            "first 5 pairs only": lambda r: r.update(pairs=r["pairs"][:5]),
+            "first 5 pairs listed of 24": lambda r: r.update(pairs=r["pairs"][:5], pairs_listed=5),
+            "pair repeated": lambda r: r["pairs"].__setitem__(3, copy.deepcopy(r["pairs"][2])),
+            "unexpected region": lambda r: r["pairs"][4]["regions"].append(dict(r["pairs"][4]["regions"][0], id="zz")),
+            "region repeated": lambda r: r["pairs"][4]["regions"].append(copy.deepcopy(r["pairs"][4]["regions"][0])),
+            "residual missing": lambda r: r["pairs"][6]["regions"][0].pop("residual"),
+            "differential missing": lambda r: r["pairs"][7].pop("differential"),
+            "differential repeated": lambda r: r["pairs"][7]["differential"].append(copy.deepcopy(r["pairs"][7]["differential"][0])),
+            "no global row": lambda r: r["pairs"][8].pop("global"),
+            "measured without a displacement": lambda r: r["pairs"][9]["regions"][0].pop("displacement_px"),
+            "shown with neither quantity": lambda r: r["pairs"][9]["differential"][0].update(displacement_px=None, scale_ratio=None),
+            "residual of an unmeasured region": lambda r: r["pairs"][10]["regions"][0].update(status="unknown"),
+            "wrong next": lambda r: r["pairs"][11].update(next=99),
+            "empty": lambda r: r.update(pairs=[], pairs_total=0, pairs_listed=0),
+        }
+        for name, f in cases.items():
+            with self.subTest(name), self.assertRaises(rm03_score.ScoreError):
+                self.score(mutated(f), truth)
+        with self.assertRaises(rm03_score.ScoreError):
+            self.score(good, dict(truth, pairs=[]))
+        bad = copy.deepcopy(truth)
+        bad["pairs"][0]["expect"]["global"] = "maybe"
+        with self.assertRaises(rm03_score.ScoreError):
+            self.score(good, bad)
+
+    def test_honest_abstentions_keep_the_denominators(self):
+        truth = rm03_truth()
+        r = rm03_report(truth)
+        p = r["pairs"][20]
+        p["regions"][0].update(status="unknown", reasons=["no_correspondence"], displacement_px=None, scale=None)
+        p["regions"][0]["residual"] = {"status": "unknown", "why": ["region unknown"]}
+        p["differential"][0] = {"target": "r1", "reference": "r2", "status": "not_justified", "why": ["target not measured"]}
+        t = self.score(r, truth)
+        self.assertEqual([t[k].scored() for k in rm03_score.KINDS], [24, 48, 48, 24])
+        for k in ["regions", "residual", "differential"]:
+            self.assertEqual(t[k].outcomes["abstained"], 1, k)
+        self.assertLess(t["regions"].json()["usable_coverage"], 1.0)
+        self.assertLess(t["residual"].json()["usable_coverage"], 1.0)
+
+    def test_a_wrong_estimate_is_a_failure_with_its_confidence_kept(self):
+        truth = rm03_truth()
+        r = rm03_report(truth)
+        r["pairs"][20]["regions"][0]["displacement_px"] = [3.0, 0.0]
+        t = self.score(r, truth)
+        j = t["regions"].json()
+        self.assertEqual((j["outcomes"]["inaccurate"], j["displacement"]["failures"]), (1, 1))
+        self.assertEqual(j["confidence"]["inaccurate"]["n"], 1)
+        # Measured where abstention was required is counted apart.
+        truth2 = copy.deepcopy(truth)
+        truth2["pairs"][3]["expect"]["r1"] = "abstain"
+        j = self.score(rm03_report(truth2), truth2)["regions"].json()
+        self.assertEqual((j["outcomes"]["measured_when_abstain"], j["outcomes"]["inaccurate"]), (1, 0))
+
+    def test_an_unknown_scale_cannot_pass(self):
+        truth = rm03_truth(ref=False)
+        for p in truth["pairs"]:
+            p["objects"]["a"]["s"] = 1.02
+            p["objects"]["a"]["t"] = [2.0 - 0.02 * 20, -0.02 * 20]
+        r = rm03_report(truth)
+        for p in r["pairs"]:
+            p["regions"][0]["scale"] = None
+        j = self.score(r, truth)["regions"].json()
+        self.assertEqual((j["scale"]["unknown"], j["scale"]["scored"], j["scale"]["coverage"]), (24, 0, 0.0))
+        self.assertEqual(j["displacement"]["coverage"], 1.0)
+        for p in r["pairs"]:
+            p["regions"][0]["scale"] = 1.0
+        j = self.score(r, truth)["regions"].json()
+        self.assertEqual((j["scale"]["failures"], j["outcomes"]["inaccurate"]), (24, 24))
+
+    def test_rule_needs_equal_denominators(self):
+        s = {"a": {"scored": 10, "failures": 0, "usable_coverage": 1.0, "median_cpu_ms_per_pair": 2},
+             "b": {"scored": 9, "failures": 0, "usable_coverage": 1.0, "median_cpu_ms_per_pair": 1}}
+        with self.assertRaises(rm03_score.ScoreError):
+            rm03_score.rule(s, "a", "b")
+        s["b"]["scored"] = 10
+        self.assertEqual(rm03_score.rule(s, "a", "b"), ("b", "less CPU per pair"))
+        s["a"]["failures"] = 1
+        self.assertEqual(rm03_score.rule(s, "a", "b")[0], "b")
 
 
 if __name__ == "__main__":
