@@ -860,99 +860,192 @@ fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
     assert!(!names().iter().any(|n| n.contains("retina-gen")), "{:?}", names());
 }
 
-/// The regression controls (seed 4) against the acceptance criteria frozen with them in
-/// bench/motion/rm03/README.md ("Regression controls"), with both trackers. Criteria 1, 2 and 5
-/// are asserted as written; where a criterion is not met (3 and 4, see the README's results),
-/// the observed shortfall is bounded so that it cannot grow.
-#[test]
-fn regression_controls_meet_their_criteria() {
+/// The literal violations of the seed-4 acceptance criteria frozen in 398822f
+/// (bench/motion/rm03/README.md, "Regression controls (seed 4) and acceptance criteria") by one
+/// tracker, each as "N case@pos: what", over truth rows; scripts/rm03_criteria.py checks the same
+/// on an evaluation. Nothing is forgiven here.
+fn seed4_violations(method: &str) -> Vec<String> {
     let (_, index) = set4();
-    let mut fails = vec![];
-    for method in ["flow", "block"] {
-        let mut block_scale_wrong = 0;
-        for c in index["cases"].as_array().unwrap() {
-            let name = c["case"].as_str().unwrap();
-            let (r, truth) = run4(name, &["--method", method]);
-            let sc = score(&r, &truth).unwrap_or_else(|e| panic!("{e}"));
-            let pairs = r["pairs"].as_array().unwrap();
-            // 1. No global motion and no residual where the global expectation is `abstain`.
-            for (p, tp) in pairs.iter().zip(truth["pairs"].as_array().unwrap()) {
-                if tp["expect"]["global"] == "abstain" && (p["global"]["status"] == "measured" || p["regions"][0]["residual"]["status"] == "measured") {
-                    fails.push(format!("{method} {name}@{}: measured where the global motion must abstain", p["pos"]));
+    let mut v = vec![];
+    for c in index["cases"].as_array().unwrap() {
+        let name = c["case"].as_str().unwrap();
+        let (r, truth) = run4(name, &["--method", method]);
+        let sc = score(&r, &truth).unwrap_or_else(|e| panic!("{e}"));
+        let pairs = r["pairs"].as_array().unwrap();
+        let tpairs = truth["pairs"].as_array().unwrap();
+        let obj = truth["regions"][0]["object"].as_str().unwrap();
+        // Per pair: expectation, measured, displacement right, scale given/applicable/right/status.
+        let rows: Vec<(u64, &str, bool, bool, bool, bool, bool, &str)> = pairs
+            .iter()
+            .zip(tpairs)
+            .map(|(p, tp)| {
+                let x = &p["regions"][0];
+                let pos = p["pos"].as_u64().unwrap();
+                let ot = tp["objects"].get(obj);
+                let meas = x["status"] == "measured";
+                let (mut dok, mut app, mut sok) = (false, false, false);
+                if let (true, Some(ot)) = (meas, ot) {
+                    let b = &x["box"];
+                    let c = [f(&b[0]) + f(&b[2]) / 2.0, f(&b[1]) + f(&b[3]) / 2.0];
+                    let (dt, de) = (rm03_score::disp(ot, c), v2(&x["displacement_px"]));
+                    let n = dt[0].hypot(dt[1]);
+                    let ang = ((de[1].atan2(de[0]) - dt[1].atan2(dt[0])).to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
+                    dok = (de[0] - dt[0]).hypot(de[1] - dt[1]) <= rm03_score::R_EPE + rm03_score::R_EPE_REL * n
+                        && !(n >= rm03_score::DIR_MIN && ang.abs() > rm03_score::R_DIR);
+                    let tb = &truth["frames"][pos as usize]["objects"][obj]["box"];
+                    let st = rm03_score::tscale(ot);
+                    app = st.is_some()
+                        && f(&tb[2]).min(f(&tb[3])) >= rm03_score::SCALE_MIN_PX
+                        && ot["visible_min"].as_f64().unwrap_or(1.0) >= rm03_score::SCALE_MIN_VISIBLE;
+                    sok = x["scale"].as_f64().zip(st).is_some_and(|(se, st)| (se - st).abs() <= rm03_score::R_SCALE);
                 }
+                (pos, tp["expect"]["r1"].as_str().unwrap(), meas, dok, meas && !x["scale"].is_null(), app, sok, x["scale_status"].as_str().unwrap_or(""))
+            })
+            .collect();
+        let measurable = rows.iter().filter(|x| x.1 == "measurable").count();
+        let need = (0.9 * measurable as f64 - 1e-9).ceil() as usize;
+        let disp_right = rows.iter().filter(|x| x.1 == "measurable" && x.2 && x.3).count();
+        // 1. No global motion and no residual where the global expectation is `abstain`.
+        for (p, tp) in pairs.iter().zip(tpairs) {
+            if tp["expect"]["global"] == "abstain" && (p["global"]["status"] == "measured" || p["regions"][0]["residual"]["status"] == "measured") {
+                v.push(format!("1 {name}@{}: measured where the global motion must abstain", p["pos"]));
             }
-            // 2. A still button beside a panel: no false motion, no invented residual.
-            if name.starts_with("y-panel") && !name.contains("grow") {
-                if !sc.regions.false_motion.is_empty() {
-                    fails.push(format!("{method} {name}: false motion {:?}", sc.regions.false_motion));
-                }
-                for p in pairs {
-                    let res = &p["regions"][0]["residual"];
-                    if res["status"] == "measured" && v2(&res["displacement_px"])[0].hypot(v2(&res["displacement_px"])[1]) > 0.25 {
-                        fails.push(format!("{method} {name}@{}: residual {}", p["pos"], res["displacement_px"]));
-                    }
-                }
+        }
+        // 2. A still button beside a panel: no false motion, no residual over 0.25 px.
+        if name.starts_with("y-panel") && !name.contains("grow") {
+            for x in &sc.regions.false_motion {
+                v.push(format!("2 {x}: false motion"));
             }
-            let rg = &sc.regions;
-            let disp_ok = rg.q[0].correct_measurable as f64 / rg.measurable.max(1) as f64;
-            // 3. Growing buttons beside a panel: the displacement on 90 % of the pairs; the 24 px
-            // one's scale fitted and right on at least 25 of 29 (criterion: 90 %, missed by flow;
-            // its errors come every 5 pairs, as the button's sharp edge steps half a pixel).
-            if name == "y-panel66-grow24" && (rg.q[1].correct_measurable < 25 || !rg.measured_when_abstain.is_empty()) {
-                fails.push(format!("{method} {name}: {rg:?}"));
-            }
-            if name.starts_with("y-panel") && name.contains("grow") && disp_ok < 0.9 {
-                fails.push(format!("{method} {name}: displacement {disp_ok}"));
-            }
-            // 4. Small growing and pulsing targets: the displacement on 90 % of the pairs, no wrong
-            // scale with flow (block: at most 5 over these scenes), nothing measured where the
-            // expectation is `abstain`, except the turning button's first pairs (at most 5) and
-            // the mixed box (still: its two parts move alike; see the README).
-            if name.starts_with("y-grow20") || name.starts_with("y-pulse") {
-                if rg.measurable > 0 && disp_ok < 0.9 {
-                    fails.push(format!("{method} {name}: displacement {disp_ok}"));
-                }
-                if method == "flow" && !rg.scale_failures.is_empty() {
-                    fails.push(format!("flow {name}: scale {:?}", rg.scale_failures));
-                }
-                block_scale_wrong += rg.scale_failures.len() * (method == "block") as usize;
-                let allowed = match name {
-                    "y-grow20-rotate" => 5,
-                    "y-grow20-mixed" => usize::MAX,
-                    _ => 0,
-                };
-                if rg.measured_when_abstain.len() > allowed || !rg.displacement_failures.is_empty() {
-                    fails.push(format!("{method} {name}: {rg:?}"));
-                }
-            }
-            // M1: the box of a small growing or pulsing target whose scale cannot be measured
-            // follows its size from its appearance (a tracking estimate, never reported as a
-            // scale): within 2 px of the true size on every measured pair (at 13caf3f the box kept
-            // its first size, 4 to 5.8 px off).
-            if ["y-grow20", "y-grow20-moving", "y-pulse16", "y-pulse20", "y-panel55-grow20"].contains(&name) {
-                let obj = truth["regions"][0]["object"].as_str().unwrap();
-                for p in pairs.iter().filter(|p| p["regions"][0]["status"] == "measured") {
-                    let tw = f(&truth["frames"][p["pos"].as_u64().unwrap() as usize]["objects"][obj]["box"][2]);
-                    let bw = f(&p["regions"][0]["box"][2]);
-                    if (tw - bw).abs() > 2.0 {
-                        fails.push(format!("{method} {name}@{}: box {bw} px, object {tw} px", p["pos"]));
-                    }
-                }
-                if !pairs.iter().any(|p| p["regions"][0]["box_scale"] == "appearance") {
-                    fails.push(format!("{method} {name}: the box never followed the appearance"));
-                }
-            }
-            // 5. Pan, scroll, zoom and slow pan: measured on every measurable pair, no failure.
-            if ["y-pan-smallfg", "y-scroll-header", "y-zoom", "y-slow-pan"].contains(&name) {
-                let failures: usize = sc.kinds().iter().map(|k| k.1.failures()).sum();
-                if sc.global.correct_measurable < sc.global.measurable || failures > 0 {
-                    fails.push(format!("{method} {name}: global {}/{}, failures {failures}", sc.global.correct_measurable, sc.global.measurable));
+            for p in pairs {
+                let res = &p["regions"][0]["residual"];
+                if res["status"] == "measured"
+                    && p["global"]["status"] == "measured"
+                    && v2(&res["displacement_px"])[0].hypot(v2(&res["displacement_px"])[1]) > 0.25
+                {
+                    v.push(format!("2 {name}@{}: residual {}", p["pos"], res["displacement_px"]));
                 }
             }
         }
-        if block_scale_wrong > 5 {
-            fails.push(format!("block: {block_scale_wrong} wrong scales on the small targets"));
+        // 3. The 24 px growing button: a fitted scale within 0.01 on 90 % of its measurable pairs;
+        // the 20 px one: a right displacement on 90 %.
+        if name == "y-panel66-grow24" {
+            let fitted_right = rows.iter().filter(|x| x.1 == "measurable" && x.2 && x.7 == "fitted" && x.6).count();
+            if fitted_right < need {
+                v.push(format!("3 {name}: a fitted scale within 0.01 on {fitted_right} of {measurable} pairs (at least {need})"));
+            }
+        }
+        if name == "y-panel55-grow20" && disp_right < need {
+            v.push(format!("3 {name}: a right displacement on {disp_right} of {measurable} pairs (at least {need})"));
+        }
+        // 4. Small growing and pulsing targets: the displacement on 90 %; a scale only where it is
+        // applicable and right; nothing measured where the expectation is `abstain`.
+        if name.starts_with("y-grow20") || name.starts_with("y-pulse") {
+            if disp_right < need {
+                v.push(format!("4 {name}: a right displacement on {disp_right} of {measurable} pairs (at least {need})"));
+            }
+            for x in rows.iter().filter(|x| x.4 && x.1 != "abstain") {
+                if !x.5 {
+                    v.push(format!("4 {name}@{}: scale given where it is not applicable ({})", x.0, if x.6 { "right" } else { "wrong" }));
+                } else if !x.6 {
+                    v.push(format!("4 {name}@{}: scale wrong", x.0));
+                }
+            }
+            for x in &sc.regions.measured_when_abstain {
+                v.push(format!("4 {x}: measured where the expectation is abstain"));
+            }
+            for x in &sc.residual.measured_when_abstain {
+                v.push(format!("4 {x}: measured where the expectation is abstain"));
+            }
+        }
+        // 5. Pan, scroll, zoom and slow pan: the global motion right on every measurable pair, and
+        // no failure of any kind.
+        if ["y-pan-smallfg", "y-scroll-header", "y-zoom", "y-slow-pan"].contains(&name) {
+            let failures: usize = sc.kinds().iter().map(|k| k.1.failures()).sum();
+            if sc.global.correct_measurable < sc.global.measurable || failures > 0 {
+                v.push(format!("5 {name}: global {} of {}, failures {failures}", sc.global.correct_measurable, sc.global.measurable));
+            }
+        }
+        // Not a frozen criterion (M1 of the review of 13caf3f): the box of a small growing or
+        // pulsing target follows its size, within 2 px on every measured pair.
+        if ["y-grow20", "y-grow20-moving", "y-pulse16", "y-pulse20", "y-panel55-grow20"].contains(&name) {
+            for p in pairs.iter().filter(|p| p["regions"][0]["status"] == "measured") {
+                let tw = f(&truth["frames"][p["pos"].as_u64().unwrap() as usize]["objects"][obj]["box"][2]);
+                let bw = f(&p["regions"][0]["box"][2]);
+                if (tw - bw).abs() > 2.0 {
+                    v.push(format!("M1 {name}@{}: box {bw} px, object {tw} px", p["pos"]));
+                }
+            }
+        }
+    }
+    v
+}
+
+/// The acceptance check, as frozen: every seed-4 criterion, literally, for both trackers. It is
+/// not met (bench/motion/rm03/README.md, "Seed-4 acceptance after the review of 2f11d95"): the
+/// mixed box cannot be told from a still card by its pixels (see
+/// `mixed_box_is_indistinguishable_from_a_still_card`), and two pulse scales, right to 0.005,
+/// are given at a box just under 24 px. Run with `--ignored`; it fails until both are resolved.
+#[test]
+#[ignore = "the frozen seed-4 acceptance check; not met (criterion 4), see the README"]
+fn seed4_acceptance_criteria_as_frozen() {
+    let v: Vec<String> = ["flow", "block"].iter().flat_map(|m| seed4_violations(m).into_iter().map(move |x| format!("{m} {x}"))).collect();
+    assert!(v.is_empty(), "{} violations:\n{}", v.len(), v.join("\n"));
+}
+
+/// Non-regression on seed 4, both trackers: every frozen criterion holds except the two
+/// documented failures of criterion 4 (the acceptance check above reports them), which may not
+/// grow: the mixed box (measured on its 29 pairs where its label says abstain; its report must be
+/// right for the still card it cannot be told from) and at most 2 right scales per tracker given
+/// on `y-pulse22` where the truth's box is under 24 px.
+#[test]
+fn seed4_criteria_non_regression() {
+    let mut fails = vec![];
+    for method in ["flow", "block"] {
+        let mut boundary = 0;
+        for x in seed4_violations(method) {
+            if x.starts_with("4 y-grow20-mixed@") && x.ends_with("measured where the expectation is abstain") {
+                continue;
+            }
+            if x.starts_with("4 y-pulse22@") && x.ends_with("scale given where it is not applicable (right)") {
+                boundary += 1;
+                continue;
+            }
+            fails.push(format!("{method} {x}"));
+        }
+        if boundary > 2 {
+            fails.push(format!("{method}: {boundary} scales given where not applicable on y-pulse22"));
         }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// Criterion 4's mixed box is not observable: a still card whose texture is the background's
+/// under it, holding the same growing button, gives the same pictures, so the same report. The
+/// box's label says `abstain` (half background), the card's `measurable` (still, fully covered by
+/// its object): one report cannot satisfy both. Here the card's truth is the mixed box's with the
+/// card as the region's object; the report is scored against both.
+#[test]
+fn mixed_box_is_indistinguishable_from_a_still_card() {
+    for method in ["flow", "block"] {
+        let (r, mixed) = run4("y-grow20-mixed", &["--method", method]);
+        let mut card = mixed.clone();
+        let bx = json!([150.0, 80.0, 40.0, 20.0]);
+        card["regions"][0]["object"] = json!("card");
+        for fr in card["frames"].as_array_mut().unwrap() {
+            fr["objects"]["card"] = json!({"box": bx, "visible": 1.0, "in_frame": 1.0});
+        }
+        for p in card["pairs"].as_array_mut().unwrap() {
+            p["objects"]["card"] = json!({"s": 1.0, "t": [0.0, 0.0], "visible_min": 1.0});
+            // The label policy for a still, textured, fully covered, fully visible card.
+            p["expect"]["r1"] = json!("measurable");
+        }
+        let (a, b) = (score(&r, &mixed).unwrap(), score(&r, &card).unwrap());
+        let n = r["pairs"].as_array().unwrap().len() as u32;
+        // The same rows trade one for the other: whatever is measured where the mixed box says
+        // abstain is right for the card, and anything withheld would be an abstention there.
+        let measured = a.regions.measured_when_abstain.len() as u32;
+        assert_eq!(measured + a.regions.correct_abstention, n, "{method}");
+        assert_eq!((b.regions.correct, b.regions.abstained, b.regions.inaccurate), (measured, n - measured, 0), "{method}");
+        assert_eq!(b.regions.failures(), 0, "{method}");
+    }
 }
