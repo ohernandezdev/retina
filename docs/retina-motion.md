@@ -14,6 +14,8 @@ Retina Motion would help an agent answer those questions, show a short sequence 
 
 A development preview of the RM-01 session reader is in the source tree. It is `retina motion validate` with the [motion/0.1 format](motion-session.md) and the [RM-01 baseline](../bench/motion/rm01/README.md). No release includes it.
 
+A development preview of RM-02 is in the source tree too. It is `retina motion cadence` and `retina motion overhead` ([timing and recording quality](motion-session.md#timing-and-recording-quality-motion-cadence)), with [labelled synthetic controls](../bench/motion/rm02/README.md) and the shared [repeat details](repeat-details.md) of `qa`, `analyze` and `inspect`. No release includes it.
+
 ## One recording, several questions
 
 The proposed workflow has four steps.

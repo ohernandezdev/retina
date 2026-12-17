@@ -274,6 +274,8 @@ pub struct InspectOpts {
     pub top: usize,
     /// Include the per-frame columns in the statistics.
     pub per_frame: bool,
+    /// `--repeat-details` (with `stats_only`).
+    pub repeat: Option<crate::repeats::Request>,
 }
 
 /// `"1.5..2.25"` to `(1.5, 2.25)`.
@@ -345,6 +347,7 @@ fn video_json(o: &Path, src: &VideoSource) -> Value {
 /// Every frame of a window measured, nothing written: where the picture jumped, where a
 /// colour appeared that was not there, which frames repeat the one before.
 fn stats(o: &InspectOpts, src: &VideoSource, (fa, end): (u32, u32), roi: Option<Rect>, t0: Instant) -> Result<Value> {
+    let mut pending: Option<crate::repeats::Pending> = None;
     let n = (end - fa) as usize;
     let (w, h) = fast::scan_size(src);
     let mut watch = crate::watch::Watch::new(w, h, src.fps, src.width, src.height);
@@ -433,6 +436,11 @@ fn stats(o: &InspectOpts, src: &VideoSource, (fa, end): (u32, u32), roi: Option<
     if let Some(r) = roi {
         m["bbox_xywh"] = json!(xywh(&r));
     }
+    if let Some(req) = &o.repeat {
+        let (d, events) = repeat_window(&o.video, src, req, (fa as usize, end as usize))?;
+        m["repeat_details"] = d;
+        pending = Some(events);
+    }
     if o.per_frame {
         m["frames"] = json!({
             "frame": (0..got).map(|k| fa + k as u32).collect::<Vec<_>>(),
@@ -441,8 +449,41 @@ fn stats(o: &InspectOpts, src: &VideoSource, (fa, end): (u32, u32), roi: Option<
             "color_anomaly": out.color_new.iter().map(|c| r2(*c as f64)).collect::<Vec<_>>(),
         });
     }
+    if let Some(e) = pending {
+        e.commit()?;
+    }
     m["elapsed_ms"] = json!(t0.elapsed().as_millis() as u64);
     Ok(m)
+}
+
+/// `repeat_details` for the frames `[first, end)` of an inspect window: the canonical detectors
+/// read from the first frame (the stutter heuristic's threshold can carry over from any earlier
+/// frame) to [`crate::repeats::STUTTER_LOOKAHEAD`] frames past the window, over the whole
+/// picture (`--crop` does not apply), and report only the window's pairs.
+fn repeat_window(path: &Path, src: &VideoSource, req: &crate::repeats::Request, (first, end): (usize, usize)) -> Result<(Value, crate::repeats::Pending)> {
+    let mut v = crate::media::decode::Video::open(path)?;
+    crate::repeats::prepare(&mut v);
+    let n = v.frames();
+    let stop = (end + crate::repeats::STUTTER_LOOKAHEAD).min(n);
+    let scope = if first == 0 && end >= n { "full" } else { "window" };
+    let (mut col, events) = req.collector(src, (first, end), scope)?;
+    let (w, h) = fast::scan_size(src);
+    let hash = col.wants_hash();
+    let mut prev: Option<crate::media::frame::Yuv> = None;
+    video::decode_yuv_tapped(
+        &v,
+        w,
+        h,
+        (0, stop),
+        video::native_bytes(&v),
+        |nv| crate::repeats::native_of(nv, hash),
+        |k, y, native| {
+            let m = prev.as_ref().map_or(0.0, |p| fast::frame_differences([&p.y, &p.u, &p.v], [&y.y, &y.u, &y.v]).1);
+            col.push(k, m, native);
+            prev = Some(y);
+        },
+    )?;
+    Ok((col.finish(stop)?, events))
 }
 
 pub fn inspect(o: &InspectOpts) -> Result<Value> {
@@ -458,6 +499,10 @@ pub fn inspect(o: &InspectOpts) -> Result<Value> {
     }
     if o.max_frames == 0 {
         bail!("--max-frames must be at least 1");
+    }
+    if let Some(r) = &o.repeat {
+        // Stats-only writes nothing else: only the input is claimed.
+        r.check(&crate::repeats::Claims { inputs: vec![o.video.clone()], ..Default::default() })?;
     }
     let (src, _) = video::probe_full(&o.video)?;
     let dur = duration_s(&src);
@@ -941,6 +986,9 @@ pub fn inspect_text(v: &Value) -> String {
         }
         for r in v["repeats"].as_array().into_iter().flatten() {
             s += &format!("{:.3}s  {} repeated frames\n", r["t_s"].as_f64().unwrap_or(0.0), r["frames"]);
+        }
+        if v["repeat_details"].is_object() {
+            s += &crate::repeats::text(&v["repeat_details"]);
         }
         return s + &format!("{} frames measured, no image written ({} ms)\n", v["window"]["frames"], v["elapsed_ms"]);
     }

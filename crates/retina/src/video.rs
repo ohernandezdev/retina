@@ -175,6 +175,39 @@ pub(crate) fn decode_yuv_owned_from(v: &Video, w: usize, h: usize, f: impl FnMut
     v.decode(&want, w * h * 3 / 2, |_, p| scaler.apply(p, full), f)
 }
 
+/// [`decode_yuv_owned_from`] over the display frames `[first, end)`, with `tap` run on the
+/// decoder's threads on each picture as the decoder made it (for exact comparisons).
+/// `tap_bytes` is about what each tapped result holds, for the decoder's memory budget.
+pub(crate) fn decode_yuv_tapped<T: Send>(
+    v: &Video,
+    w: usize,
+    h: usize,
+    (first, end): (usize, usize),
+    tap_bytes: usize,
+    tap: impl Fn(&crate::media::decode::NativeView) -> T + Sync,
+    mut f: impl FnMut(usize, Yuv, T),
+) -> Result<usize> {
+    let full = v.info.full_range;
+    let scaler = frame::Yuv420Scaler::new(v.width as usize, v.height as usize, w, h);
+    let want: Vec<usize> = (first.min(v.frames())..end.min(v.frames())).collect();
+    v.decode_tapped(
+        &want,
+        w * h * 3 / 2 + tap_bytes,
+        |_, p, n| (scaler.apply(p, full), tap(n)),
+        |d, (y, t)| {
+            f(d, y, t);
+            true
+        },
+    )
+}
+
+/// Bytes of a picture's visible samples (with alpha and high bit depth), for memory budgets.
+pub(crate) fn native_bytes(v: &Video) -> usize {
+    let (w, h) = (v.info.width as usize, v.info.height as usize);
+    let bps = if v.info.bit_depth > 8 { 2 } else { 1 };
+    (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * bps + if v.track().adds.is_empty() { 0 } else { w * h }
+}
+
 /// Fetch frames by index at native resolution. `frames` must be sorted and unique.
 pub fn fetch_frames(src: &VideoSource, frames: &[u32]) -> Result<Vec<Rgb>> {
     if frames.is_empty() {

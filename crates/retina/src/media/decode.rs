@@ -38,6 +38,22 @@ struct Plan {
     segs: Vec<(usize, usize)>,
 }
 
+/// A decoded picture as the decoder handed it over: its visible samples (coded crop applied),
+/// before any scaling, range change, bit depth reduction, rotation or mirroring.
+pub struct NativeView<'a> {
+    /// 4:2:0 planes: 8-bit in `y`, `u`, `v`, or the decoder's high bit depth samples in `hi`;
+    /// `a` is the alpha plane when the stream's alpha is decoded.
+    pub planes: Planes<'a>,
+    /// Why these samples are not the stream's own (a hardware decoder, chroma or bit depth the
+    /// decoder converted, an alpha plane left undecoded); `None` when they are. Equal derived
+    /// samples do not prove the stream's samples equal; unequal ones do prove them unequal (the
+    /// same conversion of the same samples gives the same result).
+    pub derived: Option<&'static str>,
+    pub full_range: bool,
+    pub matrix: u32,
+    pub bit_depth: u32,
+}
+
 pub struct Video {
     pub mp4: Mp4,
     track: usize,
@@ -76,6 +92,9 @@ pub struct Video {
     pub hi_hw: bool,
     /// Optional smaller queue for mapped frames waiting behind the current decode job.
     pub(crate) mapped_buffer: Option<usize>,
+    /// Hold the consumer's own run to the queue budget as well (frames carrying their native
+    /// samples, `--repeat-details`). Off by default.
+    pub(crate) strict_queue: bool,
     /// Sample index -> display index (`None`: hidden by the edit list).
     sample_disp: Vec<Option<usize>>,
     /// Where decoding can start, ascending: key frames a fresh decoder can start on without
@@ -189,6 +208,7 @@ impl Video {
             alpha: false,
             reads: std::sync::atomic::AtomicU8::new(3),
             hi_ok: false,
+            strict_queue: false,
             hi_hw: false,
             mapped_buffer: None,
             width,
@@ -427,6 +447,18 @@ impl Video {
         want: &[usize],
         frame_bytes: usize,
         map: impl Fn(usize, &Planes) -> T + Sync,
+        consume: impl FnMut(usize, T) -> bool,
+    ) -> Result<usize> {
+        self.decode_tapped(want, frame_bytes, |d, p, _| map(d, p), consume)
+    }
+
+    /// [`Video::decode_until`] whose `map` also sees the decoder's own picture, before any
+    /// conversion ([`NativeView`]): for a consumer that compares decoded samples exactly.
+    pub fn decode_tapped<T: Send>(
+        &self,
+        want: &[usize],
+        frame_bytes: usize,
+        map: impl Fn(usize, &Planes, &NativeView) -> T + Sync,
         mut consume: impl FnMut(usize, T) -> bool,
     ) -> Result<usize> {
         if want.is_empty() {
@@ -653,8 +685,13 @@ impl Video {
                                     g.0[j].items.extend(out);
                                     ready.notify_all();
                                     // Wait while the buffer is over budget, unless the consumer is
-                                    // on this run (it must always progress).
-                                    while j != g.1 && used.load(Ordering::SeqCst) > queue_budget && !abort.load(Ordering::SeqCst) {
+                                    // on this run (it must always progress). With a strict queue the
+                                    // consumer's run waits too, while its own frames are there for
+                                    // the consumer to take (taking them empties the slot and wakes it).
+                                    while (j != g.1 || (self.strict_queue && !g.0[j].items.is_empty()))
+                                        && used.load(Ordering::SeqCst) > queue_budget
+                                        && !abort.load(Ordering::SeqCst)
+                                    {
                                         g = ready.wait(g).unwrap();
                                     }
                                 }
@@ -687,6 +724,25 @@ impl Video {
                                         (None, false) => None,
                                     };
                                     let planes = Planes { w: p.w, h: p.h, y: p.y, u: p.u, v: p.v, sy: p.sy, suv: p.suv, a, hi: p.hi };
+                                    // The picture as the decoder made it, and whether that is the
+                                    // stream's own sample layout (see `NativeView::derived`).
+                                    let native = NativeView {
+                                        planes,
+                                        derived: if hw.is_some() {
+                                            Some("hardware_decoder")
+                                        } else if self.info.chroma != 1 {
+                                            Some("chroma_converted_to_420")
+                                        } else if self.info.bit_depth > 8 && p.hi.is_none() {
+                                            Some("bit_depth_reduced")
+                                        } else if !alpha_on && !self.track().adds.is_empty() {
+                                            Some("alpha_not_decoded")
+                                        } else {
+                                            None
+                                        },
+                                        full_range: self.info.full_range,
+                                        matrix: self.info.matrix,
+                                        bit_depth: self.info.bit_depth,
+                                    };
                                     // A high bit depth picture goes on as it is only to a consumer
                                     // that reads it, and only when nothing below transforms it.
                                     let mut eight = None;
@@ -717,11 +773,11 @@ impl Video {
                                     };
                                     let t = if self.mirror {
                                         let y = Yuv::from_planes(&planes).hflip();
-                                        map(d, &y.rotate(self.rotation).planes())
+                                        map(d, &y.rotate(self.rotation).planes(), &native)
                                     } else if self.rotation != 0 {
-                                        map(d, &Yuv::rotated_from_planes(&planes, self.rotation).planes())
+                                        map(d, &Yuv::rotated_from_planes(&planes, self.rotation).planes(), &native)
                                     } else {
-                                        map(d, &planes)
+                                        map(d, &planes, &native)
                                     };
                                     let mut g = st.lock().unwrap();
                                     let (pending, expect) = &mut *g;

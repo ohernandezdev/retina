@@ -17,6 +17,8 @@ pub struct QaOpts {
     pub require_audio: bool,
     /// The video is meant to be silent: no audio checks.
     pub no_audio: bool,
+    /// `--repeat-details`: exact copies, near-identical changes and the stutter heuristic, apart.
+    pub repeat: Option<crate::repeats::Request>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,14 +76,14 @@ fn motion_preserves_both_luma_and_colour_changes() {
     assert_eq!(differences(&black, &black).1, 0.0);
 }
 
-fn pass(video: &crate::media::decode::Video, src: &VideoSource) -> Result<Pass> {
+fn pass(video: &crate::media::decode::Video, src: &VideoSource, col: Option<&mut crate::repeats::Collector>) -> Result<Pass> {
     let (w, h) = fast::scan_size(src);
     let mut p = Pass { mean_y: vec![], top_y: vec![], max_c: vec![], delta: vec![], motion_delta: vec![], glitches: vec![], discontinuities: vec![] };
     let mut continuity = crate::continuity::Detector::new(w, h);
     // The last four frames, for flash detection.
     let mut ring = std::collections::VecDeque::with_capacity(4);
     let diff = |a: &Planes, b: &Planes| differences(a, b).0;
-    video::decode_yuv_owned_from(video, w, h, |k, frame| {
+    let mut each = |k: usize, frame: crate::media::frame::Yuv| -> f32 {
         let (y, u, v) = (frame.y, frame.u, frame.v);
         continuity.push(k, fast::time_of(src, k), &y);
         let n = y.len() as f32;
@@ -123,7 +125,30 @@ fn pass(video: &crate::media::decode::Video, src: &VideoSource) -> Result<Pass> 
                 p.glitches.push((k - 2, 2, mean_rgb(b)));
             }
         }
-    })?;
+        motion
+    };
+    match col {
+        None => {
+            video::decode_yuv_owned_from(video, w, h, |k, frame| {
+                each(k, frame);
+            })?;
+        }
+        Some(c) => {
+            let hash = c.wants_hash();
+            video::decode_yuv_tapped(
+                video,
+                w,
+                h,
+                (0, video.frames()),
+                video::native_bytes(video),
+                |n| crate::repeats::native_of(n, hash),
+                |k, frame, native| {
+                    let m = each(k, frame);
+                    c.push(k, m, native);
+                },
+            )?;
+        }
+    }
     p.discontinuities = continuity.finish();
     Ok(p)
 }
@@ -231,9 +256,22 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
     let clock_drift = drift > 0.000001 && worst * 2 > movie;
     // Keep thumbnail read-ahead modest while decoding jobs in parallel.
     video.mapped_buffer = Some(16 << 20);
-    let (p, audio_res) =
-        if o.no_audio { (pass(&video, &src), Ok(None)) } else { rayon::join(|| pass(&video, &src), || audio::measure_file(&o.video, &Default::default())) };
+    let (mut col, events) = match &o.repeat {
+        Some(r) => {
+            r.check(&crate::repeats::Claims { inputs: vec![o.video.clone()], ..Default::default() })?;
+            crate::repeats::prepare(&mut video);
+            let (c, e) = r.collector(&src, (0, src.frames()), "full")?;
+            (Some(c), Some(e))
+        }
+        None => (None, None),
+    };
+    let (p, audio_res) = if o.no_audio {
+        (pass(&video, &src, col.as_mut()), Ok(None))
+    } else {
+        rayon::join(|| pass(&video, &src, col.as_mut()), || audio::measure_file(&o.video, &Default::default()))
+    };
     let p = p?;
+    let details = col.map(|c| c.finish(video.frames())).transpose()?;
     let n = p.mean_y.len();
     let fps = src.fps;
     let t = |f: usize| if f == src.frames() { dur } else { fast::time_of(&src, f) };
@@ -522,6 +560,13 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
         if let Some(issue) = issues.iter().find(|i| i.kind == "audio_error") {
             result["audio_error"] = json!(issue.msg);
         }
+        if let Some(d) = details {
+            result["repeat_details"] = d;
+        }
+        // A finished check (whatever its verdict) publishes its events.
+        if let Some(e) = events {
+            e.commit()?;
+        }
         return Ok(result);
     }
     let mut m = json!({
@@ -533,6 +578,12 @@ fn report(o: &QaOpts, brief: bool) -> Result<Value> {
         "audio": audio_json,
         "units": "Times in seconds from the first frame. status: FAIL if any issue has severity fail, WARN if any has severity warn, else PASS. Look at an issue with `retina inspect --window <start_s>..<end_s>` or `retina sheet --window`.",
     });
+    if let Some(d) = details {
+        m["repeat_details"] = d;
+    }
+    if let Some(e) = events {
+        e.commit()?;
+    }
     m["elapsed_ms"] = json!(t0.elapsed().as_millis() as u64);
     Ok(m)
 }
@@ -564,6 +615,9 @@ pub fn qa_text(v: &Value) -> String {
     }
     if v["issues"].as_array().is_none_or(|a| a.is_empty()) {
         s += "  no issue found\n";
+    }
+    if v["repeat_details"].is_object() {
+        s += &crate::repeats::text(&v["repeat_details"]);
     }
     s + &format!("  ({} ms)\n", v["elapsed_ms"])
 }

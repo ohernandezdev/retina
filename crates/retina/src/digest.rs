@@ -58,6 +58,8 @@ pub struct AnalyzeOpts {
     pub tuning: fast::Tuning,
     /// Every frame, or only key frames (a long video).
     pub scan: ScanMode,
+    /// `--repeat-details` (needs every frame).
+    pub repeat: Option<crate::repeats::Request>,
 }
 
 /// How `analyze` reads the video.
@@ -150,6 +152,10 @@ struct Prep {
     sheets: Vec<Img>,
     transcripts: Vec<sheet::Transcript>,
     stutters: Vec<(u32, u32)>,
+    /// `repeat_details`, when asked for.
+    repeat_details: Option<Value>,
+    /// The event file of `--repeat-events`, published when the whole command succeeded.
+    repeat_events: Option<crate::repeats::Pending>,
     discontinuities: Vec<crate::continuity::Change>,
     /// Last displayed frame for endpoint questions.
     final_state: Option<u32>,
@@ -1259,6 +1265,8 @@ fn prepare(src: &VideoSource, scan: &Scan, tracked: Option<&TrackerOutput>, o: &
         final_state: (content == Content::Ui).then_some(scan.frames.saturating_sub(1)),
         tail_changed: tail_changed(&scan.watch),
         stutters: scan.repeats.iter().map(|r| (r.f_start, r.frames)).collect(),
+        repeat_details: None,
+        repeat_events: None,
         discontinuities: vec![],
         content,
         notes,
@@ -2324,9 +2332,19 @@ fn full_prep(src: &mut VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static s
     // The audio is decoded and measured while the video is scanned.
     let (w, h) = fast::scan_size(src);
     let mut continuity = crate::continuity::Detector::new(w, h);
-    let (scan, audio) =
-        rayon::join(|| fast::scan_frames(src, &o.tuning, Some(&mut continuity)), || crate::product::audio_section(&o.video, o.extract_wav.as_deref(), true));
+    let (mut col, events) = match &o.repeat {
+        Some(r) => {
+            let (c, e) = r.collector(src, (0, src.frames()), "full")?;
+            (Some(c), Some(e))
+        }
+        None => (None, None),
+    };
+    let (scan, audio) = rayon::join(
+        || fast::scan_frames_tapped(src, &o.tuning, Some(&mut continuity), col.as_mut()),
+        || crate::product::audio_section(&o.video, o.extract_wav.as_deref(), true),
+    );
     let scan = scan?;
+    let repeat_details = col.map(|c| c.finish(src.frames())).transpose()?;
     let audio = audio?;
     crate::util::phase("scan+audio");
     let mut notes: Vec<String> = reconcile(src, scan.frames as usize).into_iter().collect();
@@ -2366,6 +2384,8 @@ fn full_prep(src: &mut VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static s
     crate::util::phase("motion");
     let mut prep = prepare(src, &scan, tracked.as_ref(), o, content, notes)?;
     prep.discontinuities = continuity.finish();
+    prep.repeat_details = repeat_details;
+    prep.repeat_events = events;
     prep.end = end;
     Ok((prep, selector, audio))
 }
@@ -2393,6 +2413,18 @@ fn build(o: &AnalyzeOpts, out_dir: impl FnOnce() -> Result<PathBuf>) -> Result<B
         // A screen recording or a game capture asked for by name is read for its short events.
         ScanMode::Auto => !o.motion && !matches!(o.content, Some(Content::Ui | Content::Gameplay)) && duration(&src) >= LONG_VIDEO_S,
     };
+    if let Some(r) = &o.repeat {
+        if keys {
+            bail!("--repeat-details reads every frame: add --scan full (this video would be read at its key frames)");
+        }
+        // Before anything is written: the WAV, the output directory (cleaned and filled).
+        r.check(&crate::repeats::Claims {
+            inputs: vec![o.video.clone()],
+            outputs: o.extract_wav.iter().cloned().collect(),
+            dirs: vec![o.out.clone()],
+            other: None,
+        })?;
+    }
     let (mut prep, selector, audio) = if keys { keys_prep(&src, o)? } else { full_prep(&mut src, o)? };
     let src = src;
     let dur = duration(&src);
@@ -2608,6 +2640,8 @@ fn keys_prep(src: &VideoSource, o: &AnalyzeOpts) -> Result<(Prep, &'static str, 
         sheets,
         transcripts: vec![],
         stutters: vec![],
+        repeat_details: None,
+        repeat_events: None,
         discontinuities: vec![],
         final_state: None,
         tail_changed: false,
@@ -2734,8 +2768,13 @@ fn cadence_stops_at_missing_or_multi_frame_repeats() {
 fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
     let t0 = Instant::now();
     let b = build(o, || absolute(&o.out))?;
-    let (src, prep, plan, mut m, out_abs) = (b.src, b.prep, b.plan, b.manifest, b.out_abs);
+    let (src, mut prep, plan, mut m, out_abs) = (b.src, b.prep, b.plan, b.manifest, b.out_abs);
+    let events = prep.repeat_events.take();
     start_clean(&out_abs, "manifest.json");
+    // Added after the plan is fitted: the opt-in evidence never changes what is selected.
+    if let Some(d) = &prep.repeat_details {
+        m["repeat_details"] = d.clone();
+    }
     if m["coverage"]["file"].is_string() {
         let first = m["read_first"].as_array().unwrap();
         let files = names(&src, &plan.images);
@@ -2772,6 +2811,9 @@ fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
     m["elapsed_ms"] = json!(t0.elapsed().as_millis() as u64);
     write_index(&out_abs, "manifest.json", &m)?;
     if !compact {
+        if let Some(e) = events {
+            e.commit()?;
+        }
         return Ok(m);
     }
     let mut b = brief(&m);
@@ -2790,6 +2832,9 @@ fn analyze_output(o: &AnalyzeOpts, compact: bool) -> Result<Value> {
         || m["coverage"]["recommended"]["gaps_total"].as_u64().unwrap_or(0) > 0
     {
         b["omissions"] = json!(true);
+    }
+    if let Some(e) = events {
+        e.commit()?;
     }
     Ok(b)
 }
@@ -2840,6 +2885,7 @@ fn brief(m: &Value) -> Value {
         "visual_discontinuities_total",
         "localized_transitions",
         "localized_transitions_total",
+        "repeat_details",
     ] {
         if let Some(v) = m.get(k) {
             out[k] = v.clone();
@@ -2935,6 +2981,9 @@ pub fn analyze_text(v: &Value) -> String {
     }
     for st in v["stutters"].as_array().into_iter().flatten() {
         s += &format!("  stutter at {:.3}s: {} repeated frames\n", st["t_s"].as_f64().unwrap_or(0.0), st["frames"]);
+    }
+    if v["repeat_details"].is_object() {
+        s += &crate::repeats::text(&v["repeat_details"]);
     }
     for c in v["visual_discontinuities"].as_array().into_iter().flatten() {
         s += &format!("  visual discontinuity ({}) at {}s..{}s\n", c["transition"].as_str().unwrap_or(""), c["start_s"], c["end_s"]);

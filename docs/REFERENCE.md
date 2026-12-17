@@ -282,6 +282,11 @@ status 3 on FAIL, so `retina qa wildlife2.webm && publish` works in a script. `-
 missing track a failure; `--no-audio` skips the audio checks. `qa` is a render check: a local
 2-frame glitch is `analyze`'s job.
 
+`--repeat-details` (also on `analyze` reading every frame and `inspect --stats-only`) adds a
+`repeat_details` object that tells exact copies of the decoded samples, pictures that return,
+near-identical changes and the stutter heuristic apart, with frame ranges and uncapped totals.
+Nothing else in the output changes. See [repeat-details.md](repeat-details.md).
+
 ## `retina motion validate <session.json | dir | video>`
 
 Development preview of Retina Motion RM-01. No release includes it. The command reads a `motion/0.1` session or a video alone and reports the following without changing any file:

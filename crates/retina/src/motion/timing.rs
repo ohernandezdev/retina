@@ -47,6 +47,8 @@ pub struct VideoTiming {
     pub frames: Vec<FrameTime>,
     /// Samples decoded but never shown (hidden by the container or by the edit list).
     pub hidden: usize,
+    /// Matroska DefaultDuration, nanoseconds.
+    pub default_ns: Option<u64>,
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -120,6 +122,7 @@ pub fn video(path: &Path) -> Result<VideoTiming> {
         edit_list: !t.edits.is_empty(),
         frames,
         hidden,
+        default_ns: native.and_then(|n| n.default_ns),
     })
 }
 

@@ -55,6 +55,12 @@ const ANALYZE_HELP: &str = "Output, in <OUT>:
 Use one --out directory per video and per run: a new run removes the images of the
 previous one in the same directory.
 
+--repeat-details (every frame: --scan full, or auto on a video read in full) adds
+repeat_details to the manifest and the brief: exact adjacent copies of the decoded samples,
+exact recurrences (--repeat-search-window <frames>), near-identical changes and possible
+stutter (the heuristic behind stutters), apart, with frame ranges and uncapped totals. The
+selection of images does not change. docs/repeat-details.md.
+
 Profiles (--profile):
   auto       measure the video and choose one of the four below (default)
   ui         screen recordings, app and browser captures
@@ -67,7 +73,8 @@ Examples:
   retina analyze gameplay.mp4 --out out --json --brief
   retina analyze screen.mp4 --out final --json --brief --final-state
   retina analyze e2e-run.webm --out out --profile ui --budget-tokens 8000
-  retina analyze flythrough.mp4 --out out --motion";
+  retina analyze flythrough.mp4 --out out --motion
+  retina analyze render.mp4 --out out --scan full --json --brief --repeat-details";
 
 const SHEET_HELP: &str = "One image instead of many: the tiles are evenly spaced in time over the window, left to
 right, top to bottom.
@@ -103,12 +110,22 @@ black and freeze contain [first,end,start_s,end_s]. All ends are exclusive.
 repeat_runs and repeated_frames give the totals. A judder warning requires at least five
 repeat runs shorter than 0.5 s, accounting for at least 3% of active frame intervals.
 
+--repeat-details adds repeat_details, which keeps apart: exact adjacent copies (the decoded
+samples equal byte for byte, alpha and bit depth included), exact recurrences (a picture that
+returns; with --repeat-search-window <frames>), near-identical changes (proven unequal, motion
+score <= 0.10) and possible stutter (the heuristic behind repeat_frames). Each has
+[first,end) frame ranges, uncapped totals and the first 20 events; --repeat-events <file>
+writes every event as NDJSON when the command succeeds (a file it reads or writes is
+refused, exit 2). Pairs it cannot settle are counted as unknown. It decodes on
+the CPU. The other keys, verdicts and exit status are unchanged. docs/repeat-details.md.
+
 Exit status: 0 PASS or WARN, 3 FAIL, 1 the check could not run, 2 bad arguments.
 
 Examples:
   retina qa render.mp4 --json --brief
   retina qa screencast.mp4 --no-audio
-  retina qa final.mp4 --require-audio && upload final.mp4";
+  retina qa final.mp4 --require-audio && upload final.mp4
+  retina qa render.mp4 --json --brief --repeat-details --repeat-search-window 120";
 
 const TRIM_HELP: &str = "Video packets are copied where possible. An H.264 cut needing hidden references
 re-encodes only the pictures outside its whole GOPs (video_mode: smart). The audio starts on
@@ -195,12 +212,23 @@ within half a millisecond of a frame's start means that frame. Frame numbers (--
 <start>..<end> is half-open too: it stops before the frame that starts at <end>, so the
 window one command prints is the same frames in `sheet` and `trim`.
 
+With --stats-only, --repeat-details adds repeat_details, which keeps apart: exact adjacent copies (the decoded
+samples equal byte for byte, alpha and bit depth included), exact recurrences (a picture that
+returns; with --repeat-search-window <frames>), near-identical changes (proven unequal, motion
+score <= 0.10) and possible stutter (the heuristic behind repeats). Each has
+[first,end) frame ranges, uncapped totals and the first 20 events; --repeat-events <file>
+writes every event as NDJSON when the command succeeds (a file it reads or writes is
+refused, exit 2). Pairs it cannot settle are counted as unknown. It reads from the first frame to 12 frames past the window (the heuristic's
+context) and reports the window's pairs, including the one into its first frame; it decodes on
+the CPU. The other keys, verdicts and exit status are unchanged. docs/repeat-details.md.
+
 Examples:
   retina inspect video.mp4 --at 12.4 --out zoom --json
   retina inspect video.mp4 --at 12.4 --crop 800,400,320,160 --scale 2 --out zoom
   retina inspect video.mp4 --frame 744 --crop 800,400,320,160 --out zoom
   retina inspect video.mp4 --window 12.2..12.6 --crop 800,400,320,160 --out zoom --json
-  retina inspect video.mp4 --frames 732..756 --stats-only --json";
+  retina inspect video.mp4 --frames 732..756 --stats-only --json
+  retina inspect video.mp4 --frames 732..756 --stats-only --repeat-details --json";
 
 const MOTION_HELP: &str = "Retina Motion sessions (format motion/0.1), a development preview of milestone RM-01 of
 docs/retina-motion.md. Not part of a release: the format and the output may change.
@@ -239,6 +267,63 @@ Examples:
   retina motion validate capture/session.json --json
   retina motion validate capture/ --media capture/recording.mp4 --json
   retina motion validate recording.mp4 --timeline --json";
+
+const MOTION_OVERHEAD_HELP: &str = "Compares runs of one workload recorded without capture (--without) and with it (--with),
+paired in the order given, on their render_frame telemetry: frame interval median and p95, and
+the render rows' own value (frame work) when present. Reports with minus without per pair,
+with the median, min and max over the pairs.
+
+status: measured; mismatch (the runs differ by more than the recording: mode, clock, build,
+viewport, animations, run count, render unit, target_rate, or both durations and frame
+counts beyond 20 %); insufficient_evidence (an invalid session, no target_rate, no
+render_frame channel, fewer than 31 render rows); not_applicable (a
+fixed simulation step measures no realtime overhead).
+
+Examples:
+  retina gen --scenario motion-rm02 --seed 1 --out rm02
+  retina motion overhead --without rm02/overhead-without --with rm02/overhead-with --json";
+
+const MOTION_CADENCE_HELP: &str = "Reads a session (or a video on its own) like `motion validate`, decodes its video once,
+and reports, apart:
+  observations  the stored timestamps in their own ticks: spacing, whether one constant rate
+                explains them within the tick quantization, the expected frame period of the
+                recording and where it comes from (a declared step, the capture rows, a whole
+                multiple of the render rows that the media's median interval confirms, the
+                container when a constant rate confirms it), the render cadence apart (a recorder may keep one frame in k),
+                timing gaps counted against the recording's period (an interval the
+                quantization can explain is only a possible gap; against an unconfirmed
+                container period only ambiguous counts), and holds (exact copies of
+                the decoded samples) and pauses
+  repeat_details  exact copies, near-identical changes and the stutter heuristic, as in
+                `qa --repeat-details`
+  alignment     engine time on the media from the manifest's anchors only: none, an offset
+                (one moment, the intersection of its anchors; never a drift), or a fit with
+                drift bounds, residuals and the time quantization; contradictory anchors are
+                named or refused; the manifest's order never matters
+  clock_quality drift and loss of sync (drift moving the clocks 40 ms apart, or a jump)
+  capture_coverage  the engine's span on the media: uncovered head and tail, missing time
+                (null, with the covered fraction, when no period lets gaps be counted)
+  attribution   for each hold and timing gap: what the intent, render and capture telemetry
+                say, and a cause only when they agree (intentional_hold, app_stall,
+                recorder_gap), else unknown. An intended hold explains repeated pictures,
+                never missing timestamps. A stop over part of an event is unknown. A video
+                alone is always unknown. A fixed simulation step never establishes a
+                realtime stall.
+--repeat-events FILE: refused (exit 2) when it names the manifest, the trace, the video or an
+image sequence's file, by any name; written only when the command succeeds and pictures were
+compared (otherwise repeat_details.events_written is false, with events_why).
+Telemetry roles (manifest telemetry[].role): render_frame (one row per frame the application
+rendered), capture_frame (one row per frame the recorder captured), intent_motion (value 1:
+motion intended from this row on, 0: a hold). Without intent rows, animation runs stand in.
+
+Exit status: 0 valid session, 3 invalid (reported, nothing attributed), 1 unreadable input,
+2 bad arguments. docs/motion-session.md, docs/retina-motion.md (RM-02).
+
+Examples:
+  retina gen --scenario motion-rm02 --seed 1 --out rm02
+  retina motion cadence rm02/app-stall --json
+  retina motion cadence rm02/coarse-ticks-drop/clip.mp4 --timing-only --json
+  retina motion cadence capture/ --media capture/recording.webm";
 
 #[derive(Parser)]
 #[command(name = "retina", version, about = ABOUT, long_about = LONG_ABOUT)]
@@ -288,6 +373,8 @@ enum Cmd {
         /// Writes only last.png. Requires --brief --json.
         #[arg(long,requires="brief",conflicts_with_all=["budget_tokens","motion","extract_wav"])]
         final_state: bool,
+        #[command(flatten)]
+        repeat: RepeatArgs,
         /// Print the manifest as JSON on stdout (errors as {"error": ...}).
         #[arg(long)]
         json: bool,
@@ -330,6 +417,8 @@ enum Cmd {
         /// Report timed issue codes, repeat frames, freezes, black and silence spans without images.
         #[arg(long, requires = "json")]
         brief: bool,
+        #[command(flatten)]
+        repeat: RepeatArgs,
         /// Print the verdict as JSON on stdout (errors as {"error": ...}).
         #[arg(long)]
         json: bool,
@@ -511,6 +600,8 @@ enum Cmd {
         /// With --stats-only: also print the measurements of every frame.
         #[arg(long)]
         per_frame: bool,
+        #[command(flatten)]
+        repeat: RepeatArgs,
         /// How the model prices images: pixel, fixed, patch or qwen4.
         #[arg(long, default_value = "pixel")]
         cost_model: String,
@@ -574,11 +665,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: MotionCmd,
     },
-    /// Generate the video fixture used by the cross-platform smoke tests, or the synthetic
-    /// Retina Motion set (motion-rm01).
+    /// Generate the video fixture used by the cross-platform smoke tests, the synthetic
+    /// Retina Motion set (motion-rm01) or the repeat evidence controls (repeats-m05).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1", "motion-rm01"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "repeats-m05"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
@@ -587,8 +678,86 @@ enum Cmd {
     },
 }
 
+/// `--repeat-details` and its settings, shared by qa, analyze and inspect.
+#[derive(clap::Args, Clone, Debug)]
+struct RepeatArgs {
+    /// Also report repeat evidence, kept apart (repeat_details): exact copies of the decoded
+    /// samples, near-identical changes and the stutter heuristic, with frame ranges. Decodes on
+    /// the CPU. The other outputs are unchanged.
+    #[arg(long)]
+    repeat_details: bool,
+    /// With --repeat-details: look up to this many frames back for a picture that returns
+    /// (exact recurrences, verified byte for byte).
+    #[arg(long, requires = "repeat_details", value_name = "FRAMES")]
+    repeat_search_window: Option<usize>,
+    /// With --repeat-details: write every repeat event to this file as NDJSON while reading.
+    #[arg(long, requires = "repeat_details", value_name = "FILE")]
+    repeat_events: Option<PathBuf>,
+}
+
+impl RepeatArgs {
+    fn request(&self) -> Option<retina::repeats::Request> {
+        self.repeat_details.then(|| retina::repeats::Request { search_window: self.repeat_search_window, events: self.repeat_events.clone() })
+    }
+}
+
 #[derive(Subcommand)]
 enum MotionCmd {
+    /// Timing and recording quality (RM-02): cadence, gaps, holds, alignment, drift, coverage and causes.
+    #[command(after_help = MOTION_CADENCE_HELP)]
+    Cadence {
+        /// session.json, the directory that holds it, or a video on its own.
+        input: PathBuf,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// Read the timestamps only: no decoding, so no exact copies or holds.
+        #[arg(long)]
+        timing_only: bool,
+        /// Look up to this many frames back for pictures that return.
+        #[arg(long, value_name = "FRAMES", conflicts_with = "timing_only")]
+        repeat_search_window: Option<usize>,
+        /// Write every repeat event to this file as NDJSON.
+        #[arg(long, value_name = "FILE", conflicts_with = "timing_only")]
+        repeat_events: Option<PathBuf>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture overhead (RM-02): matched runs without and with recording, from their render telemetry.
+    #[command(after_help = MOTION_OVERHEAD_HELP)]
+    Overhead {
+        /// A session recorded without capture (repeatable; paired in order with --with).
+        #[arg(long, required = true)]
+        without: Vec<PathBuf>,
+        /// A session of the same workload with capture (repeatable).
+        #[arg(long, required = true)]
+        with: Vec<PathBuf>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// A bounded synthetic render loop that writes a session, with or without recording it.
+    #[command(hide = true)]
+    Workload {
+        /// A new or empty directory. Files are published without replacing anything; a name
+        /// another writer created during the run fails it (exit 1), and that file is kept.
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 3.0)]
+        seconds: f64,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value = "1280x720")]
+        size: String,
+        /// Encode every frame (the recording) and log the captures.
+        #[arg(long)]
+        record: bool,
+        #[arg(long, default_value = "workload")]
+        build: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Read a session (or a bare video) and report its timing, declarations, trace coverage and errors.
     #[command(after_help = MOTION_VALIDATE_HELP)]
     Validate {
@@ -758,7 +927,10 @@ fn run(cli: Cli) -> Result<()> {
                 print!("{}", product::sheet_text(&m))
             }
         }
-        Cmd::Analyze { video, out, budget_tokens, profile, scan, motion, cost_model: cm, extract_wav, brief, final_state, json } => {
+        Cmd::Analyze { video, out, budget_tokens, profile, scan, motion, cost_model: cm, extract_wav, brief, final_state, repeat, json } => {
+            if final_state && repeat.repeat_details {
+                return Err(retina::motion::validate::UsageError("--repeat-details reads every frame; --final-state reads only the end".into()).into());
+            }
             let content = Content::parse(&profile).context("--profile must be auto, ui, talk, gameplay or general")?;
             let scan = retina::digest::ScanMode::parse(&scan).context("--scan must be auto, full or keys")?;
             let analyze = if final_state {
@@ -778,6 +950,7 @@ fn run(cli: Cli) -> Result<()> {
                 extract_wav,
                 tuning: Default::default(),
                 scan,
+                repeat: repeat.request(),
             })?;
             if json {
                 println!("{m}")
@@ -785,7 +958,10 @@ fn run(cli: Cli) -> Result<()> {
                 print!("{}", product::analyze_text(&m))
             }
         }
-        Cmd::Inspect { video, at, frame, window, frames, crop, out, scale, max_frames, stats_only, top, per_frame, cost_model: cm, json } => {
+        Cmd::Inspect { video, at, frame, window, frames, crop, out, scale, max_frames, stats_only, top, per_frame, repeat, cost_model: cm, json } => {
+            if repeat.repeat_details && !stats_only {
+                return Err(retina::motion::validate::UsageError("--repeat-details needs --stats-only (with --window or --frames)".into()).into());
+            }
             let window = window.as_deref().map(product::parse_window).transpose()?;
             let frames = frames.as_deref().map(product::parse_frames).transpose()?;
             let crop = crop.as_deref().map(product::parse_crop).transpose()?;
@@ -803,6 +979,7 @@ fn run(cli: Cli) -> Result<()> {
                 stats_only,
                 top,
                 per_frame,
+                repeat: repeat.request(),
             })?;
             if json {
                 println!("{m}")
@@ -818,9 +995,9 @@ fn run(cli: Cli) -> Result<()> {
                 print!("{}", product::audio_text(&m))
             }
         }
-        Cmd::Qa { video, require_audio, no_audio, brief, json } => {
+        Cmd::Qa { video, require_audio, no_audio, brief, repeat, json } => {
             let qa = if brief { retina::qa::qa_brief } else { retina::qa::qa };
-            let m = qa(&retina::qa::QaOpts { video, require_audio, no_audio })?;
+            let m = qa(&retina::qa::QaOpts { video, require_audio, no_audio, repeat: repeat.request() })?;
             if json {
                 println!("{m}")
             } else {
@@ -887,8 +1064,51 @@ fn run(cli: Cli) -> Result<()> {
             if scenario == retina::motion::fixtures::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::motion::fixtures::write_set(&out)?;
+            } else if scenario == retina::motion::rm02::SCENARIO {
+                anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
+                retina::motion::rm02::write_set(&out)?;
+            } else if scenario == retina::gen::repeats::SCENARIO {
+                anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
+                retina::gen::repeats::write_set(&out)?;
             } else {
                 gen::generate(&scenario, seed, &out)?;
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Cadence { input, media, timing_only, repeat_search_window, repeat_events, json } } => {
+            let (r, valid) = retina::motion::cadence::cadence(&retina::motion::cadence::Opts {
+                input,
+                media,
+                timing_only,
+                search_window: repeat_search_window,
+                events: repeat_events,
+            })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::cadence::text(&r))
+            }
+            if !valid {
+                std::process::exit(3);
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Overhead { without, with, json } } => {
+            let r = retina::motion::overhead::overhead(&without, &with)?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::overhead::text(&r))
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Workload { out, seconds, fps, size, record, build, json } } => {
+            let (w, h) = size
+                .split_once('x')
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+                .ok_or_else(|| retina::motion::validate::UsageError("--size is WIDTHxHEIGHT".into()))?;
+            let r = retina::motion::overhead::workload(&retina::motion::overhead::WorkloadOpts { out, seconds, fps, width: w, height: h, record, build })?;
+            if json {
+                println!("{r}")
+            } else {
+                println!("{}", r["out"].as_str().unwrap_or(""))
             }
         }
         Cmd::Motion { cmd: MotionCmd::Validate { input, media, timeline, json } } => {

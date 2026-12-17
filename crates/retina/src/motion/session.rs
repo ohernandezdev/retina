@@ -117,7 +117,14 @@ pub struct Manifest {
     pub region_ids: Vec<String>,
     /// Telemetry channels declared.
     pub channels: Vec<String>,
+    /// Each channel's role (RM-02: `render_frame`, `capture_frame`, `intent_motion`), source
+    /// and unit, in the order of `channels`.
+    pub roles: Vec<Option<&'static str>>,
+    pub sources: Vec<&'static str>,
+    pub units: Vec<String>,
     pub capture_permission: Option<String>,
+    /// The frame rate the application aimed at, `num/den` frames per second (RM-02).
+    pub target_rate: Option<(u64, u64)>,
     pub echo: Map<String, Value>,
 }
 
@@ -139,7 +146,11 @@ impl Manifest {
             anchors: vec![],
             region_ids: vec![],
             channels: vec![],
+            roles: vec![],
+            sources: vec![],
+            units: vec![],
             capture_permission: None,
+            target_rate: None,
             echo: Map::new(),
         }
     }
@@ -150,7 +161,7 @@ impl Manifest {
     }
 }
 
-const KNOWN: [&str; 24] = [
+const KNOWN: [&str; 25] = [
     "schema",
     "mode",
     "media",
@@ -175,6 +186,7 @@ const KNOWN: [&str; 24] = [
     "capture",
     "description",
     "notes",
+    "target_rate",
 ];
 
 fn type_name(v: &Value) -> &'static str {
@@ -421,6 +433,15 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
             issues.error("field_invalid", "seed must be an integer or a string", &at("seed"));
         }
     }
+    if let Some(v) = o.get("target_rate") {
+        match (v.get("num").and_then(|n| pos_int(n, u32::MAX as u64)), v.get("den").and_then(|d| pos_int(d, u32::MAX as u64))) {
+            (Some(n), Some(d)) if v.as_object().is_some_and(|x| x.len() == 2) => {
+                m.target_rate = Some((n, d));
+                echo.insert("target_rate".into(), json!({"num": n, "den": d, "fps": super::r9(n as f64 / d as f64)}));
+            }
+            _ => issues.error("field_invalid", "target_rate is {\"num\": frames, \"den\": seconds}, positive integers", &at("target_rate")),
+        }
+    }
     // Free-form metadata, echoed without its labels (removed above).
     if let Some(v) = o.get("build") {
         if v.is_string() || v.is_object() {
@@ -663,6 +684,11 @@ fn regions(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>, i
     echo.insert("regions".into(), Value::Array(out));
 }
 
+/// Telemetry roles that `motion cadence` reads (RM-02): one row per frame the application
+/// rendered or presented; one row per frame the recorder captured; the intended motion (1) or
+/// hold (0) from that row on.
+pub const ROLES: [&str; 3] = ["render_frame", "capture_frame", "intent_motion"];
+
 fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>, issues: &mut Issues, file: &str) {
     let at = |f: &str| At::file(file).field(f);
     let Some(v) = v else { return };
@@ -678,7 +704,7 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
             issues.error("telemetry_invalid", format!("{f} is not an object"), &at(&f));
             continue;
         };
-        unknown_keys(o, &f, &["channel", "unit", "source", "description"], issues, file);
+        unknown_keys(o, &f, &["channel", "unit", "source", "description", "role"], issues, file);
         let ch = x.get("channel").and_then(Value::as_str).filter(|s| !s.is_empty());
         let unit = x.get("unit").and_then(Value::as_str).filter(|s| !s.is_empty());
         let source = x.get("source").and_then(Value::as_str);
@@ -690,6 +716,20 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
             issues.error("telemetry_invalid", format!("channel `{}` is declared twice", quote(ch)), &at(&f));
             continue;
         }
+        let role = match x.get("role") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(r)) => match ROLES.iter().find(|k| **k == r.as_str()) {
+                Some(k) => Some(*k),
+                None => {
+                    issues.error("telemetry_invalid", format!("{f}.role `{}` is not {}", quote(r), ROLES.join(", ")), &at(&format!("{f}.role")));
+                    continue;
+                }
+            },
+            Some(v) => {
+                issues.error("telemetry_invalid", format!("{f}.role is {}, not a string", type_name(v)), &at(&format!("{f}.role")));
+                continue;
+            }
+        };
         let source = match source {
             Some(s @ ("engine" | "os" | "browser" | "recorder" | "device")) => s,
             Some(s) => {
@@ -703,7 +743,21 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
             None => "unknown",
         };
         m.channels.push(ch.to_string());
-        out.push(json!({"channel": ch, "unit": unit, "source": source}));
+        m.roles.push(role);
+        m.sources.push(match source {
+            "engine" => "engine",
+            "os" => "os",
+            "browser" => "browser",
+            "recorder" => "recorder",
+            "device" => "device",
+            _ => "unknown",
+        });
+        m.units.push(unit.to_string());
+        let mut c = json!({"channel": ch, "unit": unit, "source": source});
+        if let Some(r) = role {
+            c["role"] = json!(r);
+        }
+        out.push(c);
     }
     echo.insert("telemetry".into(), Value::Array(out));
 }

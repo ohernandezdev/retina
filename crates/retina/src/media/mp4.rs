@@ -259,6 +259,9 @@ pub struct NativeClock {
     pub pts: Vec<i64>,
     /// BlockDuration or DefaultDuration, else the time to the next frame, rounded to ticks.
     pub dur: Vec<i64>,
+    /// The track's DefaultDuration, nanoseconds, when it has one (stored rounded to the
+    /// nanosecond, sometimes to the tick).
+    pub default_ns: Option<u64>,
 }
 
 impl Track {
