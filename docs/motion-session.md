@@ -373,7 +373,7 @@ One robust fit gives the translation and scale. RANSAC hypotheses are scored by 
 - `flow` (the default): pyramidal Lucas-Kanade.
 - `block`: an exhaustive search for the best normalized correlation at each pyramid level, with a parabolic sub-pixel step.
 
-`method.search_bound_working_px` (48) and `method.tracker_reach_working_px` are theoretical bounds. The reach observed on the RM-03 expanded set is in [bench/motion/rm03](../bench/motion/rm03/README.md#observed-reach). Pictures wider or taller than `--max-side` (1920 by default) are scaled down for the measurement, and working pixels scale with them. Results are reported in media pixels.
+`method.search_bound_working_px` (48) and `method.tracker_reach_working_px` are theoretical bounds. The reach observed on the RM-03 expanded set is in [bench/motion/rm03](../bench/motion/rm03/README.md#observed-reach). On those synthetic scenes both trackers followed pans of up to 48 px per pair and regions of 32 px or more moving up to 12 to 16 px per pair. Whether a 16 px region is followed depends on its texture more than its speed, and an object of 16 working pixels (a 48 px object at `--max-side 640` from 1080p) can be lost. Pictures wider or taller than `--max-side` (1920 by default) are scaled down for the measurement, and working pixels scale with them. Results are reported in media pixels.
 
 ### What it cannot establish
 

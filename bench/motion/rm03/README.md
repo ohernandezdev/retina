@@ -160,7 +160,7 @@ Protocol:
 2. Develop the fixes. The independent review's own scenes (read only) are counterexamples to check against.
 3. Run seeds 3 and 1 on the final code, both trackers in matched serial order. Choose the default with the rule below, applied to seed 3, the expanded set. Seed 1 is reported for continuity.
 4. Run seed 2 once, at the end, to reproduce and report. Nothing is tuned on it.
-5. Report the observed reach apart from the theoretical search bound. The observed reach is, per tracker, the largest speed of the region and pan grids at which every pair of the case is measured within tolerance. The search bound is the `reach_working_px` the command reports.
+5. Report the observed reach apart from the theoretical search bound. The observed reach is, per tracker, the largest speed of the region and pan grids at which every pair of the case is measured within tolerance. The theoretical bounds are the `method.search_bound_working_px` and `method.tracker_reach_working_px` the command reports.
 
 ## Choosing the default tracker
 
@@ -171,3 +171,64 @@ Both trackers get the same points, windows, validity checks and fits. The rule, 
 3. If coverage differs by at most 2 percentage points, the one with less CPU time per pair.
 
 Timing uses matched serial runs on one machine: per scene, one untimed warm-up per tracker, then the order block, flow, flow, block (twice by default), with the same thread settings; the medians are kept. Every run's report must be identical apart from its timing field.
+
+## Result of the comparison (review fixes)
+
+Final code, `scripts/motion_rm03_eval.py` with its default matched serial order (one warm-up, then block, flow, flow, block, twice). Every row is scored on the truth denominators, which are the same for both trackers. A failure is an inaccurate estimate or an estimate made where abstention was required.
+
+| Set | Tracker | Scored rows | Failures | Usable coverage | Median CPU ms/pair | Max RSS MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| seed 3 (decision) | block | 1,482 | 3 | 0.9862 | 389 | 256 |
+| seed 3 (decision) | flow | 1,482 | 0 | 0.9942 | 55 | 168 |
+| seed 1 (continuity) | block | 2,818 | 1 | 0.9850 | 550 | 255 |
+| seed 1 (continuity) | flow | 2,818 | 0 | 0.9863 | 76 | 254 |
+| seed 2 (held out, run once) | block | 2,818 | 2 | 0.9823 | 545 | 254 |
+| seed 2 (held out, run once) | flow | 2,818 | 0 | 0.9843 | 79 | 243 |
+
+On seed 3 the failures differ by 3 of 1,482 (0.2 %) and the coverage by 0.8 points, both within the 2 % margins. The rule therefore picks **flow** at step 3: about 7x less CPU per pair. Flow also has no failure on any of the three sets. Every block failure is a region scale error of 0.011 to 0.016 (tolerance 0.01) on a box of 24 to 40 px: `x-portrait-reg32-v9`, `x-panel-rest`, `occlusion-full-moving` and `occlusion-partial`. Displacement was within tolerance in each of them.
+
+By kind of row, seed 3:
+
+| Rows | Tracker | Correct | Inaccurate | Abstained where measurable | Endpoint error median / max (px) | Scale error max | Scale unknown | Scale coverage |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| global | block | 441 | 0 | 0 | 0.014 / 0.060 | 0.0002 | 0 | 1.0 |
+| global | flow | 441 | 0 | 0 | 0.0006 / 0.018 | 0.0001 | 0 | 1.0 |
+| regions | block | 426 | 3 | 9 | 0.025 / 0.315 | 0.0118 | 123 | 0.687 |
+| regions | flow | 433 | 0 | 5 | 0.008 / 0.244 | 0.0044 | 101 | 0.754 |
+| residuals | block | 417 | 0 | 9 | 0.031 / 0.298 | - | - | - |
+| residuals | flow | 421 | 0 | 5 | 0.008 / 0.240 | - | - | - |
+| differentials | both | 0 | 0 | 13 | - | - | - | - |
+
+The 13 measurable differentials are all in `x-zoom-tiny-ref`: a 12x12 and a 14x14 world card under a 2 % zoom. Neither box has a scale, and the picture zooms, so neither the scale ratio nor the displacement difference is justified, and the command says `not_justified`. The code under review showed 9 (block) and 6 (flow) of them as correct only because it reported both unfitted scales as 1.0, which is also the true ratio. The other 5 and 8 were inaccurate.
+
+The same evaluation on the code under review (`73cc059`, seed 3, one timed repetition) gave block 88 failures and flow 62, with coverage 0.881 and 0.836. The rule then picked block at step 2. Flow abstained on most or all pairs of `x-reg16-v9`, `x-reg16-v12`, `x-reg32-v9`, `x-reg48-v12` and `x-reg32-v12-broad`, and on every pair of the narrow-band pans of 16, 24 and 32 px per pair. Both trackers had inaccurate region scales on 16 px boxes (for example 6 of 11 pairs of `x-reg16-v6` with flow), and both measured the mixed box where abstention was required (10 pairs each).
+
+## Observed reach
+
+Search bounds, in working pixels: the coarse search covers ±48 (`search_bound_working_px`) and refines from level 1 of the pyramid. The trackers' own reach without that start (`tracker_reach_working_px`) is a theoretical bound only. Observed reach, final code, both trackers alike unless stated. A cell is pairs measured within tolerance out of pairs; the rest are abstentions (no inaccurate estimates).
+
+| Motion | Seed 3 (frozen set) | Independent review's scenes |
+| --- | --- | --- |
+| Global pan, narrow band and broadband | 16, 24, 32 px/pair: 7/7 each | 8, 16, 24, 32, 48 px/pair: 7/7 each |
+| 1080p pan of 7.2 px/pair at `--max-side` 1920, 1280, 960, 900, 640 | 11/11 at each | 11/11 at each |
+| Regions of 32 and 48 px | 6, 9, 12 px/pair: 11/11 each (block: 10/11 in portrait at 9, a scale error) | 32 px at 3 to 16 px/pair, 48 px at 3 to 12: 9/9 each |
+| Regions of 24 px | - | 2.6, 5.1, 7.7, 10.2 px/pair: 15/15 each; 15.4 px/pair: 13/15 |
+| Regions of 16 px | 6: 11/11; 9: flow 6/11, block 2/11; 12: 11/11 | 3: 9/9; 6: flow 2/9, block 6/9; 9: 9/9; 12: flow 6/9, block 8/9 |
+| 48 px object in the 1080p scene | measured at every `--max-side` | lost at 640 (16 working px) |
+
+So global motion and regions of 32 px or more were followed up to the fastest speed tested. A 16 px region is followed or not depending on its texture, not on its speed: a 16 px box on a fine texture holds too few points that survive the validity checks. When it is not followed it abstains (`no_correspondence`, then `region_lost`); a lost region is taken up again only where it was held. The review's `small-moving-bg` (a 16 px object on a fine texture over a moving background) is measured on 2 (flow) and 1 (block) of 39 pairs, as before the fixes. A region's scale needs a box of about 24 px: every 16 px region has `scale` null.
+
+## Time and memory
+
+Median CPU time per pair over all scenes, all threads (decode plus 4 worker threads), test-profile binary, shared host at load 13 to 16: see the comparison above. Flow costs about 55 to 80 ms per pair and block about 390 to 550 ms. Those numbers compare the trackers on matched serial runs; they are not publishable timings.
+
+Peak RSS for a long video: a 1280x720 30 fps H.264 test pattern (`testsrc2`, 100 s), 3 targets, measured with `/usr/bin/time`:
+
+| Pairs analysed | Pairs listed | flow MiB | block MiB |
+| --- | --- | --- | --- |
+| 119 | 119 | 256 | 244 |
+| 1,199 | 1,199 | 271 | 278 |
+| 2,000 | 2,000 | 294 | - |
+| 2,999 | 2,000 | 299 | - |
+
+Memory grows with the listed report (about 20 KB per pair with 3 regions) until 2,000 pairs, then stays nearly flat (+4.5 MiB from 2,000 to 2,999 pairs). The rest is the two picture pyramids and the 64 MiB queue of decoded pictures. Most regions of the test pattern are unknown (flat colours), which does not change what is kept per pair.
