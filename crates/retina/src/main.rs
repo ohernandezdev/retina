@@ -739,11 +739,11 @@ enum Cmd {
     /// Retina Motion set (motion-rm01) or the repeat evidence controls (repeats-m05).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "repeats-m05"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "motion-rm04", "repeats-m05"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
-        /// Where the files go. motion-rm03 needs a new path: anything already there is refused
+        /// Where the files go. motion-rm03 and motion-rm04 need a new path: anything already there is refused
         /// (exit 2) and left as it was, and the set is published there only when complete.
         #[arg(long)]
         out: PathBuf,
@@ -1169,6 +1169,8 @@ fn run(cli: Cli) -> Result<()> {
                 retina::motion::rm02::write_set(&out)?;
             } else if scenario == retina::motion::rm03::SCENARIO {
                 retina::motion::rm03::generate(&out, seed)?;
+            } else if scenario == retina::motion::rm04::SCENARIO {
+                retina::motion::rm04::generate(&out, seed)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;

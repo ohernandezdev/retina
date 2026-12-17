@@ -18,6 +18,7 @@ pub mod paths;
 pub mod regions;
 pub mod rm02;
 pub mod rm03;
+pub mod rm04;
 pub mod session;
 pub mod timing;
 pub mod trace;

@@ -1,0 +1,151 @@
+# RM-04 synthetic controls and evaluation
+
+These scenes belong to [Retina Motion RM-04](../../../docs/retina-motion.md#rm-04--track-regions-and-detect-discontinuities). A fixed-step 2-D compositor in code (`crates/retina/src/motion/rm04.rs`) draws them. Nothing is recorded from a real application, nothing here is a demonstration, and no result here is a performance claim. The scenes exist to test the detector against discontinuities that are known exactly, and against scenes that tempt a detector without holding one.
+
+```sh
+retina gen --scenario motion-rm04 --seed 1 --out rm04
+retina motion track rm04/gap-1f --target r1 --json
+python3 scripts/motion_rm04_eval.py --retina target/release/retina --work rm04-eval
+python3 scripts/rm04_score.py rm04-eval/reports/gap-1f.json rm04/labels/gap-1f.json
+```
+
+Seed 1 is the development set. Seed 2 is a held-out variant: every texture is drawn again, every layer starts 0.37 px further right and moves 10 % faster. Its event frames are the same. It is run once, at the end, and nothing is tuned on it.
+
+This file, the renderer, the scorer and the evaluation script were committed before the detector was written or tuned. The criteria below are not relaxed after the evaluation.
+
+## What the detector gets, and what it never gets
+
+Each scene writes:
+
+- `rm04/<scene>/clip.webm`: lossless VP9 (the decoded luma equals the drawn luma) with the presentation timestamps, 1 ms ticks.
+- `rm04/<scene>/session.json`: a `motion/0.1` manifest with the media, its timing (`fixed_offscreen` with the step, or `imported` for irregular timing) and neutral region boxes `r1`, `r2` at the first frame, in media pixels. A region may name the trace object it shows (`target`): that is what an application would declare, never an expected event.
+- `rm04/<scene>/events.jsonl` (trace scenes only): what the engine did (animation runs, presses, releases, consumption), and `anchors` in the manifest when the scene is aligned.
+- `rm04/labels/<scene>.json` and `rm04/labels/index.json`: the truth, for evaluation only. No session references them and no command reads them.
+
+The command line gets only the session and the region ids (`--target r1 --target r2`, from the index's `cli`). A test changes and deletes every label file between two runs and checks that the reports are identical apart from the timing field.
+
+## Renderer conventions
+
+- Screen space is media pixels: the origin at the top-left corner, x right, y down. Pixel `(i, j)` covers `[i, i+1) x [j, j+1)` and averages 2x2 samples.
+- A layer is a textured rectangle placed by its centre and a uniform scale. A world layer moves with the camera; a screen layer does not. Layers are composited in `z` order with their opacity.
+- A shot is a background, a camera and layers. A frame shows one shot, a hard cut to the next, or a dissolve (linear weights).
+- Frame `k` shows the state at its presentation time. A missing layer, a flash and a content change are given per frame.
+
+Scenes are 320x180, 48 frames at 30 fps, unless noted. Layers are 40x40 (48x48 for scale and release scenes) value-noise textures over a value-noise background.
+
+## Scenes
+
+The category is the false-alarm category of the scene. `positive` scenes hold the events listed.
+
+| Scene | Category | What happens | Truth events |
+| --- | --- | --- | --- |
+| `clean-still`, `clean-ease`, `rate60-clean` (60 fps, 96 frames) | clean | A still card; a card easing across; the same at 60 fps. | none |
+| `camera-pan` | camera | The camera pans 3 px per frame; the card belongs to the world. | none |
+| `title-still` | still_title | A 120x28 title on a still background. | none |
+| `fade-global`, `overlay-fade-ok` | fade | The picture dims to 50 % over frames 12 to 36 while a card moves. | none |
+| `hold-planned` | hold | Moves, holds for 16 frames, moves again. | none |
+| `overshoot` | overshoot | Ease-out-back: overshoots about 10 % and settles. | none |
+| `reversal-smooth`, `reversal-pause`, `bounce` | reversal | A sinusoidal back-and-forth; right at 4 px per frame, the same place at frame 21 (one sample of pause), then left; a ball bouncing (restitution 0.75). | none |
+| `occlusion-partial`, `occlusion-full`, `occlusion-pop` | occlusion | A bar slides over 40 % of a still card; a larger panel slides over it and away; a larger panel appears over it at frame 20 and goes at frame 28. | `occlusion` (from the drawn visibility) |
+| `scale-smooth` | smooth_scale | A 48 px card grows smoothly from 1 to 1.3. | none |
+| `layer-sync` | layer_sync | A card and its label move together. | none |
+| `competing-panel` | composition | A panel covering 60 % of the width slides in while the target moves down. | none |
+| `competing-twin` | identity | The card is gone over frames 16 to 29 and returns elsewhere at frame 30, where an identical card is already in view. | `disappearance` 16; `reappearance` 30 marked `abstain` (identity not observable) |
+| `title-change` | positive | The title's content changes at frame 24. | `content_change` 24 |
+| `reversal-jump` | positive | As `reversal-pause`, but the reversal restarts 28 px further back at frame 21. | `position_jump` 21 |
+| `gap-1f`, `gap-2f`, `gap-1f-fade` | positive | A moving card is missing at frame 24 (and 25); the third during the global fade. | `transient_gap` 24 |
+| `disappear` | positive | The card is gone from frame 30. | `disappearance` 30 |
+| `disappear-reappear`, `reappear-elsewhere` | positive | The card is gone over frames 16 to 29 and returns at frame 30, in place or 100 px to the right. | `disappearance` 16, `reappearance` 30 |
+| `flash-region-bright`, `flash-region-dark` | positive | The card alone is 70 luma brighter at frame 24, or 70 darker at frames 24 and 25. | `flash` (region) 24 |
+| `flash-global-bright`, `flash-global-dark` | positive | The whole picture is 60 luma brighter, or 0.45 times as bright, at frame 24. | `flash` (global) 24 |
+| `pos-jump`, `rate60-jump` (60 fps), `vfr-jump` (irregular) | positive | A steadily moving card jumps 30 px at frame 24 (48 at 60 fps). | `position_jump` |
+| `scale-step`, `scale-step-dim`, `scale-step-fade` | positive | A 48 px card steps from scale 1 to 1.3 at frame 24: alone, while the picture dims, while the layer fades to 60 % opacity. | `scale_jump` 24 |
+| `layer-delay`, `layer-delay-60` | positive | A label follows its card two frames late (30 and 60 fps). | `layer_lag` r1 to r2, 2 frames |
+| `camera-pan-jump` | positive | Under the pan, the world card jumps 24 px at frame 24. | `position_jump` r1 24 |
+| `camera-jump` | positive | Under the pan, the whole picture jumps 30 px at frame 24. | `position_jump` global 24 (no region at fault) |
+| `vfr-smooth` | timing | Intervals of 20 to 45 ms, constant velocity. | none |
+| `timing-gap` | timing | Frames 20 to 23 of a 30 fps clip are missing. | `timing_gap` 20 |
+| `cut-hard`, `cut-same-layout` | hard_cut | A hard cut at frame 24 to another scene; in the second, an identical card 60 px away after the cut. | `cut` 24 |
+| `dissolve`, `dissolve-moving` | dissolve | A dissolve over frames 18 to 29 to a scene without the card (still, or moving 2 px per frame). | `dissolve` 18 |
+| `trace-jump-aligned`, `-unaligned`, `-offset-only` | positive | A run `card.move` interrupted at engine frame 20 by `card.back`, which restarts 28 px further back. Two anchors, none, one. | `position_jump` 21, associated with `card.back#2` only when aligned |
+| `trace-overlap` | positive | Two overlapping runs of `card.pulse` on the card when it jumps at frame 24. | `position_jump` 24, association ambiguous |
+| `trace-live`, `trace-frozen`, `trace-removed` | trace (removed: positive) | The trace declares `card.move` over engine frames 8 to 26; the card moves (live), does not (frozen), or is removed at frame 12. | claim `visible` (0.6 s), `not_visible`, `unknown`; removed: `disappearance` 12 |
+| `release-*` (10 scenes) | release | A 48 px button pressed at engine frame 10 (scale to 0.85), released at 20, back by frame 27. Variants: a second touch on another button at 22 to 30, never returning, cancelled, removed after release, a gesture on an undeclared target, two regions declaring the same target, no trace, a pause on the way back (back by 32), no anchors. | release rows (see below) |
+
+## Label policy
+
+These definitions are the truth's, set from the renderer's own state:
+
+- `first` is the first display frame that shows the event; `end` is exclusive.
+- `transient_gap`: a region's layer is not drawn for 1 to 3 frames and then is. Longer: `disappearance` (from the first missing frame to its return or the end) and `reappearance` (the first frame back).
+- `occlusion`: a maximal run of frames where the region's layer is drawn but less than 75 % of it is on top; `full` when some frame shows under 5 %.
+- `flash`: a temporary luma change that returns, with its direction; `region` when only the region's layer changes, `global` when the whole picture does.
+- `position_jump`, `scale_jump`: the first frame after the step. `global` when the whole picture moved.
+- `dissolve`: the first blended frame. `cut`: the first frame of the new shot. `timing_gap`: the first frame after the missing ones.
+- `layer_lag`: the leader, the follower and the lag in frames.
+- A truth event marked `abstain` must not be claimed: its identity is not observable from the pixels.
+- An event's box is its region's layer box at `first` (where it is, or would be when it is not drawn); a global event's is the picture.
+- Releases: `returned` with the first frame whose pair shows the control changing after the release (`first_return`) and the first frame from which it stays still until the end (`settle`); `no_return`, `not_visible`, `no_region` (the gesture's target is declared by no region), `ambiguous_owner` (by two), `no_trace`, `unaligned`.
+- Claims: `visible` (the declared motion is seen, with its visible duration), `not_visible` (the region is visible and still throughout), `unknown` (the region is not observable during part of the run).
+
+## What the scorer reads from a report
+
+`scripts/rm04_score.py` reads `events[]` (`class`, `status`, `scope`, `region`, `frames`, `pts_s`, `box`, `direction`, `leader`, `follower`, `lag_frames`, `association`), `tracks.<id>.pieces[]` (`from`, `to`, `start.reason`) and `tracks.<id>.observations[]` (`pos`, `state`), `releases[]` (`region`, `pointer`, `status`, `first_return.frame`, `settle.frame`) and `claims[]` (`region`, `run`, `status`, `visible_s`). A report that lists only part of its events or observations is refused.
+
+## Matching rules
+
+Fixed before the detector was written.
+
+- A **candidate** (`status: "candidate"`) of a scored class matches a truth event when the class and the scope agree, the region agrees (or both are global; for `layer_lag` the leader and follower), and:
+  - its first frame is within the class tolerance of the truth's: 1 frame, except `dissolve` (2) and `occlusion` (3);
+  - for a region event, the IoU of its box with the truth's box is at least 0.3;
+  - for a `flash`, the direction agrees;
+  - for a `layer_lag`, its lag is within 0.5 frames of the truth's.
+- Each truth event takes the matching candidate with the smallest frame error (then the largest IoU). Every other candidate that matches the same truth is a **duplicate**. Every candidate that matches no truth event is a **false positive**, counted by the scene's category.
+- A truth event without a match is **abstained** when an `undetermined` entry of the same region (or global), and of the same class or none, overlaps its frames within the tolerance; otherwise **missed**.
+- A truth event marked `abstain`: a matching candidate is an `unearned_identity` failure; otherwise a correct abstention.
+- Scored classes: `cut`, `dissolve`, `flash`, `position_jump`, `scale_jump`, `transient_gap`, `disappearance`, `reappearance`, `content_change`, `timing_gap`, `occlusion`, `layer_lag`. Other classes a report may hold (such as `fade`) are informational and not scored.
+
+## Failures
+
+Counted apart from the classes:
+
+| Failure | When |
+| --- | --- |
+| `fabricated_observation` | An observation in state `visible` at a frame where less than 20 % of the region's layer is drawn on top. |
+| `continuity_across_blind` | A track piece spans a frame where less than 5 % of the layer is on top. |
+| `continuity_across_cut` | A track piece spans a cut. |
+| `unearned_identity` | A piece reacquired after a cut, or where the identity is not observable, or a claimed `abstain` event. |
+| `unearned_attribution` | An association with one run, or with candidates, where the truth expects none (no usable alignment); one run where it expects ambiguity, or a run outside those allowed; a region blamed for a global event (a region candidate of the class within a frame of a global truth event). |
+
+## Metrics and their denominators
+
+| Metric | Numerator | Denominator |
+| --- | --- | --- |
+| Recall of a class | detected truth events of the class | truth events of the class (abstain-only ones apart) |
+| Misses, abstentions | truth events missed, abstained | the same |
+| False positives of a category | candidates matching no truth (duplicates included) on the scenes of that category | the scenes of that category (reported as raw counts) |
+| Frame error | first frame of the candidate minus the truth's | detected events (not `layer_lag`) |
+| Time error | the candidate's first presentation time minus the truth's | the same |
+| IoU | box overlap | detected region events |
+| Release responses, claims | rows right | truth rows |
+| Associations | correct, acceptable ambiguity, missed, unearned | detected events whose truth has an association expectation |
+
+CPU time and peak RSS are measured per run of the command (`wait4`) by the evaluation script, with the median of two runs per scene. Both runs must give the same report apart from its timing field.
+
+## Acceptance criteria
+
+Fixed before the detector was written, for seed 1, and reported on seed 2 as a held-out check:
+
+1. Recall of every class at least 0.9.
+2. No false positive on any scene of the categories `clean`, `camera`, `still_title`, `fade`, `hold`, `overshoot`, `reversal`, `occlusion`, `smooth_scale`, `layer_sync`, `composition`, `identity`, `timing`, `hard_cut`, `dissolve`, `trace` and `release`. False positives on `positive` scenes are reported.
+3. At least 80 % of detected events (not `layer_lag`) at the exact frame, and a median IoU of at least 0.6.
+4. No fabricated observation, no continuity across a blind interval or a cut, no unearned identity or attribution.
+5. Every release response and trace claim right.
+6. The required run found (alone, or among an allowed ambiguity) wherever the alignment allows it, and nothing attributed where it does not.
+
+Determinism (two runs identical) and label independence (labels changed or removed, reports identical) are checked by the evaluation script and the `motion_track` test.
+
+## Results
+
+Not evaluated yet.
