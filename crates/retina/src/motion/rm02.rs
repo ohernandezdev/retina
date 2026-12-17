@@ -72,6 +72,11 @@ fn mp4(path: &Path, content: &[u32], durs: Option<(&[u32], u32)>) -> Result<()> 
 /// Lossless VP9 in WebM (1 ms ticks): picture `content[i]` at frame `i`, block times `ms`
 /// (default: 1/30 s apart). Decoded samples equal the drawn ones, so copies are exact.
 fn webm(path: &Path, content: &[u32], ms: Option<&[i64]>) -> Result<()> {
+    webm_dd(path, content, ms, None)
+}
+
+/// `webm` with a Matroska DefaultDuration (nanoseconds) in the track header.
+fn webm_dd(path: &Path, content: &[u32], ms: Option<&[i64]>, default_ns: Option<u64>) -> Result<()> {
     let mut img = Rgb::new(W, H);
     let pics: Vec<_> = content
         .iter()
@@ -84,7 +89,7 @@ fn webm(path: &Path, content: &[u32], ms: Option<&[i64]>) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    vp9::write_webm_at(path, &pics, ms.unwrap_or(&def), FPS as u32, None, None)
+    vp9::write_webm_at(path, &pics, ms.unwrap_or(&def), FPS as u32, None, default_ns)
 }
 
 fn ts(x: f64) -> String {
@@ -544,6 +549,43 @@ pub fn write_set(root: &Path) -> Result<Value> {
     live(&d, an, true, usual(n, |_| false, |_| false), json!({}))?;
     cases.push(json!({"case": "anchors-same-moment", "input": "anchors-same-moment", "alignment": "offset_only", "offset_s": -100.0,
         "offset_within": [-100.0015, -99.9985], "anchors_used": [0, 1, 2]}));
+
+    // ---- controls added after the review of 8e6dfe6 ----
+
+    // F4: variable spacing in a WebM whose DefaultDuration says 60 fps. The muxer's nominal rate
+    // is not evidence of missing frames: the intervals of 2 and 6 nominal periods (33, 34, 100,
+    // 33, 100 ms) are listed as ambiguous only; nothing is missing, uncovered or blamed.
+    let d = root.join("vfr-default-duration");
+    let ms: Vec<i64> = vec![0, 17, 33, 67, 100, 117, 217, 233, 250, 283, 383, 400];
+    webm_dd(&d.join("clip.webm"), &(0..ms.len() as u32).collect::<Vec<_>>(), Some(&ms), Some(16_666_667))?;
+    let mut r = Rows::default();
+    for t in [0.0, 0.2, 0.4] {
+        r.intent(E0 + t, true);
+    }
+    let an = json!([{"engine_s": E0, "media_pts_s": 0.0, "uncertainty_s": 0.002, "reference": "a"}, {"engine_s": E0 + 0.4, "media_pts_s": 0.4, "uncertainty_s": 0.002, "reference": "b"}]);
+    let m = json!({
+        "schema": "motion/0.1", "mode": "realtime_device", "clock": "monotonic", "media": "clip.webm", "events": "events.jsonl",
+        "anchors": an, "telemetry": [{"channel": "intent", "unit": "flag", "source": "engine", "role": "intent_motion"}],
+    });
+    write(&d.join("session.json"), (serde_json::to_string_pretty(&m)? + "\n").as_bytes())?;
+    write(&d.join("events.jsonl"), r.text(None).as_bytes())?;
+    cases.push(json!({"case": "vfr-default-duration", "input": "vfr-default-duration", "alignment": "aligned", "constant_rate": "inconsistent",
+        "expected": null, "gaps_total": 0, "possible_total": 0, "ambiguous_total": 5, "missing_unknown": true, "no_events": true}));
+    // A 30 fps WebM with DefaultDuration and one dropped frame (45): the container alone gives a
+    // conditional count; capture rows that stop at the drop make it one missing frame.
+    let d = root.join("drop-default-duration");
+    let ks: Vec<u32> = (0..90).filter(|&k| k != 45).collect();
+    let ms: Vec<i64> = ks.iter().map(|&k| (k as f64 * 1000.0 / FPS).round() as i64).collect();
+    webm_dd(&d.join("clip.webm"), &ks, Some(&ms), Some(33_333_333))?;
+    cases.push(json!({"case": "drop-default-duration", "input": "drop-default-duration/clip.webm", "constant_rate": "inconsistent",
+        "expected": null, "gaps_total": 0, "possible_total": 0, "ambiguous_total": 1, "no_events": true}));
+    let d2 = root.join("drop-default-duration-capture");
+    std::fs::create_dir_all(&d2)?;
+    std::fs::copy(d.join("clip.webm"), d2.join("clip.webm"))?;
+    live(&d2, anchors_at(&[0.0, 89.0 / FPS]), true, usual(90, |_| false, |k| k == 45), json!({}))?;
+    cases.push(json!({"case": "drop-default-duration-capture", "input": "drop-default-duration-capture", "alignment": "aligned",
+        "expected": "capture_telemetry", "gaps_total": 1, "missing_frames": [1, 1],
+        "attribution": [{"observation": "timing_gap", "frames": [44, 45], "cause": "recorder_gap"}]}));
 
     // Matched runs without and with recording (frame work 4 ms, and 6 ms while recording), a
     // mismatched build, and too few rows.

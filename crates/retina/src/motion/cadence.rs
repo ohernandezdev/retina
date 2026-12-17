@@ -579,9 +579,14 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
     // Gaps are counted only when one constant rate at the expected period cannot explain the
     // timestamps: otherwise every interval is that rate, rounded.
     let classify = |n: &Nominal| fit_range_s.is_none() || !consistent_with_fit(n);
+    // A container period (Matroska DefaultDuration, the MP4 sample durations) is written by the
+    // muxer, not measured: on timestamps that fit no constant rate it may be a nominal rate of a
+    // variable-rate file, so it is used only when a constant rate confirms it. Otherwise what it
+    // would imply is listed as ambiguous, never as missing frames.
+    let confirmed = |n: &Nominal| fit_range_s.is_some() && consistent_with_fit(n);
     let expected: Option<Expected> = if let Some(n) = nominals.iter().find(|n| n.independent) {
         Some(Expected { period_s: n.period_s, bound_s: n.bound_s, source: n.source, classify: classify(n) })
-    } else if let Some(n) = nominals.iter().find(|n| consistent_with_fit(n)) {
+    } else if let Some(n) = nominals.iter().find(|n| confirmed(n)) {
         Some(Expected { period_s: n.period_s, bound_s: n.bound_s, source: n.source, classify: classify(n) })
     } else if let Some((lo, hi)) = fit_range_s {
         Some(Expected { period_s: (lo + hi) / 2.0, bound_s: (hi - lo) / 2.0, source: "timestamps_constant_rate", classify: false })
@@ -607,15 +612,20 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
             }
             Pixels::Unknown(why) => {
                 repeat = json!({"status": "unknown", "why": why});
-                if o.events.is_some() {
-                    repeat["events_written"] = json!(false);
-                }
             }
         }
     } else if sequence.is_some() {
         repeat = json!({"status": "unknown", "why": "image sequences are read by their file numbers only; their pictures are not compared in this version"});
     } else {
         repeat = json!({"status": "unknown", "why": "no media"});
+    }
+    // Requested events that no picture comparison produced: said so, and no file is touched.
+    if o.events.is_some() && events.is_none() {
+        repeat["events_written"] = json!(false);
+        repeat["events_why"] = json!(format!(
+            "no events were produced ({}); the --repeat-events file was not written and an existing one is unchanged",
+            repeat["why"].as_str().unwrap_or("pictures not compared")
+        ));
     }
 
     // ---- observations ----
@@ -639,8 +649,10 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
         } else {
             dup = md.pts.windows(2).filter(|w| w[1] == w[0]).count() as u64;
         }
-        // A container period that the timestamps contradict: what it would imply, as ambiguous.
-        for n in nominals.iter().filter(|n| !n.independent && !consistent_with_fit(n)) {
+        // A container period that the timestamps contradict, or that no constant rate confirms
+        // while nothing independent gives the period: what it would imply, as ambiguous.
+        let unconfirmed_basis = expected.is_none();
+        for n in nominals.iter().filter(|n| !n.independent && (!consistent_with_fit(n) || (unconfirmed_basis && !confirmed(n)))) {
             let (g, _, _) = classify_intervals(md, &Expected { period_s: n.period_s, bound_s: n.bound_s, source: n.source, classify: true });
             alt_gaps.extend(g.into_iter().map(|g| (g, n.source)));
         }
@@ -675,7 +687,15 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
                     "candidates": nominals.iter().map(|n| json!({"source": n.source, "period_s": r9(n.period_s), "bound_s": r9(n.bound_s), "rate_fps": r9(1.0 / n.period_s),
                         "independent_of_timestamps": n.independent, "consistent_with_timestamps": consistent_with_fit(n), "note": n.note})).collect::<Vec<_>>(),
                     "used": expected.as_ref().map(|e| json!({"source": e.source, "period_s": r9(e.period_s), "bound_s": r9(e.bound_s), "gaps_counted": e.classify})),
-                    "why_none": if expected.is_none() { json!("no declared step, no render telemetry, no container period and no constant rate: gaps cannot be counted") } else { Value::Null },
+                    "why_none": if expected.is_none() {
+                        if nominals.is_empty() {
+                            json!("no declared step, no capture or render telemetry, no container period and no constant rate: gaps cannot be counted")
+                        } else {
+                            json!("no declared step and no capture or render telemetry; the container's nominal period is not confirmed by a constant rate: gaps cannot be counted (see timing_gaps.ambiguous_against_container)")
+                        }
+                    } else {
+                        Value::Null
+                    },
                 },
             }),
         );
@@ -702,7 +722,11 @@ pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
                 "possible": possible.iter().take(LISTED).map(|g| gap_json(g)).collect::<Vec<_>>(),
                 "ambiguous_against_container": {
                     "total": alt_gaps.len(),
-                    "note": "intervals that would span missing frames at a container period the timestamps contradict: the timestamps also fit one constant rate",
+                    "note": if fit_range_s.is_some() {
+                        "intervals that would span missing frames at a container period the timestamps contradict: the timestamps also fit one constant rate"
+                    } else {
+                        "intervals that would span missing frames at the container's nominal period: the timestamps fit no constant rate and the container's period is written by the muxer, not measured, so these are conditional counts, not missing frames"
+                    },
                     "listed": alt_gaps.iter().take(LISTED).map(|(g, src)| { let mut v = gap_json(g); v["period_source"] = json!(src); v }).collect::<Vec<_>>(),
                 },
             }),

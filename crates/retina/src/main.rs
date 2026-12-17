@@ -289,9 +289,10 @@ and reports, apart:
                 explains them within the tick quantization, the expected frame period of the
                 recording and where it comes from (a declared step, the capture rows, a whole
                 multiple of the render rows that the media's median interval confirms, the
-                container), the render cadence apart (a recorder may keep one frame in k),
+                container when a constant rate confirms it), the render cadence apart (a recorder may keep one frame in k),
                 timing gaps counted against the recording's period (an interval the
-                quantization can explain is only a possible gap), and holds (exact copies of
+                quantization can explain is only a possible gap; against an unconfirmed
+                container period only ambiguous counts), and holds (exact copies of
                 the decoded samples) and pauses
   repeat_details  exact copies, near-identical changes and the stutter heuristic, as in
                 `qa --repeat-details`
@@ -309,7 +310,8 @@ and reports, apart:
                 alone is always unknown. A fixed simulation step never establishes a
                 realtime stall.
 --repeat-events FILE: refused (exit 2) when it names the manifest, the trace, the video or an
-image sequence's file, by any name; written only when the command succeeds.
+image sequence's file, by any name; written only when the command succeeds and pictures were
+compared (otherwise repeat_details.events_written is false, with events_why).
 Telemetry roles (manifest telemetry[].role): render_frame (one row per frame the application
 rendered), capture_frame (one row per frame the recorder captured), intent_motion (value 1:
 motion intended from this row on, 0: a hold). Without intent rows, animation runs stand in.
@@ -738,6 +740,8 @@ enum MotionCmd {
     /// A bounded synthetic render loop that writes a session, with or without recording it.
     #[command(hide = true)]
     Workload {
+        /// A new or empty directory. Files are published without replacing anything; a name
+        /// another writer created during the run fails it (exit 1), and that file is kept.
         #[arg(long)]
         out: PathBuf,
         #[arg(long, default_value_t = 3.0)]

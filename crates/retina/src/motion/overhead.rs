@@ -269,38 +269,288 @@ pub fn workload(o: &WorkloadOpts) -> Result<Value> {
     if !(0.5..=30.0).contains(&o.seconds) || !(1..=240).contains(&o.fps) || o.width < 16 || o.height < 16 || o.width > 1920 || o.height > 1080 {
         bail!(super::validate::UsageError("--seconds 0.5..30, --fps 1..240, a size from 16x16 to 1920x1080".into()));
     }
-    let created = prepare_out(&o.out)?;
-    let r = workload_into(o);
-    if r.is_err() && created {
-        // Nothing was published: the directory this run created goes too.
-        let _ = std::fs::remove_dir(&o.out);
+    let dest = Dest::prepare(&o.out)?;
+    let r = workload_into(o, &dest);
+    if r.is_err() {
+        // Only what this run made goes: its own staged and published files are already removed;
+        // the directories it created are removed when they are empty.
+        dest.remove_created();
     }
     r
 }
 
-/// The workload's destination: a new directory, or an existing empty one. Anything else is
-/// refused before any file is written (exit status 2). Returns whether it was created.
-fn prepare_out(out: &Path) -> Result<bool> {
-    let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
-    match std::fs::symlink_metadata(out) {
-        Ok(m) if m.file_type().is_symlink() => Err(usage(format!("--out {} is a symbolic link: give a new or empty directory", out.display()))),
-        Ok(m) if !m.is_dir() => Err(usage(format!("--out {} exists and is not a directory", out.display()))),
-        Ok(_) => {
-            if std::fs::read_dir(out)?.next().is_some() {
-                Err(usage(format!("--out {} is not empty: the workload writes a new session into a new or empty directory", out.display())))
-            } else {
-                Ok(false)
+/// The workload's destination: a new directory, or an existing empty one, opened once. Its
+/// files are created and published through that handle, so a directory renamed or replaced by a
+/// link during the run is never followed elsewhere.
+struct Dest {
+    dir: publish::Dir,
+    /// Directories this run created, outermost first.
+    created: Vec<PathBuf>,
+}
+
+impl Dest {
+    /// Anything but a new or empty directory is refused before any file is written (exit 2).
+    fn prepare(out: &Path) -> Result<Dest> {
+        let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
+        let mut created = vec![];
+        match std::fs::symlink_metadata(out) {
+            Ok(m) if m.file_type().is_symlink() => return Err(usage(format!("--out {} is a symbolic link: give a new or empty directory", out.display()))),
+            Ok(m) if !m.is_dir() => return Err(usage(format!("--out {} exists and is not a directory", out.display()))),
+            Ok(_) => {
+                if std::fs::read_dir(out)?.next().is_some() {
+                    return Err(usage(format!("--out {} is not empty: the workload writes a new session into a new or empty directory", out.display())));
+                }
+            }
+            Err(_) => {
+                // Each missing component, outermost first; one that appears meanwhile is not ours.
+                let mut missing: Vec<&Path> = out.ancestors().take_while(|a| !a.as_os_str().is_empty() && std::fs::symlink_metadata(a).is_err()).collect();
+                missing.reverse();
+                for d in missing {
+                    match std::fs::create_dir(d) {
+                        Ok(()) => created.push(d.to_path_buf()),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && d != out => {}
+                        Err(e) => {
+                            Dest { dir: publish::Dir::none(), created }.remove_created();
+                            bail!("--out {}: {e}", d.display());
+                        }
+                    }
+                }
             }
         }
-        Err(_) => {
-            std::fs::create_dir_all(out)?;
-            Ok(true)
+        match publish::Dir::open(out) {
+            Ok(dir) => Ok(Dest { dir, created }),
+            Err(e) => {
+                Dest { dir: publish::Dir::none(), created }.remove_created();
+                Err(usage(format!("--out {}: {e} (give a new or empty directory)", out.display())))
+            }
+        }
+    }
+
+    fn remove_created(&self) {
+        for d in self.created.iter().rev() {
+            // Fails, and keeps it, when anything is inside.
+            let _ = std::fs::remove_dir(d);
         }
     }
 }
 
-fn workload_into(o: &WorkloadOpts) -> Result<Value> {
-    use crate::ff::stage::Staged;
+/// Atomic publication of new files in one directory: each file is written under a hidden name
+/// created exclusively, then linked under its final name, which fails when that name exists in
+/// any form (a file, a directory, a link). Nothing is ever replaced and no link is followed.
+mod publish {
+    use std::ffi::OsString;
+    use std::fs::File;
+    use std::io;
+    use std::path::Path;
+
+    /// The file's identity (device, inode): what this run may remove.
+    pub type Id = (u64, u64);
+
+    #[cfg(unix)]
+    pub struct Dir(Option<std::os::fd::OwnedFd>);
+
+    #[cfg(unix)]
+    fn c(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    #[cfg(unix)]
+    impl Dir {
+        pub fn none() -> Dir {
+            Dir(None)
+        }
+
+        /// The directory itself, never through a link at its last component.
+        pub fn open(path: &Path) -> io::Result<Dir> {
+            use std::os::fd::FromRawFd;
+            let p = c(path.as_os_str())?;
+            // SAFETY: a valid C string; the descriptor is owned below.
+            let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a descriptor just opened and owned by nobody else.
+            Ok(Dir(Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })))
+        }
+
+        fn fd(&self) -> io::Result<i32> {
+            use std::os::fd::AsRawFd;
+            self.0.as_ref().map(|f| f.as_raw_fd()).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+
+        /// A new hidden file for `name`, created exclusively in this directory.
+        pub fn create(&self, name: &str) -> io::Result<(OsString, File, Id)> {
+            use std::os::fd::FromRawFd;
+            use std::os::unix::fs::MetadataExt;
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            loop {
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = OsString::from(format!(".{name}.retina-{}-{n}", std::process::id()));
+                let t = c(&tmp)?;
+                // SAFETY: a valid descriptor and C string; the descriptor is owned below.
+                let fd = unsafe {
+                    libc::openat(
+                        self.fd()?,
+                        t.as_ptr(),
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        0o644 as libc::c_uint,
+                    )
+                };
+                if fd < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                // SAFETY: a descriptor just opened and owned by nobody else.
+                let f = unsafe { File::from_raw_fd(fd) };
+                let m = f.metadata()?;
+                return Ok((tmp, f, (m.dev(), m.ino())));
+            }
+        }
+
+        /// Links `tmp` under `name`; fails with AlreadyExists when `name` exists in any form.
+        pub fn link_new(&self, tmp: &OsString, name: &str) -> io::Result<()> {
+            let (t, n) = (c(tmp)?, c(name.as_ref())?);
+            let fd = self.fd()?;
+            // SAFETY: valid descriptors and C strings. Flags 0: a link at `tmp` is not followed.
+            if unsafe { libc::linkat(fd, t.as_ptr(), fd, n.as_ptr(), 0) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// Removes `name` only while it is still the file `id`. Another writer's file that took
+        /// the name stays. (The check and the removal are two calls: see the limits in
+        /// docs/motion-session.md.)
+        pub fn remove_if(&self, name: &std::ffi::OsStr, id: Id) {
+            let Ok(n) = c(name) else { return };
+            let Ok(fd) = self.fd() else { return };
+            // SAFETY: an all-zero stat is valid; fstatat fills it.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: valid descriptor, C string and stat buffer.
+            if unsafe { libc::fstatat(fd, n.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 && (st.st_dev as u64, st.st_ino as u64) == id {
+                // SAFETY: valid descriptor and C string.
+                unsafe { libc::unlinkat(fd, n.as_ptr(), 0) };
+            }
+        }
+    }
+
+    /// Elsewhere: by path, linking without replacing; a published file is left in place on
+    /// failure because its identity cannot be checked.
+    #[cfg(not(unix))]
+    pub struct Dir(Option<std::path::PathBuf>);
+
+    #[cfg(not(unix))]
+    impl Dir {
+        pub fn none() -> Dir {
+            Dir(None)
+        }
+
+        pub fn open(path: &Path) -> io::Result<Dir> {
+            if std::fs::symlink_metadata(path)?.is_dir() {
+                Ok(Dir(Some(path.to_path_buf())))
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotADirectory))
+            }
+        }
+
+        fn at(&self, name: &std::ffi::OsStr) -> io::Result<std::path::PathBuf> {
+            self.0.as_ref().map(|d| d.join(name)).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+
+        pub fn create(&self, name: &str) -> io::Result<(OsString, File, Id)> {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            loop {
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = OsString::from(format!(".{name}.retina-{}-{n}", std::process::id()));
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(self.at(&tmp)?) {
+                    Ok(f) => return Ok((tmp, f, (0, n))),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        pub fn link_new(&self, tmp: &OsString, name: &str) -> io::Result<()> {
+            std::fs::hard_link(self.at(tmp)?, self.at(name.as_ref())?)
+        }
+
+        /// Only the hidden staged names are removed here.
+        pub fn remove_if(&self, name: &std::ffi::OsStr, _id: Id) {
+            if name.to_string_lossy().starts_with('.') {
+                if let Ok(p) = self.at(name) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+}
+
+/// A test hook (`RETINA_WORKLOAD_GATE=PREFIX`): before publishing NAME, when PREFIX.NAME exists,
+/// it is opened and read to its end. A FIFO there holds the run at that point until the test has
+/// done what it races against, with no timing involved.
+fn gate(name: &str) {
+    if let Some(prefix) = std::env::var_os("RETINA_WORKLOAD_GATE") {
+        let mut p = prefix;
+        p.push(format!(".{name}"));
+        if let Ok(mut f) = std::fs::File::open(&p) {
+            let _ = std::io::copy(&mut f, &mut std::io::sink());
+        }
+    }
+}
+
+/// Writes every file under a hidden name, then links them under their names in order (the
+/// session last). A name that exists by then, made by another writer, fails the run: what this
+/// run published is removed again (only while it is still this run's file) and the other
+/// writer's file is left as it is.
+fn publish_all(dir: &publish::Dir, out: &Path, files: Vec<(&str, Box<dyn FnOnce(&mut std::fs::File) -> Result<()> + '_>)>) -> Result<()> {
+    use std::io::Write as _;
+    struct Staged<'a> {
+        dir: &'a publish::Dir,
+        tmp: Vec<(std::ffi::OsString, publish::Id)>,
+        published: Vec<(String, publish::Id)>,
+        done: bool,
+    }
+    impl Drop for Staged<'_> {
+        fn drop(&mut self) {
+            for (t, id) in &self.tmp {
+                self.dir.remove_if(t, *id);
+            }
+            if !self.done {
+                for (n, id) in self.published.iter().rev() {
+                    self.dir.remove_if(n.as_ref(), *id);
+                }
+            }
+        }
+    }
+    let mut st = Staged { dir, tmp: vec![], published: vec![], done: false };
+    let mut ready = vec![];
+    for (name, fill) in files {
+        let (tmp, mut f, id) = dir.create(name).map_err(|e| anyhow::anyhow!("{}: {e}", out.join(name).display()))?;
+        st.tmp.push((tmp.clone(), id));
+        fill(&mut f)?;
+        f.flush()?;
+        f.sync_all().map_err(|e| anyhow::anyhow!("{}: {e}", out.join(name).display()))?;
+        ready.push((name, tmp, id));
+    }
+    for (name, tmp, id) in ready {
+        gate(name);
+        match dir.link_new(&tmp, name) {
+            Ok(()) => st.published.push((name.to_string(), id)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("{}: created by another writer during the run; it was left as it is and this run's files were removed", out.join(name).display())
+            }
+            Err(e) => bail!("{}: {e}", out.join(name).display()),
+        }
+    }
+    st.done = true;
+    Ok(())
+}
+
+fn workload_into(o: &WorkloadOpts, dest: &Dest) -> Result<Value> {
     use crate::media::encode::{EncodeOpts, H264Writer};
     use crate::util::Rgb;
     use std::fmt::Write as _;
@@ -367,12 +617,18 @@ fn workload_into(o: &WorkloadOpts) -> Result<Value> {
         "target_rate": {"num": o.fps, "den": 1},
         "description": "retina motion workload: a bounded synthetic render loop",
     });
-    // Every file is written beside its place and published at the end.
-    let mut staged: Vec<Staged> = vec![];
+    // The clip is encoded beside the system's temporary files, then copied into its hidden name.
+    let mut files: Vec<(&str, Box<dyn FnOnce(&mut std::fs::File) -> Result<()>>)> = vec![];
     if let Some(e) = enc {
-        let clip = Staged::new(o.out.join("clip.mp4"))?;
-        e.finish(clip.path(), vec![], &[])?;
-        staged.push(clip);
+        let spool = crate::ff::stage::Staged::spool("mp4")?;
+        e.finish(spool.path(), vec![], &[])?;
+        files.push((
+            "clip.mp4",
+            Box::new(move |f| {
+                std::io::copy(&mut std::fs::File::open(spool.path())?, f)?;
+                Ok(())
+            }),
+        ));
         m["media"] = json!("clip.mp4");
         // Frame i is encoded at i / fps: the first and last frames match their render times,
         // within the time it took to draw and encode them (one period at most is claimed).
@@ -382,14 +638,9 @@ fn workload_into(o: &WorkloadOpts) -> Result<Value> {
             {"engine_s": renders[n - 1], "media_pts_s": (n - 1) as f64 * p, "uncertainty_s": p, "reference": "last frame, encoded at its index"},
         ]);
     }
-    let ev = Staged::new(o.out.join("events.jsonl"))?;
-    std::fs::write(ev.path(), rows)?;
-    staged.push(ev);
-    let sess = Staged::new(o.out.join("session.json"))?;
-    std::fs::write(sess.path(), serde_json::to_string_pretty(&m)? + "\n")?;
-    staged.push(sess);
-    for st in staged {
-        st.commit(true)?;
-    }
+    files.push(("events.jsonl", Box::new(move |f| Ok(std::io::Write::write_all(f, rows.as_bytes())?))));
+    let session = serde_json::to_string_pretty(&m)? + "\n";
+    files.push(("session.json", Box::new(move |f| Ok(std::io::Write::write_all(f, session.as_bytes())?))));
+    publish_all(&dest.dir, &o.out, files)?;
     Ok(json!({"out": o.out, "frames": n, "recorded": o.record, "target_rate": [o.fps, 1], "elapsed_s": (end * 1e3).round() / 1e3}))
 }

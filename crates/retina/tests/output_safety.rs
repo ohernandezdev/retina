@@ -287,3 +287,240 @@ fn workload_refuses_unsafe_destinations() {
     assert_eq!(s1["target_rate"], serde_json::json!({"num": 30, "den": 1}));
     no_leftovers(&dir);
 }
+
+/// Runs `motion workload` into `out`, held before publishing each name in `gates` (in the order
+/// the workload publishes: clip.mp4, events.jsonl, session.json). While it waits at a gate,
+/// `act(name)` plays the other writer. The gates are FIFOs: opening one for writing returns once
+/// the workload has reached it, so the race is exact and no sleep is involved.
+fn workload_raced(case: &Path, out: &Path, record: bool, gates: &[&str], mut act: impl FnMut(&str)) -> Output {
+    use std::process::Stdio;
+    let tmpdir = case.join("tmp");
+    std::fs::create_dir_all(&tmpdir).unwrap();
+    let prefix = case.join("gate");
+    for g in gates {
+        let p = std::ffi::CString::new(format!("{}.{g}", prefix.display())).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
+    }
+    let mut args = vec!["motion", "workload", "--out", s(out), "--seconds", "0.5", "--fps", "30", "--size", "32x32", "--json"];
+    if record {
+        args.push("--record");
+    }
+    let mut child = Command::new(BIN)
+        .args(&args)
+        .env("RETINA_WORKLOAD_GATE", &prefix)
+        .env("TMPDIR", &tmpdir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for g in gates {
+        let path = PathBuf::from(format!("{}.{g}", prefix.display()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::OpenOptions::new().write(true).open(&path));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(f) => {
+                let f = f.unwrap();
+                act(g);
+                drop(f);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let o = child.wait_with_output().unwrap();
+                panic!("the workload never reached the {g} gate: {}", err(&o));
+            }
+        }
+    }
+    let o = child.wait_with_output().unwrap();
+    // The clip is encoded among the temporary files first: nothing of it may stay there.
+    assert!(walk(&tmpdir).is_empty(), "temporary files left: {:?}", walk(&tmpdir));
+    o
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// F1 (review of 8e6dfe6): a file another writer creates in the workload's directory during the
+/// run is never replaced, followed or removed. The run fails (exit 1), names the file, removes
+/// only what it published itself, and keeps the session last.
+#[test]
+fn workload_never_replaces_a_late_file() {
+    let dir = tmp("output_safety", "workload_race");
+    let refused = |o: &Output, name: &str| {
+        assert_eq!(code(o), 1, "{}", err(o));
+        let e = err(o);
+        assert!(e.contains(name) && e.contains("created by another writer"), "{e}");
+    };
+
+    // A regular session.json appears while the run records nothing.
+    let c = dir.join("late-session");
+    let out = c.join("out");
+    let o = workload_raced(&c, &out, false, &["session.json"], |_| std::fs::write(out.join("session.json"), "theirs\n").unwrap());
+    refused(&o, "session.json");
+    assert_eq!(names(&out), ["session.json"]);
+    assert_eq!(std::fs::read_to_string(out.join("session.json")).unwrap(), "theirs\n");
+
+    // events.jsonl appears while recording: the clip already published goes again.
+    let c = dir.join("late-events");
+    let out = c.join("out");
+    let o = workload_raced(&c, &out, true, &["events.jsonl"], |_| {
+        assert!(out.join("clip.mp4").is_file());
+        std::fs::write(out.join("events.jsonl"), "theirs\n").unwrap()
+    });
+    refused(&o, "events.jsonl");
+    assert_eq!(names(&out), ["events.jsonl"]);
+    assert_eq!(std::fs::read_to_string(out.join("events.jsonl")).unwrap(), "theirs\n");
+
+    // A dangling link at clip.mp4: nothing is created where it points.
+    let c = dir.join("late-link");
+    let out = c.join("out");
+    let victim = c.join("victim.mp4");
+    let o = workload_raced(&c, &out, true, &["clip.mp4"], |_| std::os::unix::fs::symlink(&victim, out.join("clip.mp4")).unwrap());
+    refused(&o, "clip.mp4");
+    assert!(std::fs::symlink_metadata(&victim).is_err(), "the link was followed");
+    assert!(std::fs::symlink_metadata(out.join("clip.mp4")).unwrap().file_type().is_symlink());
+    assert_eq!(names(&out), ["clip.mp4"]);
+
+    // A link at session.json to an existing file: the file keeps its bytes.
+    let c = dir.join("late-link-existing");
+    let out = c.join("out");
+    std::fs::create_dir_all(&c).unwrap();
+    std::fs::write(c.join("keep.json"), "{\"keep\":1}\n").unwrap();
+    let before = hashes(&c);
+    let o = workload_raced(&c, &out, false, &["session.json"], |_| std::os::unix::fs::symlink(c.join("keep.json"), out.join("session.json")).unwrap());
+    refused(&o, "session.json");
+    assert_eq!(hashes(&c).get("keep.json"), before.get("keep.json"));
+    assert_eq!(names(&out), ["session.json"]);
+
+    // A directory at session.json: refused the same way, the directory stays.
+    let c = dir.join("late-dir");
+    let out = c.join("out");
+    let o = workload_raced(&c, &out, false, &["session.json"], |_| std::fs::create_dir(out.join("session.json")).unwrap());
+    refused(&o, "session.json");
+    assert!(out.join("session.json").is_dir());
+    assert_eq!(names(&out), ["session.json"]);
+
+    // The other writer replaces the clip this run published, then takes session.json: the run
+    // removes its own events.jsonl and leaves the other writer's clip.
+    let c = dir.join("replaced-then-conflict");
+    let out = c.join("out");
+    std::fs::create_dir_all(&c).unwrap();
+    let o = workload_raced(&c, &out, true, &["events.jsonl", "session.json"], |g| match g {
+        "events.jsonl" => {
+            std::fs::write(c.join("theirs.mp4"), "their clip\n").unwrap();
+            std::fs::rename(c.join("theirs.mp4"), out.join("clip.mp4")).unwrap();
+        }
+        _ => {
+            assert!(out.join("events.jsonl").is_file());
+            std::fs::write(out.join("session.json"), "theirs\n").unwrap()
+        }
+    });
+    refused(&o, "session.json");
+    assert_eq!(names(&out), ["clip.mp4", "session.json"]);
+    assert_eq!(std::fs::read_to_string(out.join("clip.mp4")).unwrap(), "their clip\n");
+    assert_eq!(std::fs::read_to_string(out.join("session.json")).unwrap(), "theirs\n");
+
+    // Another writer's unrelated file: no conflict, the session is complete, the file is kept.
+    let c = dir.join("unrelated");
+    let out = c.join("out");
+    let o = workload_raced(&c, &out, true, &["session.json"], |_| std::fs::write(out.join("notes.txt"), "mine\n").unwrap());
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(names(&out), ["clip.mp4", "events.jsonl", "notes.txt", "session.json"]);
+    assert_eq!(std::fs::read_to_string(out.join("notes.txt")).unwrap(), "mine\n");
+
+    // The directory is moved away and a link to another one takes its name: the session goes
+    // into the directory the run opened, wherever it is now; the other one stays empty.
+    let c = dir.join("swapped");
+    let out = c.join("out");
+    std::fs::create_dir_all(c.join("elsewhere")).unwrap();
+    let o = workload_raced(&c, &out, false, &["events.jsonl"], |_| {
+        std::fs::rename(&out, c.join("moved")).unwrap();
+        std::os::unix::fs::symlink(c.join("elsewhere"), &out).unwrap();
+    });
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(names(&c.join("moved")), ["events.jsonl", "session.json"]);
+    assert!(names(&c.join("elsewhere")).is_empty());
+
+    // No race: complete sessions with and without recording.
+    for (name, record, want) in [("plain", false, vec!["events.jsonl", "session.json"]), ("recorded", true, vec!["clip.mp4", "events.jsonl", "session.json"])] {
+        let c = dir.join(name);
+        let out = c.join("out");
+        let o = workload_raced(&c, &out, record, &[], |_| {});
+        assert_eq!(code(&o), 0, "{}", err(&o));
+        assert_eq!(names(&out), want);
+        let v: Value = serde_json::from_slice(&std::fs::read(out.join("session.json")).unwrap()).unwrap();
+        assert_eq!(v["media"].is_string(), record);
+    }
+    no_leftovers(&dir);
+}
+
+/// F1/F3: a run that fails removes the directories it created, and only while they are empty.
+#[test]
+fn a_failed_workload_removes_only_what_it_created() {
+    let dir = tmp("output_safety", "workload_fail");
+    let tmpdir = dir.join("tmp");
+    std::fs::create_dir_all(&tmpdir).unwrap();
+    std::fs::create_dir_all(dir.join("keep")).unwrap();
+    std::fs::write(dir.join("keep/old.txt"), "old\n").unwrap();
+    let out = dir.join("keep/n1/n2/n3");
+    let args = ["motion", "workload", "--out", s(&out), "--seconds", "0.5", "--fps", "30", "--size", "32x32", "--record"];
+    let o = run_limited(&args, 0);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert_eq!(names(&dir.join("keep")), ["old.txt"]);
+    assert_eq!(std::fs::read_to_string(dir.join("keep/old.txt")).unwrap(), "old\n");
+    // An existing empty directory stays, empty.
+    let empty = dir.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let args = ["motion", "workload", "--out", s(&empty), "--seconds", "0.5", "--fps", "30", "--size", "32x32"];
+    let o = run_limited(&args, 0);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(names(&dir.join("empty")).is_empty());
+    no_leftovers(&dir);
+}
+
+/// F5 (review of 8e6dfe6): when cadence compares no pictures (an image sequence, a session
+/// without media), requested events are reported as not written, with the
+/// reason, and an existing file at that name keeps its bytes.
+#[test]
+fn cadence_says_when_no_events_were_written() {
+    let dir = tmp("output_safety", "no_events");
+    retina::motion::fixtures::write_set(&dir.join("set")).unwrap();
+    let set = session(&dir);
+    let nomedia = dir.join("nomedia");
+    std::fs::create_dir_all(&nomedia).unwrap();
+    let mut m: Value = serde_json::from_slice(&std::fs::read(set.join("hold-intended/session.json")).unwrap()).unwrap();
+    m.as_object_mut().unwrap().remove("media");
+    m.as_object_mut().unwrap().remove("anchors");
+    std::fs::write(nomedia.join("session.json"), serde_json::to_string_pretty(&m).unwrap()).unwrap();
+    std::fs::copy(set.join("hold-intended/events.jsonl"), nomedia.join("events.jsonl")).unwrap();
+    let keep = dir.join("keep.ndjson");
+    std::fs::write(&keep, "old\n").unwrap();
+    for (input, extra, why) in [(dir.join("set/gaps"), None, "image sequences"), (nomedia.clone(), None::<&str>, "no media")] {
+        let mut args = vec!["motion", "cadence", s(&input), "--json", "--repeat-events", s(&keep)];
+        args.extend(extra);
+        let o = run(&args);
+        assert_eq!(code(&o), 0, "{}: {}", input.display(), err(&o));
+        let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let rd = &r["repeat_details"];
+        assert_eq!(rd["events_written"], Value::Bool(false), "{}: {rd}", input.display());
+        let w = rd["events_why"].as_str().unwrap_or_default();
+        assert!(w.contains(why) && w.contains("not written"), "{w}");
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "old\n");
+    }
+    // --timing-only with --repeat-events is a usage error.
+    let o = run(&["motion", "cadence", s(&set.join("hold-intended")), "--json", "--timing-only", "--repeat-events", s(&keep)]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(std::fs::read_to_string(&keep).unwrap(), "old\n");
+    // Pictures compared: the events are written and the flag is absent.
+    let o = run(&["motion", "cadence", s(&set.join("hold-intended")), "--json", "--repeat-events", s(&keep)]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(r["repeat_details"].get("events_written").is_none());
+    assert_ne!(std::fs::read_to_string(&keep).unwrap(), "old\n");
+    no_leftovers(&dir);
+}
