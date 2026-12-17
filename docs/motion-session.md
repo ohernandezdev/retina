@@ -77,7 +77,7 @@ If a manifest has no `media` field, `--media PATH` pairs a video with it for one
 | `inactive_policy` | Describes what a frame without an object's sample means. `omitted`: inactive objects are left out. `sampled`: every object is sampled every frame, so silence is a missing sample. Either is applied only when the trace is complete and the session valid; otherwise silence is unknown. `unknown` is the default. A description in `sample` is not a declaration. |
 | `anchors` | `[{engine_s, engine_f?, media_pts_s, uncertainty_s, reference, description?}]` are moments matched between the engine and the media, each with an error bound. An anchor without `uncertainty_s` is an error. One anchor can only inform an offset. Drift needs more. |
 | `regions` | `[{id, bbox_px \| bbox, target?, frames?, description?}]` lists named areas. `bbox_px` uses media pixels. `bbox` uses the manifest's coordinates. Each box is `[x, y, width, height]`. `frames` is `[first, end)` in engine frames. |
-| `telemetry` | `[{channel, unit, source, description?}]` declares channels. Use `engine`, `os`, `browser`, `recorder` or `device` for `source`. A trace row on an undeclared channel is an error. |
+| `telemetry` | `[{channel, unit, source, role?, description?}]` declares channels. Use `engine`, `os`, `browser`, `recorder` or `device` for `source`. A trace row on an undeclared channel is an error. `role` (read by [`motion cadence`](#timing-and-recording-quality-motion-cadence)) is `render_frame` (one row per frame the application rendered or presented), `capture_frame` (one row per frame the recorder captured) or `intent_motion` (value 1: motion intended from this row on; 0: a hold). |
 | `capture` | `{source, scope, permission, instrumentation, target?, recorder?}`. Anything left out is `unknown`. A session with media and `permission: "denied"` is an error. |
 | `mapping`, `seed`, `description` | Echoed in `declared`. `mapping` is not applied: engine frames are never mapped to video positions in this version. |
 | `build`, `notes` | Free-form metadata: `build` is a string or an object, `notes` a string, an array or an object. Echoed in `declared` without any evaluation label inside them. |
@@ -241,3 +241,33 @@ Every tick count of `media` is in `time_base`, `num/den` seconds per tick in low
 - A bare video has unknown clock, events, coverage and cause.
 
 The RM-01 baseline, with synthetic sessions, labels and observations from Retina 0.8.2, is in [bench/motion/rm01](../bench/motion/rm01/README.md).
+
+## Timing and recording quality (`motion cadence`)
+
+**Development preview of [RM-02](retina-motion.md#rm-02--measure-timing-and-recording-quality). No release includes it; the report may change.**
+
+```sh
+retina motion cadence capture/ --json
+retina motion cadence capture/ --media capture/recording.webm
+retina motion cadence recording.mp4 --timing-only --json
+retina motion overhead --without run-a/ --with run-b/ --json
+```
+
+`motion cadence` reads a session the way `motion validate` does, with the same errors, warnings and exit status. It decodes the video once unless `--timing-only` is given. Then it reports these parts separately:
+
+| Key | What it holds |
+| --- | --- |
+| `observations.timing` | The stored timestamps in their own ticks. `quantization` gives the rounding bound of each timestamp: half a tick, or zero for numbered images. `intervals` gives the spacing. `constant_rate` gives the periods that explain every timestamp within that bound, or `inconsistent`, with the standard rates it admits. `expected_period` lists each candidate with its source: `manifest_step`, `render_telemetry`, `mp4_sample_duration`, `matroska_default_duration` or the timestamps' own constant rate. It says whether each candidate is independent of the timestamps and whether it agrees with them, and which candidate is used. |
+| `observations.timing_gaps` | Intervals spanning missing frames, counted against the expected period. Frames are assumed to sit on a grid of that period. An interval is then a whole number of periods within the quantization. Off the grid, the nearest whole number of periods is used. `gap` means missing frames whatever the rounding; `possible_gap` means the rounding can explain the interval. No gap is counted when one constant rate at the expected period explains every timestamp. A container period that the timestamps contradict produces `ambiguous_against_container` entries only. |
+| `observations.holds` | Runs of exact copies of the decoded samples, with `start_s`, `end_s` and duration. A pause is a hold of at least 0.5 s. |
+| `repeat_details` | The [shared repeat evidence](repeat-details.md), for the whole video. |
+| `alignment` | Engine time on the media timeline, from the manifest's `anchors` only. Each anchor's bound is its `uncertainty_s` plus half a media tick. With no anchor, `unknown`. With one anchor, `offset_only`: an offset at that anchor, never a drift. With two or more, `aligned`: the lines within every bound give `rate` bounds, `drift` in ppm (`detected`, `not_detected` or `poorly_constrained`), `residuals` and `uncertainty`. An anchor that is the only obstacle to a fit is rejected and named. Otherwise the result is `contradictory`, for example when media time falls while engine time rises (a clock reset). |
+| `clock_quality` | `drift`, and `loss_of_sync`: `detected` when drift moves the clocks 40 ms apart over the media, when an anchor is rejected or when anchors contradict; `possible`; `none_detected`; or `unknown` without two anchors. |
+| `capture_coverage` | The engine span of the trace on the media: uncovered head and tail, time missing inside the media, and the covered fraction, all as bounds. `unknown` without an alignment. |
+| `telemetry` | The `render_frame` and `capture_frame` cadences (median period, long intervals) and the `intent_motion` rows. |
+| `attribution` | For each hold and timing gap, the engine interval it maps to (`outer` and certain `core`), and what each source says. Intent is `hold`, `motion`, `mixed` or `unknown`; without intent rows, animation runs stand in. Render and capture are `continuous`, `interrupted` or `unknown`. The cause is `intentional_hold` when intent says hold. It is `app_stall` when motion was intended and render rows stop across the event on a live clock. It is `recorder_gap` when render rows continue while the capture rows stop, or while the media has no frame for a timing gap. Otherwise the cause is `unknown`, with the reason. A video alone, an invalid session, an unaligned session and a fixed simulation step never give `app_stall`. |
+| `claims` | What the session cannot establish. |
+
+`motion overhead` compares runs of one workload without recording (`--without`) and with it (`--with`), paired in order. It reports the with-minus-without differences in render frame interval and render value, with their range over the pairs, and the capture rows' own value in the recorded runs. Runs that differ by more than the recording give `mismatch`: another mode, clock, build, viewport, animation catalog, run count or render unit, or both durations and frame counts more than 20 % apart. Too little evidence gives `insufficient_evidence`. A fixed step gives `not_applicable`.
+
+The synthetic controls, their labels and a repeatable local paired experiment are in [bench/motion/rm02](../bench/motion/rm02/README.md).

@@ -8,8 +8,12 @@
 //! measures motion or detects defects: later milestones do. Nothing here downloads, executes or
 //! writes anything, and nothing calls FFmpeg.
 
+pub mod align;
+pub mod cadence;
 pub mod fixtures;
+pub mod overhead;
 pub mod paths;
+pub mod rm02;
 pub mod session;
 pub mod timing;
 pub mod trace;

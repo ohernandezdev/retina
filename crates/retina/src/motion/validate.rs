@@ -36,8 +36,27 @@ pub struct Opts {
 /// The name of the manifest in a session directory.
 pub const MANIFEST: &str = "session.json";
 
+/// What a session holds once read: the validation report and the parsed pieces (for RM-02).
+pub struct Loaded {
+    pub report: Value,
+    pub valid: bool,
+    pub manifest: Manifest,
+    /// The video's timestamps, and where the video is.
+    pub video: Option<timing::VideoTiming>,
+    pub media_path: Option<PathBuf>,
+    pub sequence: Option<timing::Sequence>,
+    pub trace: Option<trace::Trace>,
+    pub bare: bool,
+}
+
 /// Validates and returns (report, valid). Fails only when the input cannot be read at all.
 pub fn validate(o: &Opts) -> Result<(Value, bool)> {
+    let l = load(o, false)?;
+    Ok((l.report, l.valid))
+}
+
+/// Reads and validates a session; `keep_telemetry` keeps every telemetry row's value.
+pub fn load(o: &Opts, keep_telemetry: bool) -> Result<Loaded> {
     let meta = std::fs::metadata(&o.input).with_context(|| format!("cannot read {}", o.input.display()))?;
     let (session_path, bare) = if meta.is_dir() {
         let p = o.input.join(MANIFEST);
@@ -116,13 +135,17 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
         ("manifest", m.media.clone())
     };
     let mut video: Option<timing::VideoTiming> = None;
+    let mut media_path: Option<PathBuf> = None;
+    let mut sequence: Option<timing::Sequence> = None;
     if bare {
+        media_path = Some(o.input.clone());
         video = read_video(&o.input, &mut issues, &At::default());
     } else if let Some(p) = &o.media {
         let md = std::fs::metadata(p).with_context(|| format!("--media {}", p.display()))?;
         if !md.is_file() {
             return Err(UsageError(format!("--media {} is not a regular file", p.display())).into());
         }
+        media_path = Some(p.clone());
         video = read_video(p, &mut issues, &At::default().field("--media"));
     } else if let (Some(raw), Some(base)) = (&m.media, &base) {
         match Pattern::parse(raw) {
@@ -147,12 +170,16 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
                         }
                         media_frames = Some(s.numbers.len());
                         media = s.report(m.step, o.timeline);
+                        sequence = Some(s);
                     }
                 },
             },
             Ok(None) => match paths::resolve_file(base, raw) {
                 Err(e) => issues.error(e.code, e.message, &at_media),
-                Ok(p) => video = read_video(&p, &mut issues, &at_media),
+                Ok(p) => {
+                    video = read_video(&p, &mut issues, &at_media);
+                    media_path = Some(p);
+                }
             },
         }
     }
@@ -190,7 +217,7 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
             Err(e) => issues.error(e.code, e.message, &at),
             Ok(p) => match std::fs::File::open(&p) {
                 Err(e) => issues.error("path_unreadable", format!("`{raw}` cannot be opened: {e}"), &at),
-                Ok(f) => tr = Some(trace::read(std::io::BufReader::new(f), &m, raw, &mut issues)),
+                Ok(f) => tr = Some(trace::read_with(std::io::BufReader::new(f), &m, raw, &mut issues, keep_telemetry)),
             },
         }
     }
@@ -323,7 +350,7 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
         "warnings": issues.warnings,
         "issue_counts": {"errors": issues.error_count, "warnings": issues.warning_count, "not_listed": issues.dropped.iter().map(|(k, v)| (k.to_string(), json!({"errors": v.0, "warnings": v.1}))).collect::<Map<_, _>>()},
     });
-    Ok((report, valid))
+    Ok(Loaded { report, valid, manifest: m, video, media_path, sequence, trace: tr, bare })
 }
 
 /// A short plain-text summary of a report.

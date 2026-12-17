@@ -164,9 +164,26 @@ pub struct Track {
     pub invisible: u64,
 }
 
+/// Most telemetry values kept when they are asked for (see [`read_with`]); later ones are counted.
+pub const MAX_SAMPLES: usize = 4_000_000;
+
+/// One telemetry row, kept for `motion cadence`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sample {
+    /// Index of the channel in the manifest's `channels`.
+    pub channel: u32,
+    pub f: Option<u64>,
+    pub t: Option<f64>,
+    pub value: Option<f64>,
+}
+
 /// What the trace holds.
 #[derive(Debug, Default)]
 pub struct Trace {
+    /// Telemetry rows, in trace order, when kept ([`read_with`]).
+    pub samples: Vec<Sample>,
+    /// Telemetry rows past [`MAX_SAMPLES`], not kept.
+    pub samples_dropped: u64,
     pub names: Names,
     pub rows: u64,
     pub by_ev: BTreeMap<String, u64>,
@@ -231,10 +248,17 @@ struct Reader<'a> {
     mark_i: usize,
     /// The current row was rejected (counted once in `bad_rows`).
     bad: bool,
+    /// Keep telemetry values.
+    keep: bool,
 }
 
 /// Reads the trace from `src`. Issues go to `issues`.
 pub fn read(src: impl BufRead, m: &Manifest, file: &str, issues: &mut Issues) -> Trace {
+    read_with(src, m, file, issues, false)
+}
+
+/// [`read`], also keeping every telemetry row's stamp and value when `keep` is set.
+pub fn read_with(src: impl BufRead, m: &Manifest, file: &str, issues: &mut Issues, keep: bool) -> Trace {
     let errors_before = issues.error_count;
     let mut r = Reader {
         m,
@@ -254,6 +278,7 @@ pub fn read(src: impl BufRead, m: &Manifest, file: &str, issues: &mut Issues) ->
         prev_t: None,
         mark_i: 0,
         bad: false,
+        keep,
     };
     let mut src = src;
     let mut buf = Vec::new();
@@ -537,7 +562,7 @@ impl Reader<'_> {
             "down" | "up" | "tap" | "cancel" | "consume" => self.input(kind, o, st, issues),
             "anim_start" | "anim_end" => self.anim(kind, o, st, issues),
             "gap" => self.gap(o, f, line, issues),
-            "telemetry" => self.telemetry(o, line, issues),
+            "telemetry" => self.telemetry(o, st, issues),
             "marker" => match o.get("name") {
                 Some(Value::String(n)) => {
                     if let Some(k) = self.name(n, "name", line, issues) {
@@ -556,7 +581,8 @@ impl Reader<'_> {
         }
     }
 
-    fn telemetry(&mut self, o: &serde_json::Map<String, Value>, line: u64, issues: &mut Issues) {
+    fn telemetry(&mut self, o: &serde_json::Map<String, Value>, st: Stamp, issues: &mut Issues) {
+        let line = st.line;
         let at = self.at(line);
         let ch = o.get("channel").and_then(Value::as_str).unwrap_or("");
         let Some(&i) = self.channels.get(ch) else {
@@ -568,9 +594,26 @@ impl Reader<'_> {
             );
             return;
         };
+        let keep = |value: Option<f64>, tr: &mut Trace| {
+            if tr.samples.len() < MAX_SAMPLES {
+                tr.samples.push(Sample { channel: i as u32, f: st.f, t: st.t, value });
+            } else {
+                tr.samples_dropped += 1;
+            }
+        };
         match o.get("value") {
-            Some(v) if finite(v).is_some() => self.channel_counts[i].0 += 1,
-            None | Some(Value::Null) => self.channel_counts[i].1 += 1,
+            Some(v) if finite(v).is_some() => {
+                self.channel_counts[i].0 += 1;
+                if self.keep {
+                    keep(finite(v), &mut self.tr);
+                }
+            }
+            None | Some(Value::Null) => {
+                self.channel_counts[i].1 += 1;
+                if self.keep {
+                    keep(None, &mut self.tr);
+                }
+            }
             Some(_) => self.reject(
                 issues,
                 "telemetry_invalid",

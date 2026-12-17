@@ -862,6 +862,7 @@ fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], scale: u64, p
             ns_per_tick: scale,
             pts: frames.iter().map(|f| f.pts.div_euclid(s)).collect(),
             dur: frames.iter().map(|f| f.dur.max(0).saturating_add(s / 2) / s).collect(),
+            default_ns: (info.default_duration > 0).then_some(info.default_duration),
         }
     });
     Some(Track {

@@ -55,6 +55,12 @@ pub fn mixed() -> Vec<Yuv> {
 /// Writes `frames` as lossless VP9 in WebM at `fps` (millisecond ticks), with an alpha plane
 /// per frame when given, and DefaultDuration when `default_ns` is given.
 pub fn write_webm(path: &Path, frames: &[Yuv], fps: u32, alpha: Option<&[Vec<u8>]>, default_ns: Option<u64>) -> Result<()> {
+    let ms: Vec<i64> = (0..frames.len()).map(|i| (i as f64 * 1000.0 / fps as f64).round() as i64).collect();
+    write_webm_at(path, frames, &ms, fps, alpha, default_ns)
+}
+
+/// [`write_webm`] with each frame's block time given, in milliseconds.
+pub fn write_webm_at(path: &Path, frames: &[Yuv], ms: &[i64], fps: u32, alpha: Option<&[Vec<u8>]>, default_ns: Option<u64>) -> Result<()> {
     let (w, h) = (frames[0].w, frames[0].h);
     let opts = VpxOpts {
         lossless: Some(true),
@@ -85,14 +91,7 @@ pub fn write_webm(path: &Path, frames: &[Yuv], fps: u32, alpha: Option<&[Vec<u8>
     let blocks: Vec<Block> = packets
         .into_iter()
         .enumerate()
-        .map(|(i, p)| Block {
-            track: 1,
-            ms: (i as f64 * 1000.0 / fps as f64).round() as i64,
-            key: p.key,
-            data: p.data,
-            discard_ns: 0,
-            additional: alpha_packets.as_ref().map(|a| a[i].data.clone()),
-        })
+        .map(|(i, p)| Block { track: 1, ms: ms[i], key: p.key, data: p.data, discard_ns: 0, additional: alpha_packets.as_ref().map(|a| a[i].data.clone()) })
         .collect();
     let v = VTrack {
         codec: VCodec::Vp9,

@@ -266,6 +266,52 @@ Examples:
   retina motion validate capture/ --media capture/recording.mp4 --json
   retina motion validate recording.mp4 --timeline --json";
 
+const MOTION_OVERHEAD_HELP: &str = "Compares runs of one workload recorded without capture (--without) and with it (--with),
+paired in the order given, on their render_frame telemetry: frame interval median and p95, and
+the render rows' own value (frame work) when present. Reports with minus without per pair,
+with the median, min and max over the pairs.
+
+status: measured; mismatch (the runs differ by more than the recording: mode, clock, build,
+viewport, animations, run count, render unit, or both durations and frame counts beyond
+20 %); insufficient_evidence
+(an invalid session, no render_frame channel, fewer than 31 render rows); not_applicable (a
+fixed simulation step measures no realtime overhead).
+
+Examples:
+  retina gen --scenario motion-rm02 --seed 1 --out rm02
+  retina motion overhead --without rm02/overhead-without --with rm02/overhead-with --json";
+
+const MOTION_CADENCE_HELP: &str = "Reads a session (or a video on its own) like `motion validate`, decodes its video once,
+and reports, apart:
+  observations  the stored timestamps in their own ticks: spacing, whether one constant rate
+                explains them within the tick quantization, the expected frame period and
+                where it comes from (a declared step, render telemetry, the container), timing
+                gaps counted against it (an interval the quantization can explain is only a
+                possible gap), and holds (exact copies of the decoded samples) and pauses
+  repeat_details  exact copies, near-identical changes and the stutter heuristic, as in
+                `qa --repeat-details`
+  alignment     engine time on the media from the manifest's anchors only: none, an offset
+                (one anchor; never a drift), or a fit with drift bounds, residuals and the
+                time quantization; contradictory anchors are named or refused
+  clock_quality drift and loss of sync (drift moving the clocks 40 ms apart, or a jump)
+  capture_coverage  the engine's span on the media: uncovered head and tail, missing time
+  attribution   for each hold and timing gap: what the intent, render and capture telemetry
+                say, and a cause only when they agree (intentional_hold, app_stall,
+                recorder_gap), else unknown. A video alone is always unknown. A fixed
+                simulation step never establishes a realtime stall.
+Telemetry roles (manifest telemetry[].role): render_frame (one row per frame the application
+rendered), capture_frame (one row per frame the recorder captured), intent_motion (value 1:
+motion intended from this row on, 0: a hold). Without intent rows, animation runs stand in.
+
+Exit status: 0 valid session, 3 invalid (reported, nothing attributed), 1 unreadable input,
+2 bad arguments. docs/motion-session.md, docs/retina-motion.md (RM-02).
+
+Examples:
+  retina gen --scenario motion-rm02 --seed 1 --out rm02
+  retina motion cadence rm02/app-stall --json
+  retina motion cadence rm02/coarse-ticks-drop/clip.mp4 --timing-only --json
+  retina motion cadence capture/ --media capture/recording.webm";
+
 #[derive(Parser)]
 #[command(name = "retina", version, about = ABOUT, long_about = LONG_ABOUT)]
 struct Cli {
@@ -610,7 +656,7 @@ enum Cmd {
     /// Retina Motion set (motion-rm01) or the repeat evidence controls (repeats-m05).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1", "motion-rm01", "repeats-m05"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "repeats-m05"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
@@ -644,6 +690,59 @@ impl RepeatArgs {
 
 #[derive(Subcommand)]
 enum MotionCmd {
+    /// Timing and recording quality (RM-02): cadence, gaps, holds, alignment, drift, coverage and causes.
+    #[command(after_help = MOTION_CADENCE_HELP)]
+    Cadence {
+        /// session.json, the directory that holds it, or a video on its own.
+        input: PathBuf,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// Read the timestamps only: no decoding, so no exact copies or holds.
+        #[arg(long)]
+        timing_only: bool,
+        /// Look up to this many frames back for pictures that return.
+        #[arg(long, value_name = "FRAMES", conflicts_with = "timing_only")]
+        repeat_search_window: Option<usize>,
+        /// Write every repeat event to this file as NDJSON.
+        #[arg(long, value_name = "FILE", conflicts_with = "timing_only")]
+        repeat_events: Option<PathBuf>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture overhead (RM-02): matched runs without and with recording, from their render telemetry.
+    #[command(after_help = MOTION_OVERHEAD_HELP)]
+    Overhead {
+        /// A session recorded without capture (repeatable; paired in order with --with).
+        #[arg(long, required = true)]
+        without: Vec<PathBuf>,
+        /// A session of the same workload with capture (repeatable).
+        #[arg(long, required = true)]
+        with: Vec<PathBuf>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// A bounded synthetic render loop that writes a session, with or without recording it.
+    #[command(hide = true)]
+    Workload {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 3.0)]
+        seconds: f64,
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+        #[arg(long, default_value = "1280x720")]
+        size: String,
+        /// Encode every frame (the recording) and log the captures.
+        #[arg(long)]
+        record: bool,
+        #[arg(long, default_value = "workload")]
+        build: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Read a session (or a bare video) and report its timing, declarations, trace coverage and errors.
     #[command(after_help = MOTION_VALIDATE_HELP)]
     Validate {
@@ -950,11 +1049,51 @@ fn run(cli: Cli) -> Result<()> {
             if scenario == retina::motion::fixtures::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::motion::fixtures::write_set(&out)?;
+            } else if scenario == retina::motion::rm02::SCENARIO {
+                anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
+                retina::motion::rm02::write_set(&out)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;
             } else {
                 gen::generate(&scenario, seed, &out)?;
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Cadence { input, media, timing_only, repeat_search_window, repeat_events, json } } => {
+            let (r, valid) = retina::motion::cadence::cadence(&retina::motion::cadence::Opts {
+                input,
+                media,
+                timing_only,
+                search_window: repeat_search_window,
+                events: repeat_events,
+            })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::cadence::text(&r))
+            }
+            if !valid {
+                std::process::exit(3);
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Overhead { without, with, json } } => {
+            let r = retina::motion::overhead::overhead(&without, &with)?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::overhead::text(&r))
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Workload { out, seconds, fps, size, record, build, json } } => {
+            let (w, h) = size
+                .split_once('x')
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+                .ok_or_else(|| retina::motion::validate::UsageError("--size is WIDTHxHEIGHT".into()))?;
+            let r = retina::motion::overhead::workload(&retina::motion::overhead::WorkloadOpts { out, seconds, fps, width: w, height: h, record, build })?;
+            if json {
+                println!("{r}")
+            } else {
+                println!("{}", r["out"].as_str().unwrap_or(""))
             }
         }
         Cmd::Motion { cmd: MotionCmd::Validate { input, media, timeline, json } } => {

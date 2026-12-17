@@ -117,6 +117,11 @@ pub struct Manifest {
     pub region_ids: Vec<String>,
     /// Telemetry channels declared.
     pub channels: Vec<String>,
+    /// Each channel's role (RM-02: `render_frame`, `capture_frame`, `intent_motion`), source
+    /// and unit, in the order of `channels`.
+    pub roles: Vec<Option<&'static str>>,
+    pub sources: Vec<&'static str>,
+    pub units: Vec<String>,
     pub capture_permission: Option<String>,
     pub echo: Map<String, Value>,
 }
@@ -139,6 +144,9 @@ impl Manifest {
             anchors: vec![],
             region_ids: vec![],
             channels: vec![],
+            roles: vec![],
+            sources: vec![],
+            units: vec![],
             capture_permission: None,
             echo: Map::new(),
         }
@@ -663,6 +671,11 @@ fn regions(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>, i
     echo.insert("regions".into(), Value::Array(out));
 }
 
+/// Telemetry roles that `motion cadence` reads (RM-02): one row per frame the application
+/// rendered or presented; one row per frame the recorder captured; the intended motion (1) or
+/// hold (0) from that row on.
+pub const ROLES: [&str; 3] = ["render_frame", "capture_frame", "intent_motion"];
+
 fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>, issues: &mut Issues, file: &str) {
     let at = |f: &str| At::file(file).field(f);
     let Some(v) = v else { return };
@@ -678,7 +691,7 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
             issues.error("telemetry_invalid", format!("{f} is not an object"), &at(&f));
             continue;
         };
-        unknown_keys(o, &f, &["channel", "unit", "source", "description"], issues, file);
+        unknown_keys(o, &f, &["channel", "unit", "source", "description", "role"], issues, file);
         let ch = x.get("channel").and_then(Value::as_str).filter(|s| !s.is_empty());
         let unit = x.get("unit").and_then(Value::as_str).filter(|s| !s.is_empty());
         let source = x.get("source").and_then(Value::as_str);
@@ -690,6 +703,20 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
             issues.error("telemetry_invalid", format!("channel `{}` is declared twice", quote(ch)), &at(&f));
             continue;
         }
+        let role = match x.get("role") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(r)) => match ROLES.iter().find(|k| **k == r.as_str()) {
+                Some(k) => Some(*k),
+                None => {
+                    issues.error("telemetry_invalid", format!("{f}.role `{}` is not {}", quote(r), ROLES.join(", ")), &at(&format!("{f}.role")));
+                    continue;
+                }
+            },
+            Some(v) => {
+                issues.error("telemetry_invalid", format!("{f}.role is {}, not a string", type_name(v)), &at(&format!("{f}.role")));
+                continue;
+            }
+        };
         let source = match source {
             Some(s @ ("engine" | "os" | "browser" | "recorder" | "device")) => s,
             Some(s) => {
@@ -703,7 +730,21 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
             None => "unknown",
         };
         m.channels.push(ch.to_string());
-        out.push(json!({"channel": ch, "unit": unit, "source": source}));
+        m.roles.push(role);
+        m.sources.push(match source {
+            "engine" => "engine",
+            "os" => "os",
+            "browser" => "browser",
+            "recorder" => "recorder",
+            "device" => "device",
+            _ => "unknown",
+        });
+        m.units.push(unit.to_string());
+        let mut c = json!({"channel": ch, "unit": unit, "source": source});
+        if let Some(r) = role {
+            c["role"] = json!(r);
+        }
+        out.push(c);
     }
     echo.insert("telemetry".into(), Value::Array(out));
 }
