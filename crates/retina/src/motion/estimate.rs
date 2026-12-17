@@ -77,9 +77,16 @@ pub const MIN_POINTS: usize = 16;
 pub const MIN_REGION_POINTS: usize = 4;
 /// The dominant model must hold at least this share of the matched points...
 pub const SUPPORT_MIN: f64 = 0.5;
-/// ... and at least this many times the points of any competing model of this share or more.
+/// ... and, for a region, at least DOMINANCE times the points of any competing model holding
+/// COMPETE_MIN of them or more. For the global motion any such competing layer withholds the
+/// attribution: a support ratio does not tell which layer is the background (a panel covering
+/// most of the picture over a still background, or a page scrolling under a header).
 pub const COMPETE_MIN: f64 = 0.15;
 pub const DOMINANCE: f64 = 2.0;
+/// A second layer seen in consecutive pairs is the same layer when its displacement changed by
+/// at most this many working pixels plus LAYER_FOLLOW_REL of the larger displacement.
+pub const LAYER_FOLLOW_PX: f64 = 2.0;
+pub const LAYER_FOLLOW_REL: f64 = 0.25;
 /// An affine fit that holds this share of the matched points more than the translation-and-scale
 /// fit means the motion has rotation, shear or perspective.
 pub const AFFINE_GAIN: f64 = 0.15;
@@ -118,6 +125,8 @@ const SEARCH_NCC: f32 = 0.5;
 /// Two translations explain the matches as layers, not a zoom, when their residuals are under
 /// LAYERS_RATIO of the zoom's and the smaller layer holds at least COMPETE_MIN of the points.
 pub const LAYERS_RATIO: f64 = 0.5;
+/// For a translation, two layers must also be this far apart (working pixels).
+pub const LAYERS_MIN_GAP: f64 = 0.2;
 /// A region is measured only when at least this share of its appearance is found in its box;
 /// from VIS_MIN up to this, its estimate is ambiguous (`partly_visible`).
 pub const MEASURE_VISIBLE: f64 = 0.75;
@@ -1026,8 +1035,13 @@ pub struct Estimate {
     /// Inliers over matched points.
     pub support: f64,
     pub confidence: f64,
-    /// The largest competing model and its share of the matched points.
+    /// The largest competing model and its share of the matched points, when it holds at least
+    /// COMPETE_MIN of them.
     pub competing: Option<(Sim, f64)>,
+    /// The largest coherent motion among the points the model does not explain, whatever its
+    /// share, when it holds at least `min_points` of them: a second layer to follow from pair to
+    /// pair (with its share).
+    pub minor: Option<(Sim, f64)>,
     pub brightness: Option<Brightness>,
 }
 
@@ -1044,14 +1058,30 @@ impl Estimate {
             support: 0.0,
             confidence: 0.0,
             competing: None,
+            minor: None,
             brightness: None,
         }
+    }
+
+    /// Withholds the attribution: the motion is estimated, but competing layers (`minor`, the
+    /// other one) mean that it cannot be called the background's.
+    pub fn withhold_for_layers(&mut self, other: (Sim, f64)) {
+        if self.status == "measured" {
+            self.status = "ambiguous";
+            self.confidence *= 0.5;
+        }
+        if !self.reasons.contains(&reason::COMPETING_MOTION) {
+            self.reasons.push(reason::COMPETING_MOTION);
+        }
+        self.competing = Some(other);
     }
 }
 
 /// Fits the matched tracks `among` and judges the result. `min_points` is the fewest textured
-/// points; `affine` runs the rotation/shear/perspective check.
-fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, affine: bool, seed: u64) -> Estimate {
+/// points. `global` judges the picture's motion: it runs the rotation/shear/perspective check, a
+/// competing layer withholds the attribution whatever its support, and layers closer than the
+/// inlier tolerance are told apart for a translation too.
+fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, global: bool, seed: u64) -> Estimate {
     let matched: Vec<usize> = (0..tr.len()).filter(|&i| tr[i].ok).collect();
     let mut counts = Counts { sampled, textured, matched: matched.len(), inliers: 0 };
     if textured < min_points {
@@ -1074,11 +1104,13 @@ fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, affin
         let set: std::collections::HashSet<usize> = fit.inliers.iter().copied().collect();
         matched.iter().copied().filter(|i| !set.contains(i)).collect()
     };
-    let competing = if rest.len() >= min_points.div_ceil(2).max(2) {
-        robust_sim(&pts, &rest, TAU, seed ^ 0x5eed).map(|c| (c.model, c.inliers.len() as f64 / matched.len() as f64)).filter(|c| c.1 >= COMPETE_MIN)
+    let rest_fit = if rest.len() >= min_points.div_ceil(2).max(2) {
+        robust_sim(&pts, &rest, TAU, seed ^ 0x5eed).map(|c| (c.model, c.inliers.len() as f64 / matched.len() as f64, c.inliers.len()))
     } else {
         None
     };
+    let competing = rest_fit.filter(|c| c.1 >= COMPETE_MIN).map(|c| (c.0, c.1));
+    let minor = rest_fit.filter(|c| c.2 >= min_points).map(|c| (c.0, c.1));
     let mut e = Estimate {
         status: "measured",
         reasons: vec![],
@@ -1090,6 +1122,7 @@ fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, affin
         support,
         confidence: support * (fit.inliers.len() as f64 / (2 * min_points) as f64).min(1.0),
         competing,
+        minor,
         brightness: brightness(tr, &fit.inliers),
     };
     if support < SUPPORT_MIN {
@@ -1103,30 +1136,38 @@ fn judge(tr: &[Track], textured: usize, sampled: usize, min_points: usize, affin
         return e;
     }
     if let Some((_, share)) = competing {
-        if support < DOMINANCE * share {
+        if global || support < DOMINANCE * share {
             e.status = "ambiguous";
             e.reasons.push(reason::COMPETING_MOTION);
         }
     }
     // A fitted scale that two translations explain better is two layers, not a zoom (a panel
-    // easing to rest over a still background): the scale is not established.
-    if e.scale == ScaleState::Fitted {
+    // easing to rest over a still background): the scale is not established. For the global
+    // motion the same holds for a translation: two layers closer than the inlier tolerance (a
+    // panel drifting under half a pixel per pair) are not one motion.
+    if e.scale == ScaleState::Fitted || (global && e.scale == ScaleState::Unit) {
         let rms_sim = (fit.inliers.iter().map(|&i| dist2(fit.model.apply(pts[i].0), pts[i].1)).sum::<f64>() / fit.inliers.len() as f64).sqrt();
         if let Some((rms2, c, share)) = two_translations(&pts, &fit.inliers) {
-            if rms2 < LAYERS_RATIO * rms_sim && share[0].min(share[1]) >= COMPETE_MIN {
+            // Translations closer than LAYERS_MIN_GAP are not told apart (a tracker's sub-pixel
+            // bias can cluster the matches of one motion).
+            let apart = e.scale == ScaleState::Fitted || dist2(c[0], c[1]).sqrt() >= LAYERS_MIN_GAP;
+            if apart && rms2 < LAYERS_RATIO * rms_sim && share[0].min(share[1]) >= COMPETE_MIN {
                 let (big, small) = if share[0] >= share[1] { (0, 1) } else { (1, 0) };
                 let part = |k: usize| share[k] * fit.inliers.len() as f64 / matched.len() as f64;
                 e.status = "ambiguous";
-                e.reasons.push(reason::COMPETING_MOTION);
+                if !e.reasons.contains(&reason::COMPETING_MOTION) {
+                    e.reasons.push(reason::COMPETING_MOTION);
+                }
                 e.model = Some(Sim { s: 1.0, t: c[big] });
                 e.scale = ScaleState::Unconstrained;
                 e.scale_se = None;
                 e.competing = Some((Sim { s: 1.0, t: c[small] }, part(small)));
+                e.minor = e.competing;
                 e.support = part(big);
             }
         }
     }
-    if affine {
+    if global {
         let a = affine_inliers(&pts, &matched, TAU, seed ^ 0xaff1);
         if a as f64 >= fit.inliers.len() as f64 + AFFINE_GAIN * matched.len() as f64 {
             e.status = "ambiguous";
@@ -1495,6 +1536,37 @@ mod tests {
         let e = judge(&tracks(&z), z.len(), z.len(), MIN_POINTS, true, 3);
         assert_eq!((e.status, e.scale), ("measured", ScaleState::Fitted), "{e:?}");
         assert!((e.model.unwrap().s - 1.003).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_dominant_layer_is_not_the_background() {
+        let grid = |d: &dyn Fn([f64; 2]) -> [f64; 2]| -> Vec<([f64; 2], [f64; 2])> {
+            (0..12).flat_map(|j| (0..20).map(move |i| [8.0 + i as f64 * 16.0, 8.0 + j as f64 * 15.0])).map(|p| (p, d(p))).collect()
+        };
+        // A panel over the right 75 % moving -8 px, a still background on the left 25 %: the
+        // panel dominates (support 0.75 > 2 x 0.25 would have passed), yet nothing says it is the
+        // background.
+        let pts = grid(&|p| if p[0] < 80.0 { p } else { [p[0] - 8.0, p[1]] });
+        let e = judge(&tracks(&pts), pts.len(), pts.len(), MIN_POINTS, true, 3);
+        assert_eq!(e.status, "ambiguous", "{e:?}");
+        assert!(e.reasons.contains(&reason::COMPETING_MOTION) && e.competing.is_some_and(|c| c.1 >= COMPETE_MIN));
+        // Under half a pixel apart (0.4 px), within the inlier tolerance: still two layers.
+        let pts = grid(&|p| if p[0] < 96.0 { p } else { [p[0] - 0.4, p[1]] });
+        let e = judge(&tracks(&pts), pts.len(), pts.len(), MIN_POINTS, true, 3);
+        assert_eq!((e.status, e.scale), ("ambiguous", ScaleState::Unconstrained), "{e:?}");
+        // A pan with a small object of its own (7 % of the points): measured, the object a
+        // minor layer to follow.
+        let pts = grid(&|p| if p[0] > 248.0 && p[1] < 60.0 { [p[0] + 5.0, p[1] - 3.0] } else { [p[0] - 6.0, p[1] + 1.0] });
+        let e = judge(&tracks(&pts), pts.len(), pts.len(), MIN_POINTS, true, 3);
+        assert_eq!(e.status, "measured", "{e:?}");
+        assert!(e.competing.is_none() && e.minor.is_some(), "{e:?}");
+        // One translation with tracking noise (no layers): measured.
+        let pts = grid(&|p| [p[0] - 3.0 + 0.05 * (noise(p[0], p[1]) as f64 / 255.0 - 0.5), p[1] + 0.05 * (noise(p[1], p[0]) as f64 / 255.0 - 0.5)]);
+        let e = judge(&tracks(&pts), pts.len(), pts.len(), MIN_POINTS, true, 3);
+        assert_eq!((e.status, e.scale), ("measured", ScaleState::Unit), "{e:?}");
+        // A region keeps its dominance rule: a 75 / 25 split is measured.
+        let pts = grid(&|p| if p[0] < 80.0 { p } else { [p[0] - 8.0, p[1]] });
+        assert_eq!(judge(&tracks(&pts), pts.len(), pts.len(), MIN_REGION_POINTS, false, 3).status, "measured");
     }
 
     #[test]

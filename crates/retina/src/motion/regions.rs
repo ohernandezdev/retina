@@ -411,6 +411,7 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
         })
         .collect();
     let mut gtrack = Track::default();
+    let mut layers: Option<[[f64; 2]; 2]> = None;
     let mut pairs_json: Vec<Value> = vec![];
     let mut pairs_total = 0usize;
     let mut long_intervals = 0u64;
@@ -450,7 +451,7 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
                 if long {
                     long_intervals += 1;
                 }
-                let pj = pair(method, &a, &f, pos, interval_s, long, &sc, &mut regs, &mut gtrack, (ww, wh));
+                let pj = pair(method, &a, &f, pos, interval_s, long, &sc, &mut regs, &mut gtrack, &mut layers, (ww, wh));
                 let mut pj = pj;
                 pj["pts"] = json!([pts[pos], pts[d]]);
                 pj["pts_s"] = json!([r6(pts[pos] as f64 * tick), r6(pts[d] as f64 * tick)]);
@@ -515,7 +516,7 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
         "box_scale": "how a followed box was resized: by the region's measured scale, by the global scale as an explicit prior when the region's is unknown (global_prior, an assumption, never reported as the region's scale), or unchanged",
         "confidence": "the share of matched points that follow the estimate, capped by their number: support, not accuracy. A wrong estimate can have confidence 1.0; status and reasons say when an estimate is not usable",
         "appearance_match": "the share of the region's reference windows (sampled when it was given) found in its box: occlusion, leaving the picture, turning, deformation or a change of appearance all lower it; it is not a measured visible area",
-        "layers": "two layers whose motions differ by less than about 0.4 working pixels per pair cannot be told apart; larger differences are reported as competing_motion, never as a zoom",
+        "layers": "a second coherent motion holding 15 % or more of the global points makes the global motion ambiguous (competing_motion) whatever the dominant layer's support, and it stays so on the next pairs while both layers persist: pixels alone do not tell which layer is the background (a panel covering most of the picture, or a page scrolling under a header). Its estimate is then the dominant layer's, with no residual, segment or scale prior. A still or moving layer holding less than 15 % from the start is taken as foreground. Layers closer than 0.2 working pixels per pair are not told apart (a measured global motion can then mix them); a fitted scale that two translations explain better is two layers, never a zoom",
     });
     r["thresholds"] = json!({
         "ncc_min": estimate::NCC_MIN, "forward_backward_max_working_px": estimate::FB_MAX, "texture_min": estimate::TEX_MIN,
@@ -525,6 +526,7 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
         "min_points_region": estimate::MIN_REGION_POINTS, "appearance_ncc": estimate::VIS_NCC, "appearance_min": estimate::VIS_MIN,
         "reacquire_appearance": estimate::REACQUIRE, "differential_confidence": DIFF_CONFIDENCE, "differential_appearance": DIFF_VISIBLE,
         "differential_zoom_free": ZOOM_FREE, "measure_appearance_min": estimate::MEASURE_VISIBLE, "follow_min": estimate::FOLLOW_MIN, "layers_ratio": estimate::LAYERS_RATIO,
+        "layers_min_gap_working_px": estimate::LAYERS_MIN_GAP, "layer_follow_working_px": estimate::LAYER_FOLLOW_PX, "layer_follow_rel": estimate::LAYER_FOLLOW_REL,
         "search_bound_working_px": estimate::SEARCH_PX,
     });
     r["regions"] = Value::Array(
@@ -591,10 +593,30 @@ fn pair(
     sc: &Scale,
     regs: &mut [Region],
     gtrack: &mut Track,
+    layers: &mut Option<[[f64; 2]; 2]>,
     size: (usize, usize),
 ) -> Value {
     let exclude: Vec<WBox> = regs.iter().filter(|r| r.spec.role == "target").map(|r| r.bx).collect();
-    let g = estimate::global(method, a, b, &exclude, pos as u64);
+    let mut g = estimate::global(method, a, b, &exclude, pos as u64);
+    // Two layers that made the attribution ambiguous on the previous pair are still the same two
+    // layers (each moved about as before) even when the second now holds fewer points: the pair
+    // stays ambiguous, whatever the support of the dominant one. Nothing carries across a long
+    // interval or a pair without two layers.
+    let cw = [size.0 as f64 / 2.0, size.1 as f64 / 2.0];
+    let at_c = |m: &estimate::Sim| {
+        let q = m.apply(cw);
+        [q[0] - cw[0], q[1] - cw[1]]
+    };
+    let now = match (g.model, g.competing.or(g.minor)) {
+        (Some(m), Some((o, _))) => Some([at_c(&m), at_c(&o)]),
+        _ => None,
+    };
+    if let (false, "measured", Some(prev), Some(now), Some(other)) = (long, g.status, *layers, now, g.minor) {
+        if same_layers(prev, now) {
+            g.withhold_for_layers(other);
+        }
+    }
+    *layers = if !long && g.status == "ambiguous" && g.reasons.contains(&estimate::reason::COMPETING_MOTION) { now } else { None };
     gtrack.count(&g);
     let gm = g.model.map(|m| sc.sim(&m));
     let gscale = g.scale.known().then(|| (g.model.map_or(1.0, |m| m.s), g.scale_se.unwrap_or(0.0)));
@@ -623,6 +645,10 @@ fn pair(
         }
         None => Value::Null,
     };
+    if g.status == "ambiguous" && g.reasons.contains(&estimate::reason::COMPETING_MOTION) {
+        gj["attribution"] =
+            json!("withheld: competing layers (pixels alone do not tell which one is the background); no residual, segment or scale prior uses this pair");
+    }
     gj["brightness"] = brightness_json(g.brightness);
     // Global segments: measured pairs, broken by anything else or a long interval.
     if g.status == "measured" && !long {
@@ -829,6 +855,16 @@ fn pair(
         out["differential"] = Value::Array(dj);
     }
     out
+}
+
+/// Whether the two layers `now` are the two layers `prev` (in either order), each moved about as
+/// before (working pixels at the picture's centre).
+fn same_layers(prev: [[f64; 2]; 2], now: [[f64; 2]; 2]) -> bool {
+    let close = |a: [f64; 2], b: [f64; 2]| {
+        let tol = estimate::LAYER_FOLLOW_PX + estimate::LAYER_FOLLOW_REL * a[0].hypot(a[1]).max(b[0].hypot(b[1]));
+        (a[0] - b[0]).hypot(a[1] - b[1]) <= tol
+    };
+    (close(prev[0], now[0]) && close(prev[1], now[1])) || (close(prev[0], now[1]) && close(prev[1], now[0]))
 }
 
 fn regs_id(i: usize, rj: &[Value]) -> Value {
