@@ -482,6 +482,14 @@ fn block(a: &Frame, b: &Frame, p: [f32; 2], r: usize, guess: [f32; 2], max_level
             d = [d[0] * 2.0, d[1] * 2.0];
         }
     }
+    // The parabolic step is biased by the sub-pixel phase (up to about a tenth of a pixel, which
+    // the spread of a small region turns into a scale error): a gradient refinement at full
+    // resolution from the matched position, kept when it stays within half a pixel of it.
+    if let Some(nd) = lk_level(&a.levels[0], &a.gx[0], &a.gy[0], &b.levels[0], p[0], p[1], r, d, true) {
+        if (nd[0] - d[0]).abs() <= 0.5 && (nd[1] - d[1]).abs() <= 0.5 {
+            d = nd;
+        }
+    }
     Some([p[0] + d[0], p[1] + d[1]])
 }
 
@@ -1316,6 +1324,13 @@ impl Reference {
         self.windows.len()
     }
 
+    /// The largest window radius that keeps every reference window inside box `b`: they were
+    /// sampled `r + 0.5` px or more from the box's edges, and keep their place relative to it.
+    pub fn inside_radius(&self, b: &WBox) -> usize {
+        let k = (b.w() / self.size[0]).min(b.h() / self.size[1]);
+        ((self.r as f64 + 0.5) * k - 0.5 + 1e-9).floor().max(0.0) as usize
+    }
+
     /// Where each reference window is now (box `b`), whether it is in the picture, and whether
     /// its appearance is there (correlation with the window scaled to the box's size).
     fn locate(&self, f: &Frame, b: &WBox) -> Vec<([f32; 2], bool, bool)> {
@@ -1440,8 +1455,11 @@ pub fn region(method: Method, a: &Frame, b: &Frame, rf: &Reference, bx: &WBox, n
     if visible < need_visible {
         return RegionEstimate { est: Estimate::unknown(reason::NOT_VISIBLE, counts0), visible, in_frame, followed: 0.0 };
     }
-    // The tracking window follows the box's size, as the reference does.
-    let r = region_radius(bx).max(2);
+    // The tracking window follows the box's size, as the reference does, but never reaches past
+    // the box: the reference windows were sampled at least their radius inside it, and a window
+    // that grows with a growing box would straddle the region's edge and take in what surrounds
+    // it (a still background, a panel moving otherwise).
+    let r = region_radius(bx).min(rf.inside_radius(bx)).max(2);
     let top = region_levels(bx, r);
     // Starts: no displacement, the coarse search of the box's own content, and the global
     // motion at the point; each point keeps its better track.
@@ -1614,6 +1632,25 @@ mod tests {
         // A region keeps its dominance rule: a 75 / 25 split is measured.
         let pts = grid(&|p| if p[0] < 80.0 { p } else { [p[0] - 8.0, p[1]] });
         assert_eq!(judge(&tracks(&pts), pts.len(), pts.len(), MIN_REGION_POINTS, false, 3).status, "measured");
+    }
+
+    #[test]
+    fn tracking_windows_stay_inside_the_box() {
+        let a = Frame::new(picture(80, 60, noise));
+        // A 24 px box: windows of radius 4, sampled at least 4.5 px inside it.
+        let b = WBox { x0: 27.5, y0: 17.5, x1: 51.5, y1: 41.5 };
+        let rf = Reference::new(&a, &b);
+        assert_eq!((rf.r, rf.inside_radius(&b)), (4, 4));
+        // Grown to 25 px: its size alone would give windows of radius 5, which would reach past the
+        // box (into whatever surrounds the region); they stay at 4.
+        let grown = WBox { x0: 27.0, y0: 17.0, x1: 52.0, y1: 42.0 };
+        assert_eq!((region_radius(&grown), rf.inside_radius(&grown)), (5, 4));
+        // Grown by 25 % (30 px): radius 5 fits.
+        let big = WBox { x0: 24.5, y0: 14.5, x1: 54.5, y1: 44.5 };
+        assert_eq!((region_radius(&big), rf.inside_radius(&big)), (6, 5));
+        // Shrunk to 20 px: radius 3.
+        let shrunk = WBox { x0: 29.5, y0: 19.5, x1: 49.5, y1: 39.5 };
+        assert_eq!(rf.inside_radius(&shrunk), 3);
     }
 
     #[test]
