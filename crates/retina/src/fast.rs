@@ -572,7 +572,18 @@ pub fn scan_with(src: &VideoSource, tuning: &Tuning) -> Result<Scan> {
     scan_frames(src, tuning, None)
 }
 
-pub(crate) fn scan_frames(src: &VideoSource, tuning: &Tuning, mut continuity: Option<&mut crate::continuity::Detector>) -> Result<Scan> {
+pub(crate) fn scan_frames(src: &VideoSource, tuning: &Tuning, continuity: Option<&mut crate::continuity::Detector>) -> Result<Scan> {
+    scan_frames_tapped(src, tuning, continuity, None)
+}
+
+/// [`scan_frames`] that also feeds a repeat evidence collector (`--repeat-details`) from the
+/// same decode pass, with the same motion scores.
+pub(crate) fn scan_frames_tapped(
+    src: &VideoSource,
+    tuning: &Tuning,
+    mut continuity: Option<&mut crate::continuity::Detector>,
+    col: Option<&mut crate::repeats::Collector>,
+) -> Result<Scan> {
     use std::sync::mpsc::sync_channel;
     use std::sync::Arc;
     let (w, h) = scan_size(src);
@@ -592,20 +603,44 @@ pub(crate) fn scan_frames(src: &VideoSource, tuning: &Tuning, mut continuity: Op
             }
             watch
         });
-        let n = video::decode_yuv_owned(&src.path, w, h, |f, y| {
+        let mut each = |f: usize, y: crate::media::frame::Yuv| -> f32 {
             let t = time_of(src, f);
             if let Some(detector) = continuity.as_deref_mut() {
                 detector.push(f, t, &y.y);
             }
             let y = Arc::new(y);
-            motion.push(previous.as_ref().map_or(0.0, |p| frame_differences([&p.y, &p.u, &p.v], [&y.y, &y.u, &y.v]).1));
+            let m = previous.as_ref().map_or(0.0, |p| frame_differences([&p.y, &p.u, &p.v], [&y.y, &y.u, &y.v]).1);
+            motion.push(m);
             previous = Some(y.clone());
             let _ = tx.send((y.clone(), t));
             sc.push(&y.y, src.key.get(f).copied().unwrap_or(false));
             if rrx.recv().unwrap_or(false) {
                 sc.restart();
             }
-        });
+            m
+        };
+        let n = match col {
+            None => video::decode_yuv_owned(&src.path, w, h, |f, y| {
+                each(f, y);
+            }),
+            Some(c) => (|| {
+                let mut v = crate::media::decode::Video::open(&src.path)?;
+                crate::repeats::prepare(&mut v);
+                let hash = c.wants_hash();
+                video::decode_yuv_tapped(
+                    &v,
+                    w,
+                    h,
+                    (0, v.frames()),
+                    video::native_bytes(&v),
+                    |n| crate::repeats::native_of(n, hash),
+                    |f, y, native| {
+                        let m = each(f, y);
+                        c.push(f, m, native);
+                    },
+                )
+            })(),
+        };
         drop(tx);
         let watch = wt.join().map_err(|_| anyhow::anyhow!("the watcher thread panicked"))?;
         Ok((n?, watch))

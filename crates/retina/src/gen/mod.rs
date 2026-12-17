@@ -5,6 +5,7 @@
 //! from the seed. Ground truth is exact because the generator placed every event.
 
 mod draw;
+pub mod repeats;
 mod scenes;
 
 pub use draw::{glyph_at, has_glyph, text, text_width, Canvas, CAP_RATIO};

@@ -21,7 +21,7 @@ fn read(path: &Path) -> anyhow::Result<Value> {
         |_, id| ids.push(id),
     )?;
     let info = product::info(path, Profile::Pixel, None, false)?;
-    let qa = qa::qa(&qa::QaOpts { video: path.into(), no_audio: false, require_audio: false })?;
+    let qa = qa::qa(&qa::QaOpts { video: path.into(), no_audio: false, require_audio: false, repeat: None })?;
     let mut rate = 0;
     let mut channels = 0;
     if let Some(p) = audio::decode_file(path)? {

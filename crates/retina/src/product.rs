@@ -274,6 +274,8 @@ pub struct InspectOpts {
     pub top: usize,
     /// Include the per-frame columns in the statistics.
     pub per_frame: bool,
+    /// `--repeat-details` (with `stats_only`).
+    pub repeat: Option<crate::repeats::Request>,
 }
 
 /// `"1.5..2.25"` to `(1.5, 2.25)`.
@@ -433,6 +435,9 @@ fn stats(o: &InspectOpts, src: &VideoSource, (fa, end): (u32, u32), roi: Option<
     if let Some(r) = roi {
         m["bbox_xywh"] = json!(xywh(&r));
     }
+    if let Some(req) = &o.repeat {
+        m["repeat_details"] = repeat_window(&o.video, src, req, (fa as usize, end as usize))?;
+    }
     if o.per_frame {
         m["frames"] = json!({
             "frame": (0..got).map(|k| fa + k as u32).collect::<Vec<_>>(),
@@ -443,6 +448,37 @@ fn stats(o: &InspectOpts, src: &VideoSource, (fa, end): (u32, u32), roi: Option<
     }
     m["elapsed_ms"] = json!(t0.elapsed().as_millis() as u64);
     Ok(m)
+}
+
+/// `repeat_details` for the frames `[first, end)` of an inspect window: the canonical detectors
+/// read from the first frame (the stutter heuristic's threshold can carry over from any earlier
+/// frame) to [`crate::repeats::STUTTER_LOOKAHEAD`] frames past the window, over the whole
+/// picture (`--crop` does not apply), and report only the window's pairs.
+fn repeat_window(path: &Path, src: &VideoSource, req: &crate::repeats::Request, (first, end): (usize, usize)) -> Result<Value> {
+    req.check(path)?;
+    let mut v = crate::media::decode::Video::open(path)?;
+    crate::repeats::prepare(&mut v);
+    let n = v.frames();
+    let stop = (end + crate::repeats::STUTTER_LOOKAHEAD).min(n);
+    let scope = if first == 0 && end >= n { "full" } else { "window" };
+    let mut col = req.collector(src, (first, end), scope)?;
+    let (w, h) = fast::scan_size(src);
+    let hash = col.wants_hash();
+    let mut prev: Option<crate::media::frame::Yuv> = None;
+    video::decode_yuv_tapped(
+        &v,
+        w,
+        h,
+        (0, stop),
+        video::native_bytes(&v),
+        |nv| crate::repeats::native_of(nv, hash),
+        |k, y, native| {
+            let m = prev.as_ref().map_or(0.0, |p| fast::frame_differences([&p.y, &p.u, &p.v], [&y.y, &y.u, &y.v]).1);
+            col.push(k, m, native);
+            prev = Some(y);
+        },
+    )?;
+    col.finish(stop)
 }
 
 pub fn inspect(o: &InspectOpts) -> Result<Value> {
@@ -941,6 +977,9 @@ pub fn inspect_text(v: &Value) -> String {
         }
         for r in v["repeats"].as_array().into_iter().flatten() {
             s += &format!("{:.3}s  {} repeated frames\n", r["t_s"].as_f64().unwrap_or(0.0), r["frames"]);
+        }
+        if v["repeat_details"].is_object() {
+            s += &crate::repeats::text(&v["repeat_details"]);
         }
         return s + &format!("{} frames measured, no image written ({} ms)\n", v["window"]["frames"], v["elapsed_ms"]);
     }

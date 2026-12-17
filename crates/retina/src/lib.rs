@@ -21,6 +21,7 @@ pub mod novelty;
 pub mod product;
 pub mod profile;
 pub mod qa;
+pub mod repeats;
 pub mod sheet;
 pub mod talk;
 pub mod util;
