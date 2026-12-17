@@ -1379,12 +1379,14 @@ pub fn write_some_seed(root: &Path, seed: u64, keep: impl Fn(&Case) -> bool) -> 
 /// exist yet. Anything at `out` (a directory, empty or not, a file, a symbolic link, even a dangling
 /// one) is refused before anything is written (exit status 2), and left exactly as it was: its
 /// data, mode, owner and inode. The set is generated in a fresh hidden directory beside `out`
-/// (`.NAME.retina-gen-PID-K`) and published only when complete ([`publish`]): never over anything,
-/// even something another writer creates at `out` meanwhile. On a failure the hidden directory is
-/// removed and nothing is left at `out`. A process killed outright (SIGKILL) cannot remove it:
-/// the hidden directory then stays beside `out`, and is never reused or cleaned up by later runs.
-/// In builds with debug assertions (the tests'), `RETINA_RM03_GEN_FAIL_AFTER=N` fails the run
-/// after N cases; release builds ignore it.
+/// (`.NAME.retina-gen-PID-K`, private to this run while it is built) and published only when
+/// complete ([`publish`]), by one move of the whole directory that refuses to replace anything,
+/// even something another writer creates at `out` meanwhile. Where the system or the file system
+/// has no such move, nothing is published (exit status 1). On a failure only the hidden directory
+/// is removed, and nothing is created or changed at `out`. A process killed outright (SIGKILL)
+/// cannot remove it: the hidden directory then stays beside `out`, and is never reused or cleaned
+/// up by later runs. In builds with debug assertions (the tests'), `RETINA_RM03_GEN_FAIL_AFTER=N`
+/// fails the run after N cases; release builds ignore it.
 pub fn generate(out: &Path, seed: u64) -> Result<Value> {
     let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
     let all = cases_for(seed).map_err(|e| usage(format!("{e:#}")))?;
@@ -1412,11 +1414,11 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
         .ok_or_else(|| usage(format!("--out {}: give a directory name", out.display())))?;
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("--out {}", out.display()))?;
-    // A fresh staging directory, created exclusively (never one that exists).
+    // A fresh staging directory, created exclusively (never one that exists) and private.
     let mut k = 0u32;
     let stage = loop {
         let p = parent.join(format!(".{name}.retina-gen-{}-{k}", std::process::id()));
-        match std::fs::create_dir(&p) {
+        match create_private_dir(&p) {
             Ok(()) => break p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 1000 => k += 1,
             Err(e) => return Err(anyhow::anyhow!("{}: {e}", p.display())),
@@ -1436,52 +1438,65 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
         write(&stage.join("labels").join("index.json"), (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
         Ok(v)
     })();
-    let published = built.and_then(|v| {
-        publish(&stage, out)
-            .with_context(|| format!("--out {}: not published (it appeared during the run, or could not be created); nothing there was changed", out.display()))
-            .map(|_| v)
-    });
+    finish(&stage, out, built, rename_exclusive)
+}
+
+/// Creates `p`, failing if anything is there; on Unix with mode 0700, so that while the set is
+/// built no other user can add anything to it (the removal after a failure then touches only this
+/// run's files). Elsewhere it gets the parent's default permissions.
+fn create_private_dir(p: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(p)
+}
+
+/// Publishes the built set in `stage` at `out` with `rename` ([`publish`]), or, if building or
+/// publishing failed, removes `stage` (this run's private staging directory) and nothing else:
+/// never anything at `out`.
+fn finish(stage: &Path, out: &Path, built: Result<Value>, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Result<Value> {
+    let published = built.and_then(|v| publish(stage, out, rename).map(|_| v));
     if published.is_err() {
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::remove_dir_all(stage);
     }
     published
 }
 
-/// Publishes the complete directory `stage` at `to`, never over anything: an atomic rename that
-/// fails if `to` exists (Linux and Android: `renameat2` with RENAME_NOREPLACE; macOS and iOS:
-/// `renamex_np` with RENAME_EXCL). Where that is not available (other systems, or a file system
-/// without it), [`publish_by_claim`].
-fn publish(stage: &Path, to: &Path) -> std::io::Result<()> {
-    match rename_exclusive(stage, to) {
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => publish_by_claim(stage, to),
-        r => r,
-    }
-}
-
-/// Claims `to` by creating it (which fails if anything is there, so nothing is ever replaced),
-/// then moves the staged entries into it, `labels` (with `index.json`, which marks a complete set)
-/// last. On a failure it removes what it moved and the directory it created. Not atomic: while it
-/// runs, or if the process is killed, `to` can hold part of the set without `labels/index.json`.
-fn publish_by_claim(stage: &Path, to: &Path) -> std::io::Result<()> {
-    let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(stage)?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<_>>()?;
-    names.sort_by_key(|n| (n == "labels", n.clone()));
-    std::fs::create_dir(to)?;
-    let mut moved = vec![];
-    for n in &names {
-        if let Err(e) = std::fs::rename(stage.join(n), to.join(n)) {
-            for m in &moved {
-                let _ = std::fs::remove_dir_all(to.join(m));
+/// Publishes the complete directory `stage` at `to` with one call of `rename`
+/// ([`rename_exclusive`]), which moves the whole directory and fails if anything is at `to`. There
+/// is no other way of publishing: where the exclusive move is not available, nothing is
+/// published, and nothing at `to` is created, replaced or changed. On Unix the moved directory
+/// then gets, through a descriptor opened before the move (never by path, so never anything that
+/// replaced it), the permissions a new directory gets there: those its `labels` subdirectory got.
+fn publish(stage: &Path, to: &Path, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
+    #[cfg(unix)]
+    let (dir, mode) = {
+        use std::os::unix::fs::PermissionsExt;
+        (std::fs::File::open(stage)?, std::fs::metadata(stage.join("labels"))?.permissions().mode() & 0o7777)
+    };
+    rename(stage, to).map_err(|e| {
+        let why = match e.kind() {
+            std::io::ErrorKind::Unsupported => {
+                "this system or file system cannot move a directory without the risk of replacing what is there, and the set is never published any other way; use a local file system on Linux, macOS or Windows"
             }
-            let _ = std::fs::remove_dir(to);
-            return Err(e);
+            std::io::ErrorKind::AlreadyExists => "something appeared there during the run",
+            _ => "the move failed",
+        };
+        anyhow::anyhow!("--out {}: not published ({why}: {e}); nothing there was created or changed", to.display())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = dir.set_permissions(std::fs::Permissions::from_mode(mode)) {
+            eprintln!("warning: --out {}: published, but its permissions stay private (0700): {e}", to.display());
         }
-        moved.push(n.clone());
     }
-    std::fs::remove_dir(stage)
+    Ok(())
 }
 
-/// Renames `from` to `to` atomically and only when `to` does not exist; `Unsupported` where the
-/// system or the file system has no such rename.
+/// Moves the directory `from` to `to` in one step, atomically, and only when nothing is at `to`
+/// (the file system checks that as part of the move); `Unsupported` where the system or the file
+/// system has no such move.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     let (a, b) = (c_path(from)?, c_path(to)?);
@@ -1512,7 +1527,37 @@ fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+/// Windows: `MoveFileExW` with no flags. Without MOVEFILE_REPLACE_EXISTING it fails if anything is
+/// at `to` (a directory is never replaced in any case), and without MOVEFILE_COPY_ALLOWED it never
+/// copies: it renames within the volume, or fails.
+#[cfg(windows)]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+    let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+        use std::os::windows::ffi::OsStrExt;
+        let w: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if w.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(w.into_iter().chain([0]).collect())
+    };
+    let (a, b) = (wide(from)?, wide(to)?);
+    // SAFETY: two valid NUL-terminated UTF-16 strings that outlive the call.
+    if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 0) } != 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    // ERROR_NOT_SUPPORTED: a file system without this rename.
+    match e.raw_os_error() {
+        Some(50) => Err(std::io::ErrorKind::Unsupported.into()),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
 fn rename_exclusive(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
@@ -1545,42 +1590,183 @@ mod tests {
         d
     }
 
-    fn staged(d: &Path) -> std::path::PathBuf {
-        let stage = d.join(".set.stage");
+    /// A staged set as `generate` leaves it before publication: a private directory with a scene
+    /// and `labels/index.json`, marked with `tag`.
+    fn staged(d: &Path, tag: &str) -> std::path::PathBuf {
+        let stage = d.join(format!(".set.stage-{tag}"));
+        create_private_dir(&stage).unwrap();
         std::fs::create_dir_all(stage.join("labels")).unwrap();
         std::fs::create_dir_all(stage.join("pan")).unwrap();
-        std::fs::write(stage.join("pan").join("clip.webm"), b"clip").unwrap();
+        std::fs::write(stage.join("pan").join("clip.webm"), tag).unwrap();
         std::fs::write(stage.join("labels").join("index.json"), b"{}").unwrap();
         stage
     }
 
-    /// Publication never replaces anything: an existing empty directory (mode 2750, setgid) is
-    /// left with its mode and inode, by the atomic rename and by the claim alike; a new path gets
-    /// the whole set and the staging directory is gone.
-    #[cfg(unix)]
+    /// Every entry under `p` (not following symbolic links), with its kind, contents and, on
+    /// Unix, mode, owner, inode and modification time.
+    fn snapshot(p: &Path) -> Vec<String> {
+        let mut out = vec![];
+        let mut todo = vec![p.to_path_buf()];
+        while let Some(q) = todo.pop() {
+            let m = std::fs::symlink_metadata(&q).unwrap();
+            let what = if m.file_type().is_symlink() {
+                format!("link {}", std::fs::read_link(&q).unwrap().display())
+            } else if m.is_dir() {
+                let mut kids: Vec<_> = std::fs::read_dir(&q).unwrap().map(|e| e.unwrap().path()).collect();
+                kids.sort();
+                todo.extend(kids);
+                "dir".to_string()
+            } else {
+                format!("file {:?}", std::fs::read(&q).unwrap())
+            };
+            #[cfg(unix)]
+            let what = {
+                use std::os::unix::fs::MetadataExt;
+                format!("{what} mode {:o} uid {} gid {} ino {} mtime {}.{}", m.mode(), m.uid(), m.gid(), m.ino(), m.mtime(), m.mtime_nsec())
+            };
+            out.push(format!("{}: {what}", q.strip_prefix(p).unwrap().display()));
+        }
+        out.sort();
+        out
+    }
+
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    fn built() -> Result<Value> {
+        Ok(json!({"cases": []}))
+    }
+
+    /// Publication is one move of the whole staged set that refuses whatever is at the
+    /// destination, including what appears there after the set was staged (a late writer): an
+    /// empty private setgid directory (2750), a directory with another writer's file, a file, a
+    /// symbolic link to a directory and a dangling one all keep their contents, mode, owner,
+    /// inode and modification time; only the staging directory is removed, and a foreign file
+    /// beside them is kept. A new path gets the whole set, with the permissions of a new
+    /// directory there, and no staging is left. The staging directory is private (0700).
     #[test]
-    fn publication_never_replaces_anything() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    fn publication_moves_the_whole_set_and_never_replaces_anything() {
         let d = scratch("publish");
-        let stage = staged(&d);
-        let busy = d.join("busy");
-        std::fs::create_dir(&busy).unwrap();
-        std::fs::set_permissions(&busy, std::fs::Permissions::from_mode(0o2750)).unwrap();
-        let before = std::fs::metadata(&busy).unwrap();
-        for f in [publish as fn(&Path, &Path) -> std::io::Result<()>, publish_by_claim] {
-            assert!(f(&stage, &busy).is_err());
-            let after = std::fs::metadata(&busy).unwrap();
-            assert_eq!((after.mode(), after.ino(), std::fs::read_dir(&busy).unwrap().count()), (before.mode(), before.ino(), 0));
-            assert!(stage.join("labels").join("index.json").is_file());
+        std::fs::write(d.join("foreign.txt"), "not ours").unwrap();
+        let mut occupied = vec![];
+        let empty = d.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        occupied.push(empty.clone());
+        let theirs = d.join("theirs");
+        std::fs::create_dir_all(theirs.join("labels")).unwrap();
+        std::fs::write(theirs.join("labels").join("index.json"), "their set").unwrap();
+        occupied.push(theirs);
+        let file = d.join("file");
+        std::fs::write(&file, "data").unwrap();
+        occupied.push(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o2750)).unwrap();
+            let link = d.join("link");
+            std::os::unix::fs::symlink(&empty, &link).unwrap();
+            let dangling = d.join("dangling");
+            std::os::unix::fs::symlink(d.join("nowhere"), &dangling).unwrap();
+            occupied.extend([link, dangling]);
+        }
+        for (i, to) in occupied.iter().enumerate() {
+            // Staged first, then the destination is (already) taken: the late writer's case.
+            let stage = staged(&d, &format!("o{i}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&stage).unwrap().permissions().mode() & 0o777, 0o700);
+            }
+            let before = (snapshot(&d.join("foreign.txt")), snapshot(to));
+            let e = finish(&stage, to, built(), rename_exclusive).unwrap_err();
+            assert!(format!("{e:#}").contains("something appeared there during the run"), "{e:#}");
+            assert_eq!((snapshot(&d.join("foreign.txt")), snapshot(to)), before, "{}", to.display());
+            assert!(!stage.exists() && !d.join("nowhere").exists());
         }
         let out = d.join("set");
-        publish(&stage, &out).unwrap();
-        assert!(out.join("labels").join("index.json").is_file() && out.join("pan").join("clip.webm").is_file() && !stage.exists());
-        let stage = staged(&d);
-        let out = d.join("set2");
-        publish_by_claim(&stage, &out).unwrap();
-        assert!(out.join("labels").join("index.json").is_file() && out.join("pan").join("clip.webm").is_file() && !stage.exists());
-        std::fs::set_permissions(&busy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stage = staged(&d, "new");
+        finish(&stage, &out, built(), rename_exclusive).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(out.join("pan").join("clip.webm")).unwrap(), b"new");
+        assert!(out.join("labels").join("index.json").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let plain = d.join("plain");
+            std::fs::create_dir(&plain).unwrap();
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode(&out), mode(&plain));
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!names(&d).iter().any(|n| n.starts_with(".set.stage")), "{:?}", names(&d));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Where the exclusive move is not available, or fails, or the set could not be built,
+    /// nothing is published and nothing is created at the destination: the staging directory is
+    /// removed and everything else is kept. The unsupported case is a stand-in move that reports
+    /// `Unsupported`, as `rename_exclusive` does on such a system; the failing move is the real
+    /// one into a read-only directory.
+    #[test]
+    fn unsupported_or_failing_publication_publishes_nothing() {
+        let d = scratch("unsupported");
+        std::fs::write(d.join("foreign.txt"), "not ours").unwrap();
+        let foreign = snapshot(&d.join("foreign.txt"));
+        let out = d.join("set");
+        let stage = staged(&d, "u");
+        let e = finish(&stage, &out, built(), |_, _| Err(std::io::ErrorKind::Unsupported.into())).unwrap_err();
+        assert!(format!("{e:#}").contains("never published any other way"), "{e:#}");
+        assert!(!out.exists() && !stage.exists());
+        let stage = staged(&d, "b");
+        assert!(finish(&stage, &out, Err(anyhow::anyhow!("build failed")), rename_exclusive).is_err());
+        assert!(!out.exists() && !stage.exists());
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = d.join("ro");
+            std::fs::create_dir(&ro).unwrap();
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let stage = staged(&d, "r");
+            let e = finish(&stage, &ro.join("set"), built(), rename_exclusive).unwrap_err();
+            assert!(format!("{e:#}").contains("the move failed"), "{e:#}");
+            assert!(!stage.exists() && names(&ro).is_empty());
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(snapshot(&d.join("foreign.txt")), foreign);
+        assert_eq!(names(&d), ["foreign.txt", "ro"][..if cfg!(unix) { 2 } else { 1 }]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Concurrent writers publishing to one new path: exactly one set is published, whole (its
+    /// own marker in every file), and every other writer's staging directory is removed.
+    #[test]
+    fn concurrent_publishers_leave_exactly_one_whole_set() {
+        let d = scratch("concurrent");
+        let out = d.join("set");
+        let n = 8;
+        let stages: Vec<_> = (0..n).map(|i| staged(&d, &format!("w{i}"))).collect();
+        let gate = std::sync::Barrier::new(n);
+        let ok: Vec<bool> = std::thread::scope(|s| {
+            let hs: Vec<_> = stages
+                .iter()
+                .map(|st| {
+                    s.spawn(|| {
+                        gate.wait();
+                        finish(st, &out, built(), rename_exclusive).is_ok()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(ok.iter().filter(|o| **o).count(), 1, "{ok:?}");
+        let w = ok.iter().position(|o| *o).unwrap();
+        assert_eq!(std::fs::read(out.join("pan").join("clip.webm")).unwrap(), format!("w{w}").as_bytes());
+        assert_eq!(names(&out), ["labels", "pan"]);
+        assert_eq!(names(&out.join("labels")), ["index.json"]);
+        assert_eq!(names(&d), ["set"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

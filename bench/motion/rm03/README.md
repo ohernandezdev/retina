@@ -265,7 +265,9 @@ The same evaluation on the code under review (`73cc059`, seed 3, one timed repet
 
 ## Result after the review of `13caf3f`
 
-Final code, `scripts/motion_rm03_eval.py` with its default matched serial order, scored with the definitions in "Scoring" (failures include incomplete rows; coverage over all four kinds of rows). Before: the code under review, the same sets and scoring, one timed repetition.
+Historical: these are the results of the code at `2f11d95`, superseded by later fixes. The current results (code at `759a268`) are in "Seed-4 acceptance after the review of `2f11d95`" below, where the literal seed-4 criterion 4 is recorded as not met.
+
+Code at `2f11d95`, `scripts/motion_rm03_eval.py` with its default matched serial order, scored with the definitions in "Scoring" (failures include incomplete rows; coverage over all four kinds of rows). Before: the code under review, the same sets and scoring, one timed repetition.
 
 | Set | Tracker | Failures before → after | Usable coverage before → after | Median CPU ms/pair | Max RSS MiB |
 | --- | --- | --- | --- | --- | --- |

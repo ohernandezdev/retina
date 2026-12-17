@@ -833,6 +833,15 @@ fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
     let o = gen(&fresh, None).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(fresh.join("labels/index.json").is_file() && fresh.join("pan/session.json").is_file());
+    #[cfg(unix)]
+    {
+        // Built privately (0700), published with the permissions of a new directory there.
+        use std::os::unix::fs::PermissionsExt;
+        let plain = dir.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&fresh), mode(&plain));
+    }
     let set = hash_tree(&fresh);
     assert_eq!(gen(&fresh, None).output().unwrap().status.code(), Some(2));
     assert_eq!(hash_tree(&fresh), set);
@@ -847,7 +856,7 @@ fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
     // A path another writer creates while a run builds its set: the run fails at publication and
     // the other writer's directory keeps its contents.
     let late = dir.join("late");
-    let child = gen(&late, None).spawn().unwrap();
+    let child = gen(&late, None).stderr(std::process::Stdio::piped()).spawn().unwrap();
     let t0 = std::time::Instant::now();
     while !names().iter().any(|n| n.starts_with(".late.retina-gen")) && t0.elapsed().as_secs() < 60 {
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -856,6 +865,7 @@ fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
     std::fs::write(late.join("theirs.txt"), "theirs").unwrap();
     let o = child.wait_with_output().unwrap();
     assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("something appeared there during the run"), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(hash_tree(&late), vec![("theirs.txt".to_string(), format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"theirs")))]);
     assert!(!names().iter().any(|n| n.contains("retina-gen")), "{:?}", names());
 }
