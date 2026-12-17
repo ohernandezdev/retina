@@ -1158,7 +1158,7 @@ fn run(cli: Cli) -> Result<()> {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::motion::rm02::write_set(&out)?;
             } else if scenario == retina::motion::rm03::SCENARIO {
-                retina::motion::rm03::write_set(&out, seed)?;
+                retina::motion::rm03::generate(&out, seed)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;

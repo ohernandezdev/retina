@@ -864,3 +864,94 @@ fn layers_and_mixed_regions_are_not_measurements() {
     assert!(r["conventions"]["confidence"].as_str().unwrap().contains("not accuracy"));
     assert!(r["conventions"]["appearance_match"].as_str().unwrap().contains("not a measured visible area"));
 }
+
+fn hash_tree(root: &Path) -> Vec<(String, String)> {
+    use sha2::Digest;
+    let mut out = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let rel = p.strip_prefix(root).unwrap().display().to_string();
+            if m.file_type().is_symlink() {
+                out.push((rel, format!("link {}", std::fs::read_link(&p).unwrap().display())));
+            } else if m.is_dir() {
+                out.push((rel, "dir".into()));
+                stack.push(p);
+            } else {
+                out.push((rel, format!("{:x}", sha2::Sha256::digest(std::fs::read(&p).unwrap()))));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `gen --scenario motion-rm03` never overwrites or mixes with existing data, and never leaves
+/// an incomplete set where a set is expected.
+#[test]
+fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
+    let dir = tmp("motion_regions", "gen");
+    let gen = |out: &Path, env: Option<(&str, &str)>| {
+        let mut c = std::process::Command::new(BIN);
+        c.args(["gen", "--scenario", "motion-rm03", "--seed", "1", "--out", s(out)]);
+        if let Some((k, v)) = env {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    // Disposable placeholders where a set would go: refused, untouched.
+    let placeholder = dir.join("placeholder");
+    std::fs::create_dir_all(placeholder.join("pan")).unwrap();
+    std::fs::create_dir_all(placeholder.join("labels")).unwrap();
+    for (p, t) in [("pan/session.json", "keep me"), ("labels/index.json", "{}"), ("labels/pan.json", "[]"), ("notes.txt", "mine")] {
+        std::fs::write(placeholder.join(p), t).unwrap();
+    }
+    let before = hash_tree(&placeholder);
+    let o = gen(&placeholder, None);
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not empty"));
+    assert_eq!(hash_tree(&placeholder), before);
+    // A file and a symbolic link: refused, untouched.
+    let file = dir.join("file");
+    std::fs::write(&file, "data").unwrap();
+    assert_eq!(gen(&file, None).status.code(), Some(2));
+    assert_eq!(std::fs::read(&file).unwrap(), b"data");
+    #[cfg(unix)]
+    {
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&placeholder, &link).unwrap();
+        assert_eq!(gen(&link, None).status.code(), Some(2));
+        assert_eq!(hash_tree(&placeholder), before);
+        let empty = dir.join("empty-target");
+        std::fs::create_dir(&empty).unwrap();
+        let link2 = dir.join("link-to-empty");
+        std::os::unix::fs::symlink(&empty, &link2).unwrap();
+        assert_eq!(gen(&link2, None).status.code(), Some(2));
+        assert!(std::fs::read_dir(&empty).unwrap().next().is_none());
+    }
+    // An injected failure: nothing at --out, no staging left beside it.
+    let fresh = dir.join("fresh");
+    let o = gen(&fresh, Some(("RETINA_RM03_GEN_FAIL_AFTER", "2")));
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!fresh.exists());
+    let empty_out = dir.join("empty-out");
+    std::fs::create_dir(&empty_out).unwrap();
+    assert_eq!(gen(&empty_out, Some(("RETINA_RM03_GEN_FAIL_AFTER", "0"))).status.code(), Some(1));
+    assert!(empty_out.is_dir() && std::fs::read_dir(&empty_out).unwrap().next().is_none());
+    let names = || -> Vec<String> { std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect() };
+    assert!(!names().iter().any(|n| n.contains("retina-gen")), "{:?}", names());
+    // A new directory and an empty one: written; a rerun over a set is refused and changes
+    // nothing.
+    let o = gen(&fresh, None);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(fresh.join("labels/index.json").is_file() && fresh.join("pan/session.json").is_file());
+    let set = hash_tree(&fresh);
+    assert_eq!(gen(&fresh, None).status.code(), Some(2));
+    assert_eq!(hash_tree(&fresh), set);
+    assert!(gen(&empty_out, None).status.success());
+    // The same set either way.
+    assert_eq!(hash_tree(&empty_out), set);
+    assert!(!names().iter().any(|n| n.contains("retina-gen")), "{:?}", names());
+}

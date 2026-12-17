@@ -1177,6 +1177,99 @@ pub fn write_some_seed(root: &Path, seed: u64, keep: impl Fn(&Case) -> bool) -> 
     Ok(v)
 }
 
+/// `retina gen --scenario motion-rm03`: writes the set of `seed` into `out` without ever
+/// replacing or mixing with anything there. `out` must be new or an empty directory; a file, a
+/// symbolic link or a non-empty directory is refused before anything is written (exit status
+/// 2). The set is generated in a fresh hidden directory beside `out` and moved into place only
+/// when complete, by a rename that never replaces (Linux: RENAME_NOREPLACE; elsewhere a rename,
+/// which cannot replace a file or a non-empty directory). On any failure the hidden directory is
+/// removed and `out` is left as it was, so an incomplete set is never found at `out`.
+/// `RETINA_RM03_GEN_FAIL_AFTER=N` (a test hook) fails the run after N cases.
+pub fn generate(out: &Path, seed: u64) -> Result<Value> {
+    let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
+    let all = cases_for(seed).map_err(|e| usage(format!("{e:#}")))?;
+    let existed_empty = match std::fs::symlink_metadata(out) {
+        Ok(m) if m.file_type().is_symlink() => return Err(usage(format!("--out {} is a symbolic link: give a new or empty directory", out.display()))),
+        Ok(m) if !m.is_dir() => return Err(usage(format!("--out {} exists and is not a directory", out.display()))),
+        Ok(_) => {
+            if std::fs::read_dir(out)?.next().is_some() {
+                return Err(usage(format!("--out {} is not empty: the set is written into a new or empty directory, never over files", out.display())));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(anyhow::anyhow!("--out {}: {e}", out.display())),
+    };
+    let name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| usage(format!("--out {}: give a directory name", out.display())))?;
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("--out {}", out.display()))?;
+    // A fresh staging directory, created exclusively (never one that exists).
+    let mut k = 0u32;
+    let stage = loop {
+        let p = parent.join(format!(".{name}.retina-gen-{}-{k}", std::process::id()));
+        match std::fs::create_dir(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 1000 => k += 1,
+            Err(e) => return Err(anyhow::anyhow!("{}: {e}", p.display())),
+        }
+    };
+    let fail_after: Option<usize> = std::env::var("RETINA_RM03_GEN_FAIL_AFTER").ok().and_then(|v| v.parse().ok());
+    let built = (|| -> Result<Value> {
+        std::fs::create_dir_all(stage.join("labels"))?;
+        let mut index = vec![];
+        for (i, c) in all.iter().enumerate() {
+            if fail_after == Some(i) {
+                anyhow::bail!("failure injected after {i} cases (RETINA_RM03_GEN_FAIL_AFTER)");
+            }
+            index.extend(write_case(&stage, c)?);
+        }
+        let v = json!({"scenario": SCENARIO, "seed": seed, "cases": index});
+        write(&stage.join("labels").join("index.json"), (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
+        Ok(v)
+    })();
+    let published = built.and_then(|v| {
+        if existed_empty {
+            // Fails if anything appeared in it meanwhile: that is not ours to replace.
+            std::fs::remove_dir(out).with_context(|| format!("--out {} changed during the run", out.display()))?;
+        }
+        rename_new(&stage, out).with_context(|| format!("--out {}: created by another writer during the run; it was left as it is", out.display()))?;
+        Ok(v)
+    });
+    if published.is_err() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    published
+}
+
+/// Renames `from` to `to` only when `to` does not exist.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        let (a, b) = (c(from)?, c(to)?);
+        // SAFETY: two valid C strings and the current-directory descriptor.
+        let r = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        // A file system without RENAME_NOREPLACE: a plain rename still cannot replace a file or
+        // a non-empty directory.
+        if !matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+            return Err(e);
+        }
+    }
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
+    std::fs::rename(from, to)
+}
+
 /// Writes the development cases that `keep` selects.
 pub fn write_some(root: &Path, keep: impl Fn(&Case) -> bool) -> Result<Value> {
     write_some_seed(root, 1, keep)
