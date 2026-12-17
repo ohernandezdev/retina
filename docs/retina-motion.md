@@ -12,6 +12,8 @@ Retina Motion would help an agent answer those questions, show a short sequence 
 
 [Retina](../README.md) already inspects recorded video and extracts timestamped sheets and crops. See the [CLI reference](REFERENCE.md) for those commands. The session format, motion measurements, capture integrations and agent skill described below are planned. Each milestone is open until its implementation and repeatable checks are available.
 
+A development preview of the RM-01 session reader is in the source tree. It is `retina motion validate` with the [motion/0.1 format](motion-session.md) and the [RM-01 baseline](../bench/motion/rm01/README.md). No release includes it.
+
 ## One recording, several questions
 
 The proposed workflow has four steps.
