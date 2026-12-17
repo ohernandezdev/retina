@@ -352,5 +352,136 @@ class Rm03Scoring(unittest.TestCase):
         self.assertEqual(rm03_score.rule(s, "a", "b")[0], "b")
 
 
+class Rm03Criteria(unittest.TestCase):
+    """scripts/rm03_criteria.py checks the frozen seed-4 criteria literally: mutations that break
+    one criterion make it fail (exit status 1), and nothing is forgiven."""
+
+    NAMES = ["y-panel55", "y-panel66-grow24", "y-panel55-grow20", "y-grow20", "y-grow20-rotate", "y-pulse22",
+             "y-pan-smallfg", "y-scroll-header", "y-zoom", "y-slow-pan"]
+
+    def make(self, d, mutate_truth=None, mutate_report=None, names=None):
+        """A seed-4-like evaluation of still 30 px targets measured exactly, as WORK/set and
+        WORK/reports."""
+        os.makedirs(os.path.join(d, "set", "labels"))
+        os.makedirs(os.path.join(d, "reports"))
+        cases = []
+        for name in names or self.NAMES:
+            truth = rm03_truth(n=30, ref=False)
+            truth["case"] = name
+            for p in truth["pairs"]:
+                p["objects"]["a"]["t"] = [0.0, 0.0]
+            if mutate_truth:
+                mutate_truth(name, truth)
+            with open(os.path.join(d, "set", "labels", name + ".json"), "w") as f:
+                json.dump(truth, f)
+            cases.append({"case": name, "labels": f"labels/{name}.json", "cli": ["--target", "r1"]})
+            for m in ("flow", "block"):
+                rep = rm03_report(truth, d=0.0)
+                for p in rep["pairs"]:
+                    p["regions"][0]["scale_status"] = "fitted"
+                if mutate_report:
+                    mutate_report(name, m, rep)
+                with open(os.path.join(d, "reports", f"{name}.{m}.json"), "w") as f:
+                    json.dump(rep, f)
+        with open(os.path.join(d, "set", "labels", "index.json"), "w") as f:
+            json.dump({"cases": cases}, f)
+
+    def run_check(self, mutate_truth=None, mutate_report=None, names=None, seed3=None):
+        import rm03_criteria
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as d:
+            w4 = os.path.join(d, "w4")
+            self.make(w4, mutate_truth, mutate_report, names)
+            argv = ["--seed4", w4, "--json", os.path.join(d, "out.json")]
+            if seed3:
+                w3 = os.path.join(d, "w3")
+                self.make(w3, None, seed3, ["x-a"])
+                argv += ["--seed3", w3]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = rm03_criteria.main(argv)
+            res = None
+            if os.path.exists(os.path.join(d, "out.json")):
+                with open(os.path.join(d, "out.json")) as f:
+                    res = json.load(f)
+            return code, res, out.getvalue()
+
+    def unmet(self, res):
+        return sorted(f"{m} {k}" for m, v in res.items() for k, c in v.items() if not c["met"])
+
+    def test_exact_reports_meet_every_criterion(self):
+        code, res, out = self.run_check(seed3=lambda name, m, rep: None)
+        self.assertEqual((code, self.unmet(res)), (0, []), out)
+        self.assertIn("UNMET: none", out)
+
+    def test_each_criterion_fails_on_its_mutation(self):
+        def abstain_global(name, truth):
+            if name == "y-panel55":
+                truth["pairs"][4]["expect"]["global"] = "abstain"
+        def residual(name, m, rep):
+            if name == "y-panel55":
+                rep["pairs"][7]["regions"][0]["residual"]["displacement_px"] = [0.3, 0.0]
+        def rotate_abstain(name, truth):
+            if name == "y-grow20-rotate":
+                truth["pairs"][2]["expect"]["r1"] = "abstain"
+        def pulse_wrong(name, m, rep):
+            if name == "y-pulse22" and m == "block":
+                rep["pairs"][9]["regions"][0]["scale"] = 1.05
+        def pulse_small(name, truth):
+            if name == "y-pulse22":
+                truth["frames"][9]["objects"]["a"]["box"] = [10, 10, 22, 22]
+        def zoom_wrong(name, m, rep):
+            if name == "y-zoom" and m == "flow":
+                rep["pairs"][3]["global"]["translation_px"] = [2.0, 0.0]
+        cases = {
+            "1": ({"flow 1", "block 1"}, abstain_global, None),
+            "2": ({"flow 2", "block 2"}, None, residual),
+            "4 rotation": ({"flow 4", "block 4"}, rotate_abstain, None),
+            "4 wrong pulse scale": ({"block 4"}, None, pulse_wrong),
+            "4 scale where not applicable": ({"flow 4", "block 4"}, pulse_small, None),
+            "5": ({"flow 5"}, None, zoom_wrong),
+        }
+        for label, (want, mt, mr) in cases.items():
+            with self.subTest(label):
+                code, res, out = self.run_check(mt, mr)
+                self.assertEqual((code, set(self.unmet(res))), (1, want), out)
+
+    def test_criterion_3_counts_fitted_and_right_scales_against_90_percent(self):
+        def wrong(k):
+            def f(name, m, rep):
+                if name == "y-panel66-grow24":
+                    for p in rep["pairs"][:k]:
+                        p["regions"][0]["scale"] = 1.02
+            return f
+        def unit(name, m, rep):
+            if name == "y-panel66-grow24":
+                for p in rep["pairs"][:3]:
+                    p["regions"][0]["scale_status"] = "unit_supported"
+        code, res, out = self.run_check(mutate_report=wrong(2))
+        self.assertEqual((code, res["flow"]["3"]["grow24_fitted_within_0_01"], res["flow"]["3"]["grow24_needed"]), (0, 27, 27), out)
+        code, res, out = self.run_check(mutate_report=wrong(3))
+        self.assertEqual((code, self.unmet(res)), (1, ["block 3", "flow 3"]), out)
+        # A right scale that is not fitted does not count (here also not wrong).
+        code, res, out = self.run_check(mutate_report=unit)
+        self.assertEqual((code, res["block"]["3"]["grow24_fitted"]), (1, 26), out)
+
+    def test_seed3_bounds_and_bad_input(self):
+        def block_scales(k):
+            def f(name, m, rep):
+                if m == "block":
+                    for p in rep["pairs"][:k]:
+                        p["regions"][0]["scale"] = 1.012
+            return f
+        code, res, out = self.run_check(seed3=block_scales(5))
+        self.assertEqual((code, res["block"]["6"]["region_scales_outside_0_01"]), (0, 5), out)
+        code, res, out = self.run_check(seed3=block_scales(6))
+        self.assertEqual((code, self.unmet(res)), (1, ["block 6"]), out)
+        code, res, out = self.run_check(seed3=lambda name, m, rep: m == "flow" and rep["pairs"][0]["regions"][0].update(displacement_px=[3.0, 0.0]))
+        self.assertEqual((code, self.unmet(res)), (1, ["flow 6"]), out)
+        # A missing case: bad input, no verdict.
+        code, res, out = self.run_check(names=[n for n in self.NAMES if n != "y-zoom"])
+        self.assertEqual((code, res), (2, None), out)
+
+
 if __name__ == "__main__":
     unittest.main()
