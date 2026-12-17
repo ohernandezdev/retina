@@ -1,0 +1,3152 @@
+{
+ "cases": {
+  "bare": {
+   "labels": {
+    "case": "bare",
+    "clean_control": true,
+    "coverage": "unknown",
+    "expect": "valid",
+    "input": "bare/clip.mp4",
+    "media": {
+     "constant": true,
+     "first_pts_s": 0.0,
+     "frames": 24
+    },
+    "note": "a video alone: event coverage, clock and cause are unknown",
+    "warning_codes": []
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "unknown",
+     "kind_source": "absent",
+     "step_den": null,
+     "step_num": null
+    },
+    "coverage": "unknown",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": true,
+     "first_pts": 0,
+     "first_pts_s": 0.0,
+     "frames": 24,
+     "kind": "video",
+     "last_pts_s": 0.766666667,
+     "missing_numbers": null,
+     "time_base": "1/30000"
+    },
+    "mode": "bare_video",
+    "never_triggered": null,
+    "runs": [],
+    "trace": null,
+    "valid": true,
+    "warnings": []
+   },
+   "v0.8.2": {
+    "info": {
+     "exit": 0,
+     "output": {
+      "audio": null,
+      "bit_rate": 5540,
+      "codec": "h264",
+      "container": "mp4",
+      "cost_model": "pixel",
+      "duration_s": 0.8,
+      "fps": 30.0,
+      "frames": 24,
+      "height": 48,
+      "key_frames": 1,
+      "mean_gop_frames": 24.0,
+      "mirrored": false,
+      "pix_fmt": "yuv420p",
+      "profile": "Baseline",
+      "retina": "0.8.2",
+      "rotation": 0,
+      "rotation_deg": 0,
+      "tokens": {
+       "ffmpeg_1fps": 5,
+       "ffmpeg_1fps_frames": 1,
+       "ffmpeg_1fps_over_retina": 0.0,
+       "per_full_frame": 5,
+       "retina_budget": 800,
+       "retina_budget_basis": "default: 4048 for this length (4000 + 60 per second, at most 12000), held to the cost of one frame per second (5) and never under 800; `analyze` raises it, and says so in its notes, when the manifest text alone needs more",
+       "retina_budget_is": "the limit `analyze` starts with, estimated before the video is analyzed; tokens.budget_effective in its manifest is the limit it used",
+       "retina_budget_min": 800,
+       "retina_budget_source": "default"
+      },
+      "width": 64
+     }
+    },
+    "probe": {
+     "exit": 0,
+     "output": {
+      "packets": [
+       {
+        "duration": 1000,
+        "pts": 0
+       },
+       {
+        "duration": 1000,
+        "pts": 1000
+       },
+       {
+        "duration": 1000,
+        "pts": 2000
+       },
+       {
+        "duration": 1000,
+        "pts": 3000
+       },
+       {
+        "duration": 1000,
+        "pts": 4000
+       },
+       {
+        "duration": 1000,
+        "pts": 5000
+       },
+       {
+        "duration": 1000,
+        "pts": 6000
+       },
+       {
+        "duration": 1000,
+        "pts": 7000
+       },
+       {
+        "duration": 1000,
+        "pts": 8000
+       },
+       {
+        "duration": 1000,
+        "pts": 9000
+       },
+       {
+        "duration": 1000,
+        "pts": 10000
+       },
+       {
+        "duration": 1000,
+        "pts": 11000
+       },
+       {
+        "duration": 1000,
+        "pts": 12000
+       },
+       {
+        "duration": 1000,
+        "pts": 13000
+       },
+       {
+        "duration": 1000,
+        "pts": 14000
+       },
+       {
+        "duration": 1000,
+        "pts": 15000
+       },
+       {
+        "duration": 1000,
+        "pts": 16000
+       },
+       {
+        "duration": 1000,
+        "pts": 17000
+       },
+       {
+        "duration": 1000,
+        "pts": 18000
+       },
+       {
+        "duration": 1000,
+        "pts": 19000
+       },
+       {
+        "duration": 1000,
+        "pts": 20000
+       },
+       {
+        "duration": 1000,
+        "pts": 21000
+       },
+       {
+        "duration": 1000,
+        "pts": 22000
+       },
+       {
+        "duration": 1000,
+        "pts": 23000
+       }
+      ],
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+       {
+        "avg_frame_rate": "30/1",
+        "codec_name": "h264",
+        "duration": "0.800000",
+        "nb_frames": "24",
+        "r_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "time_base": "1/30000"
+       }
+      ]
+     }
+    },
+    "qa": {
+     "exit": 0,
+     "output": {
+      "audio_skipped": true,
+      "fps": 30.0,
+      "repeat_frames": [],
+      "repeat_runs": 0,
+      "repeat_s": [],
+      "repeated_frames": 0,
+      "status": "PASS"
+     }
+    }
+   }
+  },
+  "clean-a": {
+   "labels": {
+    "case": "clean-a",
+    "clean_control": true,
+    "coverage": "complete",
+    "expect": "valid",
+    "expected_ranges": [
+     {
+      "engine_frames": [
+       4,
+       13
+      ],
+      "engine_s": [
+       0.133333333,
+       0.433333333
+      ],
+      "id": "card.open",
+      "media_s": [
+       0.133333333,
+       0.433333333
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": 1,
+      "status": "completed",
+      "what": "animation_run"
+     },
+     {
+      "engine_frames": [
+       20,
+       26
+      ],
+      "engine_s": [
+       0.666666667,
+       0.866666667
+      ],
+      "id": "card.close",
+      "media_s": [
+       0.666666667,
+       0.866666667
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": "close-1",
+      "status": "completed",
+      "what": "animation_run"
+     }
+    ],
+    "input": "clean-a",
+    "media": {
+     "constant": true,
+     "first_pts_s": 0.0,
+     "frames": 30
+    },
+    "never_triggered": [
+     "toast.show"
+    ],
+    "replay_of": "clean-b",
+    "warning_codes": []
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "complete",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": true,
+     "first_pts": 0,
+     "first_pts_s": 0.0,
+     "frames": 30,
+     "kind": "video",
+     "last_pts_s": 0.966666667,
+     "missing_numbers": null,
+     "time_base": "1/30000"
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": [
+     "toast.show"
+    ],
+    "runs": [
+     {
+      "end_f": 13,
+      "id": "card.open",
+      "run": 1,
+      "start_f": 4,
+      "status": "completed"
+     },
+     {
+      "end_f": 26,
+      "id": "card.close",
+      "run": "close-1",
+      "start_f": 20,
+      "status": "completed"
+     }
+    ],
+    "trace": {
+     "complete": true,
+     "marked_gaps": [],
+     "rows": 79,
+     "unmarked_gaps": []
+    },
+    "valid": true,
+    "warnings": []
+   },
+   "v0.8.2": {
+    "info": {
+     "exit": 0,
+     "output": {
+      "audio": null,
+      "bit_rate": 5112,
+      "codec": "h264",
+      "container": "mp4",
+      "cost_model": "pixel",
+      "duration_s": 1.0,
+      "fps": 30.0,
+      "frames": 30,
+      "height": 48,
+      "key_frames": 1,
+      "mean_gop_frames": 30.0,
+      "mirrored": false,
+      "pix_fmt": "yuv420p",
+      "profile": "Baseline",
+      "retina": "0.8.2",
+      "rotation": 0,
+      "rotation_deg": 0,
+      "tokens": {
+       "ffmpeg_1fps": 5,
+       "ffmpeg_1fps_frames": 1,
+       "ffmpeg_1fps_over_retina": 0.0,
+       "per_full_frame": 5,
+       "retina_budget": 800,
+       "retina_budget_basis": "default: 4060 for this length (4000 + 60 per second, at most 12000), held to the cost of one frame per second (5) and never under 800; `analyze` raises it, and says so in its notes, when the manifest text alone needs more",
+       "retina_budget_is": "the limit `analyze` starts with, estimated before the video is analyzed; tokens.budget_effective in its manifest is the limit it used",
+       "retina_budget_min": 800,
+       "retina_budget_source": "default"
+      },
+      "width": 64
+     }
+    },
+    "probe": {
+     "exit": 0,
+     "output": {
+      "packets": [
+       {
+        "duration": 1000,
+        "pts": 0
+       },
+       {
+        "duration": 1000,
+        "pts": 1000
+       },
+       {
+        "duration": 1000,
+        "pts": 2000
+       },
+       {
+        "duration": 1000,
+        "pts": 3000
+       },
+       {
+        "duration": 1000,
+        "pts": 4000
+       },
+       {
+        "duration": 1000,
+        "pts": 5000
+       },
+       {
+        "duration": 1000,
+        "pts": 6000
+       },
+       {
+        "duration": 1000,
+        "pts": 7000
+       },
+       {
+        "duration": 1000,
+        "pts": 8000
+       },
+       {
+        "duration": 1000,
+        "pts": 9000
+       },
+       {
+        "duration": 1000,
+        "pts": 10000
+       },
+       {
+        "duration": 1000,
+        "pts": 11000
+       },
+       {
+        "duration": 1000,
+        "pts": 12000
+       },
+       {
+        "duration": 1000,
+        "pts": 13000
+       },
+       {
+        "duration": 1000,
+        "pts": 14000
+       },
+       {
+        "duration": 1000,
+        "pts": 15000
+       },
+       {
+        "duration": 1000,
+        "pts": 16000
+       },
+       {
+        "duration": 1000,
+        "pts": 17000
+       },
+       {
+        "duration": 1000,
+        "pts": 18000
+       },
+       {
+        "duration": 1000,
+        "pts": 19000
+       },
+       {
+        "duration": 1000,
+        "pts": 20000
+       },
+       {
+        "duration": 1000,
+        "pts": 21000
+       },
+       {
+        "duration": 1000,
+        "pts": 22000
+       },
+       {
+        "duration": 1000,
+        "pts": 23000
+       },
+       {
+        "duration": 1000,
+        "pts": 24000
+       },
+       {
+        "duration": 1000,
+        "pts": 25000
+       },
+       {
+        "duration": 1000,
+        "pts": 26000
+       },
+       {
+        "duration": 1000,
+        "pts": 27000
+       },
+       {
+        "duration": 1000,
+        "pts": 28000
+       },
+       {
+        "duration": 1000,
+        "pts": 29000
+       }
+      ],
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+       {
+        "avg_frame_rate": "30/1",
+        "codec_name": "h264",
+        "duration": "1.000000",
+        "nb_frames": "30",
+        "r_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "time_base": "1/30000"
+       }
+      ]
+     }
+    },
+    "qa": {
+     "exit": 0,
+     "output": {
+      "audio_skipped": true,
+      "fps": 30.0,
+      "repeat_frames": [
+       [
+        1,
+        5
+       ],
+       [
+        14,
+        16
+       ],
+       [
+        17,
+        21
+       ],
+       [
+        27,
+        30
+       ]
+      ],
+      "repeat_runs": 4,
+      "repeat_s": [
+       [
+        0.033,
+        0.167
+       ],
+       [
+        0.467,
+        0.533
+       ],
+       [
+        0.567,
+        0.7
+       ],
+       [
+        0.9,
+        1.0
+       ]
+      ],
+      "repeated_frames": 13,
+      "status": "PASS"
+     }
+    }
+   }
+  },
+  "clean-b": {
+   "labels": {
+    "case": "clean-b",
+    "clean_control": true,
+    "coverage": "complete",
+    "expect": "valid",
+    "expected_ranges": [
+     {
+      "engine_frames": [
+       4,
+       13
+      ],
+      "engine_s": [
+       0.133333333,
+       0.433333333
+      ],
+      "id": "card.open",
+      "media_s": [
+       0.133333333,
+       0.433333333
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": 1,
+      "status": "completed",
+      "what": "animation_run"
+     },
+     {
+      "engine_frames": [
+       20,
+       26
+      ],
+      "engine_s": [
+       0.666666667,
+       0.866666667
+      ],
+      "id": "card.close",
+      "media_s": [
+       0.666666667,
+       0.866666667
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": "close-1",
+      "status": "completed",
+      "what": "animation_run"
+     }
+    ],
+    "input": "clean-b",
+    "media": {
+     "constant": true,
+     "first_pts_s": 0.0,
+     "frames": 30
+    },
+    "never_triggered": [
+     "toast.show"
+    ],
+    "replay_of": "clean-a",
+    "warning_codes": []
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "complete",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": true,
+     "first_pts": 0,
+     "first_pts_s": 0.0,
+     "frames": 30,
+     "kind": "video",
+     "last_pts_s": 0.966666667,
+     "missing_numbers": null,
+     "time_base": "1/30000"
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": [
+     "toast.show"
+    ],
+    "runs": [
+     {
+      "end_f": 13,
+      "id": "card.open",
+      "run": 1,
+      "start_f": 4,
+      "status": "completed"
+     },
+     {
+      "end_f": 26,
+      "id": "card.close",
+      "run": "close-1",
+      "start_f": 20,
+      "status": "completed"
+     }
+    ],
+    "trace": {
+     "complete": true,
+     "marked_gaps": [],
+     "rows": 79,
+     "unmarked_gaps": []
+    },
+    "valid": true,
+    "warnings": []
+   },
+   "v0.8.2": {
+    "info": {
+     "exit": 0,
+     "output": {
+      "audio": null,
+      "bit_rate": 5112,
+      "codec": "h264",
+      "container": "mp4",
+      "cost_model": "pixel",
+      "duration_s": 1.0,
+      "fps": 30.0,
+      "frames": 30,
+      "height": 48,
+      "key_frames": 1,
+      "mean_gop_frames": 30.0,
+      "mirrored": false,
+      "pix_fmt": "yuv420p",
+      "profile": "Baseline",
+      "retina": "0.8.2",
+      "rotation": 0,
+      "rotation_deg": 0,
+      "tokens": {
+       "ffmpeg_1fps": 5,
+       "ffmpeg_1fps_frames": 1,
+       "ffmpeg_1fps_over_retina": 0.0,
+       "per_full_frame": 5,
+       "retina_budget": 800,
+       "retina_budget_basis": "default: 4060 for this length (4000 + 60 per second, at most 12000), held to the cost of one frame per second (5) and never under 800; `analyze` raises it, and says so in its notes, when the manifest text alone needs more",
+       "retina_budget_is": "the limit `analyze` starts with, estimated before the video is analyzed; tokens.budget_effective in its manifest is the limit it used",
+       "retina_budget_min": 800,
+       "retina_budget_source": "default"
+      },
+      "width": 64
+     }
+    },
+    "probe": {
+     "exit": 0,
+     "output": {
+      "packets": [
+       {
+        "duration": 1000,
+        "pts": 0
+       },
+       {
+        "duration": 1000,
+        "pts": 1000
+       },
+       {
+        "duration": 1000,
+        "pts": 2000
+       },
+       {
+        "duration": 1000,
+        "pts": 3000
+       },
+       {
+        "duration": 1000,
+        "pts": 4000
+       },
+       {
+        "duration": 1000,
+        "pts": 5000
+       },
+       {
+        "duration": 1000,
+        "pts": 6000
+       },
+       {
+        "duration": 1000,
+        "pts": 7000
+       },
+       {
+        "duration": 1000,
+        "pts": 8000
+       },
+       {
+        "duration": 1000,
+        "pts": 9000
+       },
+       {
+        "duration": 1000,
+        "pts": 10000
+       },
+       {
+        "duration": 1000,
+        "pts": 11000
+       },
+       {
+        "duration": 1000,
+        "pts": 12000
+       },
+       {
+        "duration": 1000,
+        "pts": 13000
+       },
+       {
+        "duration": 1000,
+        "pts": 14000
+       },
+       {
+        "duration": 1000,
+        "pts": 15000
+       },
+       {
+        "duration": 1000,
+        "pts": 16000
+       },
+       {
+        "duration": 1000,
+        "pts": 17000
+       },
+       {
+        "duration": 1000,
+        "pts": 18000
+       },
+       {
+        "duration": 1000,
+        "pts": 19000
+       },
+       {
+        "duration": 1000,
+        "pts": 20000
+       },
+       {
+        "duration": 1000,
+        "pts": 21000
+       },
+       {
+        "duration": 1000,
+        "pts": 22000
+       },
+       {
+        "duration": 1000,
+        "pts": 23000
+       },
+       {
+        "duration": 1000,
+        "pts": 24000
+       },
+       {
+        "duration": 1000,
+        "pts": 25000
+       },
+       {
+        "duration": 1000,
+        "pts": 26000
+       },
+       {
+        "duration": 1000,
+        "pts": 27000
+       },
+       {
+        "duration": 1000,
+        "pts": 28000
+       },
+       {
+        "duration": 1000,
+        "pts": 29000
+       }
+      ],
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+       {
+        "avg_frame_rate": "30/1",
+        "codec_name": "h264",
+        "duration": "1.000000",
+        "nb_frames": "30",
+        "r_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "time_base": "1/30000"
+       }
+      ]
+     }
+    },
+    "qa": {
+     "exit": 0,
+     "output": {
+      "audio_skipped": true,
+      "fps": 30.0,
+      "repeat_frames": [
+       [
+        1,
+        5
+       ],
+       [
+        14,
+        16
+       ],
+       [
+        17,
+        21
+       ],
+       [
+        27,
+        30
+       ]
+      ],
+      "repeat_runs": 4,
+      "repeat_s": [
+       [
+        0.033,
+        0.167
+       ],
+       [
+        0.467,
+        0.533
+       ],
+       [
+        0.567,
+        0.7
+       ],
+       [
+        0.9,
+        1.0
+       ]
+      ],
+      "repeated_frames": 13,
+      "status": "PASS"
+     }
+    }
+   }
+  },
+  "gaps": {
+   "labels": {
+    "case": "gaps",
+    "clean_control": true,
+    "coverage": "unknown",
+    "expect": "valid",
+    "expected_ranges": [
+     {
+      "engine_frames": [
+       1,
+       10
+      ],
+      "engine_s": [
+       0.041666667,
+       0.416666667
+      ],
+      "id": "dot.move",
+      "media_s": null,
+      "media_s_basis": null,
+      "run": 1,
+      "status": "completed",
+      "what": "animation_run"
+     }
+    ],
+    "input": "gaps",
+    "media": {
+     "first_pts_s": 0.0,
+     "frames": 11,
+     "missing_numbers": [
+      [
+       6,
+       7
+      ]
+     ]
+    },
+    "never_triggered": null,
+    "not_observed": [
+     "dot.fade"
+    ],
+    "trace_gaps": {
+     "marked": [
+      [
+       4,
+       6
+      ]
+     ],
+     "unmarked": [
+      [
+       9,
+       10
+      ]
+     ]
+    },
+    "warning_codes": [
+     "sequence_numbers_missing",
+     "frame_count_differs"
+    ]
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 24,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": 0.0,
+     "frames": 11,
+     "kind": "image_sequence",
+     "last_pts_s": 0.458333333,
+     "missing_numbers": [
+      [
+       6,
+       7
+      ]
+     ],
+     "time_base": "1/24"
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [
+     {
+      "end_f": 10,
+      "id": "dot.move",
+      "run": 1,
+      "start_f": 1,
+      "status": "completed"
+     }
+    ],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [
+      [
+       4,
+       6
+      ]
+     ],
+     "rows": 12,
+     "unmarked_gaps": [
+      [
+       9,
+       10
+      ]
+     ]
+    },
+    "valid": true,
+    "warnings": [
+     "frame_count_differs",
+     "sequence_numbers_missing"
+    ]
+   }
+  },
+  "interrupt": {
+   "labels": {
+    "case": "interrupt",
+    "clean_control": true,
+    "coverage": "complete",
+    "expect": "valid",
+    "expected_ranges": [
+     {
+      "engine_frames": [
+       4,
+       10
+      ],
+      "engine_s": [
+       0.133333333,
+       0.333333333
+      ],
+      "id": "card.open",
+      "media_s": [
+       0.133333333,
+       0.333333333
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": 1,
+      "status": "interrupted",
+      "what": "animation_run"
+     },
+     {
+      "engine_frames": [
+       10,
+       16
+      ],
+      "engine_s": [
+       0.333333333,
+       0.533333333
+      ],
+      "id": "card.close",
+      "media_s": [
+       0.333333333,
+       0.533333333
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": 2,
+      "status": "completed",
+      "what": "animation_run"
+     }
+    ],
+    "input": "interrupt",
+    "media": {
+     "constant": true,
+     "first_pts_s": 0.0,
+     "frames": 30
+    },
+    "never_triggered": [
+     "toast.show"
+    ],
+    "note": "a deliberate interruption is the intended behaviour here, not a defect: the end of run 1 precedes the start of run 2 in frame 10",
+    "warning_codes": [
+     "interrupted_on_start_ignored"
+    ]
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "complete",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": true,
+     "first_pts": 0,
+     "first_pts_s": 0.0,
+     "frames": 30,
+     "kind": "video",
+     "last_pts_s": 0.966666667,
+     "missing_numbers": null,
+     "time_base": "1/30000"
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": [
+     "toast.show"
+    ],
+    "runs": [
+     {
+      "end_f": 10,
+      "id": "card.open",
+      "run": 1,
+      "start_f": 4,
+      "status": "interrupted"
+     },
+     {
+      "end_f": 16,
+      "id": "card.close",
+      "run": 2,
+      "start_f": 10,
+      "status": "completed"
+     }
+    ],
+    "trace": {
+     "complete": true,
+     "marked_gaps": [],
+     "rows": 79,
+     "unmarked_gaps": []
+    },
+    "valid": true,
+    "warnings": [
+     "interrupted_on_start_ignored"
+    ]
+   },
+   "v0.8.2": {
+    "info": {
+     "exit": 0,
+     "output": {
+      "audio": null,
+      "bit_rate": 4704,
+      "codec": "h264",
+      "container": "mp4",
+      "cost_model": "pixel",
+      "duration_s": 1.0,
+      "fps": 30.0,
+      "frames": 30,
+      "height": 48,
+      "key_frames": 1,
+      "mean_gop_frames": 30.0,
+      "mirrored": false,
+      "pix_fmt": "yuv420p",
+      "profile": "Baseline",
+      "retina": "0.8.2",
+      "rotation": 0,
+      "rotation_deg": 0,
+      "tokens": {
+       "ffmpeg_1fps": 5,
+       "ffmpeg_1fps_frames": 1,
+       "ffmpeg_1fps_over_retina": 0.0,
+       "per_full_frame": 5,
+       "retina_budget": 800,
+       "retina_budget_basis": "default: 4060 for this length (4000 + 60 per second, at most 12000), held to the cost of one frame per second (5) and never under 800; `analyze` raises it, and says so in its notes, when the manifest text alone needs more",
+       "retina_budget_is": "the limit `analyze` starts with, estimated before the video is analyzed; tokens.budget_effective in its manifest is the limit it used",
+       "retina_budget_min": 800,
+       "retina_budget_source": "default"
+      },
+      "width": 64
+     }
+    },
+    "probe": {
+     "exit": 0,
+     "output": {
+      "packets": [
+       {
+        "duration": 1000,
+        "pts": 0
+       },
+       {
+        "duration": 1000,
+        "pts": 1000
+       },
+       {
+        "duration": 1000,
+        "pts": 2000
+       },
+       {
+        "duration": 1000,
+        "pts": 3000
+       },
+       {
+        "duration": 1000,
+        "pts": 4000
+       },
+       {
+        "duration": 1000,
+        "pts": 5000
+       },
+       {
+        "duration": 1000,
+        "pts": 6000
+       },
+       {
+        "duration": 1000,
+        "pts": 7000
+       },
+       {
+        "duration": 1000,
+        "pts": 8000
+       },
+       {
+        "duration": 1000,
+        "pts": 9000
+       },
+       {
+        "duration": 1000,
+        "pts": 10000
+       },
+       {
+        "duration": 1000,
+        "pts": 11000
+       },
+       {
+        "duration": 1000,
+        "pts": 12000
+       },
+       {
+        "duration": 1000,
+        "pts": 13000
+       },
+       {
+        "duration": 1000,
+        "pts": 14000
+       },
+       {
+        "duration": 1000,
+        "pts": 15000
+       },
+       {
+        "duration": 1000,
+        "pts": 16000
+       },
+       {
+        "duration": 1000,
+        "pts": 17000
+       },
+       {
+        "duration": 1000,
+        "pts": 18000
+       },
+       {
+        "duration": 1000,
+        "pts": 19000
+       },
+       {
+        "duration": 1000,
+        "pts": 20000
+       },
+       {
+        "duration": 1000,
+        "pts": 21000
+       },
+       {
+        "duration": 1000,
+        "pts": 22000
+       },
+       {
+        "duration": 1000,
+        "pts": 23000
+       },
+       {
+        "duration": 1000,
+        "pts": 24000
+       },
+       {
+        "duration": 1000,
+        "pts": 25000
+       },
+       {
+        "duration": 1000,
+        "pts": 26000
+       },
+       {
+        "duration": 1000,
+        "pts": 27000
+       },
+       {
+        "duration": 1000,
+        "pts": 28000
+       },
+       {
+        "duration": 1000,
+        "pts": 29000
+       }
+      ],
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+       {
+        "avg_frame_rate": "30/1",
+        "codec_name": "h264",
+        "duration": "1.000000",
+        "nb_frames": "30",
+        "r_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "time_base": "1/30000"
+       }
+      ]
+     }
+    },
+    "qa": {
+     "exit": 0,
+     "output": {
+      "audio_skipped": true,
+      "fps": 30.0,
+      "repeat_frames": [
+       [
+        1,
+        5
+       ]
+      ],
+      "repeat_runs": 1,
+      "repeat_s": [
+       [
+        0.033,
+        0.167
+       ]
+      ],
+      "repeated_frames": 4,
+      "status": "PASS"
+     }
+    }
+   }
+  },
+  "invalid-alpha": {
+   "labels": {
+    "case": "invalid-alpha",
+    "clean_control": false,
+    "error_codes": [
+     "sample_invalid"
+    ],
+    "expect": "invalid",
+    "input": "invalid-alpha"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "sample_invalid"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 1,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-anchor": {
+   "labels": {
+    "case": "invalid-anchor",
+    "clean_control": false,
+    "error_codes": [
+     "anchor_uncertainty_missing"
+    ],
+    "expect": "invalid",
+    "input": "invalid-anchor"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "monotonic",
+     "kind_source": "manifest",
+     "step_den": null,
+     "step_num": null
+    },
+    "coverage": "unknown",
+    "errors": [
+     "anchor_uncertainty_missing"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "realtime_device",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 1,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-clock": {
+   "labels": {
+    "case": "invalid-clock",
+    "clean_control": false,
+    "error_codes": [
+     "clock_mode_conflict"
+    ],
+    "expect": "invalid",
+    "input": "invalid-clock"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "monotonic",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "clock_mode_conflict"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-damaged-line": {
+   "labels": {
+    "case": "invalid-damaged-line",
+    "clean_control": false,
+    "error_codes": [
+     "row_malformed"
+    ],
+    "expect": "invalid",
+    "input": "invalid-damaged-line"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "row_malformed"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 1,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-duplicate-run": {
+   "labels": {
+    "case": "invalid-duplicate-run",
+    "clean_control": false,
+    "error_codes": [
+     "run_duplicate_start"
+    ],
+    "expect": "invalid",
+    "input": "invalid-duplicate-run"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "run_duplicate_start"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [
+     {
+      "end_f": null,
+      "id": "a",
+      "run": 1,
+      "start_f": 0,
+      "status": "incomplete"
+     }
+    ],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent",
+     "run_incomplete"
+    ]
+   }
+  },
+  "invalid-json": {
+   "labels": {
+    "case": "invalid-json",
+    "clean_control": false,
+    "error_codes": [
+     "manifest_malformed"
+    ],
+    "expect": "invalid",
+    "input": "invalid-json"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "unknown",
+     "kind_source": "absent",
+     "step_den": null,
+     "step_num": null
+    },
+    "coverage": "unknown",
+    "errors": [
+     "manifest_malformed"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "bare_video",
+    "never_triggered": null,
+    "runs": [],
+    "trace": null,
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-label-manifest": {
+   "labels": {
+    "case": "invalid-label-manifest",
+    "clean_control": false,
+    "error_codes": [
+     "label_in_runtime_input"
+    ],
+    "expect": "invalid",
+    "input": "invalid-label-manifest"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "label_in_runtime_input"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-label-trace": {
+   "labels": {
+    "case": "invalid-label-trace",
+    "clean_control": false,
+    "error_codes": [
+     "label_in_runtime_input"
+    ],
+    "expect": "invalid",
+    "input": "invalid-label-trace"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "label_in_runtime_input"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 1,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-live-step": {
+   "labels": {
+    "case": "invalid-live-step",
+    "clean_control": false,
+    "error_codes": [
+     "step_with_live_clock"
+    ],
+    "expect": "invalid",
+    "input": "invalid-live-step"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "monotonic",
+     "kind_source": "manifest",
+     "step_den": null,
+     "step_num": null
+    },
+    "coverage": "unknown",
+    "errors": [
+     "step_with_live_clock"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "realtime_device",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-media": {
+   "labels": {
+    "case": "invalid-media",
+    "clean_control": false,
+    "error_codes": [
+     "media_unreadable"
+    ],
+    "expect": "invalid",
+    "input": "invalid-media"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "media_unreadable"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": []
+   }
+  },
+  "invalid-order": {
+   "labels": {
+    "case": "invalid-order",
+    "clean_control": false,
+    "error_codes": [
+     "order_invalid"
+    ],
+    "expect": "invalid",
+    "input": "invalid-order"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "order_invalid"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 1,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-path-absolute": {
+   "labels": {
+    "case": "invalid-path-absolute",
+    "clean_control": false,
+    "error_codes": [
+     "path_absolute"
+    ],
+    "expect": "invalid",
+    "input": "invalid-path-absolute"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "path_absolute"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": []
+   }
+  },
+  "invalid-path-dir": {
+   "labels": {
+    "case": "invalid-path-dir",
+    "clean_control": false,
+    "error_codes": [
+     "path_not_file"
+    ],
+    "expect": "invalid",
+    "input": "invalid-path-dir"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "path_not_file"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": []
+   }
+  },
+  "invalid-path-missing": {
+   "labels": {
+    "case": "invalid-path-missing",
+    "clean_control": false,
+    "error_codes": [
+     "path_missing"
+    ],
+    "expect": "invalid",
+    "input": "invalid-path-missing"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "path_missing"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": null,
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-path-parent": {
+   "labels": {
+    "case": "invalid-path-parent",
+    "clean_control": false,
+    "error_codes": [
+     "path_parent"
+    ],
+    "expect": "invalid",
+    "input": "invalid-path-parent"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "path_parent"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": []
+   }
+  },
+  "invalid-path-symlink": {
+   "labels": {
+    "case": "invalid-path-symlink",
+    "clean_control": false,
+    "error_codes": [
+     "path_escapes"
+    ],
+    "expect": "invalid",
+    "input": "invalid-path-symlink",
+    "platform": "unix"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "path_escapes"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": null,
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-path-url": {
+   "labels": {
+    "case": "invalid-path-url",
+    "clean_control": false,
+    "error_codes": [
+     "path_scheme"
+    ],
+    "expect": "invalid",
+    "input": "invalid-path-url"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "path_scheme"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": []
+   }
+  },
+  "invalid-permission": {
+   "labels": {
+    "case": "invalid-permission",
+    "clean_control": false,
+    "error_codes": [
+     "capture_permission_denied"
+    ],
+    "expect": "invalid",
+    "input": "invalid-permission"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "capture_permission_denied"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": true,
+     "first_pts": 0,
+     "first_pts_s": 0.0,
+     "frames": 24,
+     "kind": "video",
+     "last_pts_s": 0.766666667,
+     "missing_numbers": null,
+     "time_base": "1/30000"
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": []
+   }
+  },
+  "invalid-schema": {
+   "labels": {
+    "case": "invalid-schema",
+    "clean_control": false,
+    "error_codes": [
+     "schema_unsupported"
+    ],
+    "expect": "invalid",
+    "input": "invalid-schema"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [
+     "schema_unsupported"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "invalid-step": {
+   "labels": {
+    "case": "invalid-step",
+    "clean_control": false,
+    "error_codes": [
+     "step_missing"
+    ],
+    "expect": "invalid",
+    "input": "invalid-step"
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": null,
+     "step_num": null
+    },
+    "coverage": "unknown",
+    "errors": [
+     "step_missing"
+    ],
+    "exit": 3,
+    "media": {
+     "constant": null,
+     "first_pts": null,
+     "first_pts_s": null,
+     "frames": null,
+     "kind": null,
+     "last_pts_s": null,
+     "missing_numbers": null,
+     "time_base": null
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 2,
+     "unmarked_gaps": []
+    },
+    "valid": false,
+    "warnings": [
+     "media_absent"
+    ]
+   }
+  },
+  "no-anchors": {
+   "labels": {
+    "case": "no-anchors",
+    "clean_control": true,
+    "coverage": "unknown",
+    "expect": "valid",
+    "expected_ranges": [
+     {
+      "engine_frames": null,
+      "engine_s": [
+       10.2,
+       10.5
+      ],
+      "id": "list.scroll",
+      "media_s": null,
+      "media_s_basis": null,
+      "run": "s1",
+      "status": "completed",
+      "what": "animation_run"
+     }
+    ],
+    "input": "no-anchors",
+    "media": {
+     "constant": true,
+     "first_pts_s": 0.0,
+     "frames": 20
+    },
+    "never_triggered": null,
+    "warning_codes": [
+     "anchors_absent"
+    ]
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "monotonic",
+     "kind_source": "manifest",
+     "step_den": null,
+     "step_num": null
+    },
+    "coverage": "unknown",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": true,
+     "first_pts": 0,
+     "first_pts_s": 0.0,
+     "frames": 20,
+     "kind": "video",
+     "last_pts_s": 0.633333333,
+     "missing_numbers": null,
+     "time_base": "1/30000"
+    },
+    "mode": "realtime_device",
+    "never_triggered": null,
+    "runs": [
+     {
+      "end_f": null,
+      "id": "list.scroll",
+      "run": "s1",
+      "start_f": null,
+      "status": "completed"
+     }
+    ],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 4,
+     "unmarked_gaps": []
+    },
+    "valid": true,
+    "warnings": [
+     "anchors_absent"
+    ]
+   },
+   "v0.8.2": {
+    "info": {
+     "exit": 0,
+     "output": {
+      "audio": null,
+      "bit_rate": 6516,
+      "codec": "h264",
+      "container": "mp4",
+      "cost_model": "pixel",
+      "duration_s": 0.667,
+      "fps": 30.0,
+      "frames": 20,
+      "height": 48,
+      "key_frames": 1,
+      "mean_gop_frames": 20.0,
+      "mirrored": false,
+      "pix_fmt": "yuv420p",
+      "profile": "Baseline",
+      "retina": "0.8.2",
+      "rotation": 0,
+      "rotation_deg": 0,
+      "tokens": {
+       "ffmpeg_1fps": 5,
+       "ffmpeg_1fps_frames": 1,
+       "ffmpeg_1fps_over_retina": 0.0,
+       "per_full_frame": 5,
+       "retina_budget": 800,
+       "retina_budget_basis": "default: 4040 for this length (4000 + 60 per second, at most 12000), held to the cost of one frame per second (5) and never under 800; `analyze` raises it, and says so in its notes, when the manifest text alone needs more",
+       "retina_budget_is": "the limit `analyze` starts with, estimated before the video is analyzed; tokens.budget_effective in its manifest is the limit it used",
+       "retina_budget_min": 800,
+       "retina_budget_source": "default"
+      },
+      "width": 64
+     }
+    },
+    "probe": {
+     "exit": 0,
+     "output": {
+      "packets": [
+       {
+        "duration": 1000,
+        "pts": 0
+       },
+       {
+        "duration": 1000,
+        "pts": 1000
+       },
+       {
+        "duration": 1000,
+        "pts": 2000
+       },
+       {
+        "duration": 1000,
+        "pts": 3000
+       },
+       {
+        "duration": 1000,
+        "pts": 4000
+       },
+       {
+        "duration": 1000,
+        "pts": 5000
+       },
+       {
+        "duration": 1000,
+        "pts": 6000
+       },
+       {
+        "duration": 1000,
+        "pts": 7000
+       },
+       {
+        "duration": 1000,
+        "pts": 8000
+       },
+       {
+        "duration": 1000,
+        "pts": 9000
+       },
+       {
+        "duration": 1000,
+        "pts": 10000
+       },
+       {
+        "duration": 1000,
+        "pts": 11000
+       },
+       {
+        "duration": 1000,
+        "pts": 12000
+       },
+       {
+        "duration": 1000,
+        "pts": 13000
+       },
+       {
+        "duration": 1000,
+        "pts": 14000
+       },
+       {
+        "duration": 1000,
+        "pts": 15000
+       },
+       {
+        "duration": 1000,
+        "pts": 16000
+       },
+       {
+        "duration": 1000,
+        "pts": 17000
+       },
+       {
+        "duration": 1000,
+        "pts": 18000
+       },
+       {
+        "duration": 1000,
+        "pts": 19000
+       }
+      ],
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+       {
+        "avg_frame_rate": "30/1",
+        "codec_name": "h264",
+        "duration": "0.666667",
+        "nb_frames": "20",
+        "r_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "time_base": "1/30000"
+       }
+      ]
+     }
+    },
+    "qa": {
+     "exit": 0,
+     "output": {
+      "audio_skipped": true,
+      "fps": 30.0,
+      "repeat_frames": [],
+      "repeat_runs": 0,
+      "repeat_s": [],
+      "repeated_frames": 0,
+      "status": "PASS"
+     }
+    }
+   }
+  },
+  "repeat-overlap": {
+   "labels": {
+    "case": "repeat-overlap",
+    "clean_control": true,
+    "coverage": "unknown",
+    "expect": "valid",
+    "expected_ranges": [
+     {
+      "engine_frames": null,
+      "engine_s": null,
+      "id": "toast.show",
+      "media_s": null,
+      "media_s_basis": null,
+      "run": 9,
+      "status": "start_unseen",
+      "what": "animation_run"
+     },
+     {
+      "engine_frames": [
+       2,
+       12
+      ],
+      "engine_s": [
+       0.066666667,
+       0.4
+      ],
+      "id": "toast.show",
+      "media_s": [
+       0.066666667,
+       0.4
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": "t1",
+      "status": "completed",
+      "what": "animation_run"
+     },
+     {
+      "engine_frames": [
+       6,
+       16
+      ],
+      "engine_s": [
+       0.2,
+       0.533333333
+      ],
+      "id": "toast.show",
+      "media_s": [
+       0.2,
+       0.533333333
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": "t2",
+      "status": "completed",
+      "what": "animation_run"
+     },
+     {
+      "engine_frames": [
+       18,
+       22
+      ],
+      "engine_s": [
+       0.6,
+       0.733333333
+      ],
+      "id": "toast.show",
+      "media_s": [
+       0.6,
+       0.733333333
+      ],
+      "media_s_basis": "one video frame per engine frame at the same rate, generated (not measured)",
+      "run": 3,
+      "status": "completed",
+      "what": "animation_run"
+     },
+     {
+      "engine_frames": null,
+      "engine_s": null,
+      "id": "toast.show",
+      "media_s": null,
+      "media_s_basis": null,
+      "run": 4,
+      "status": "incomplete",
+      "what": "animation_run"
+     }
+    ],
+    "input": "repeat-overlap",
+    "media": {
+     "constant": true,
+     "first_pts_s": 0.0,
+     "frames": 30
+    },
+    "never_triggered": null,
+    "warning_codes": [
+     "end_without_start",
+     "run_incomplete"
+    ]
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "simulation",
+     "kind_source": "manifest",
+     "step_den": 30,
+     "step_num": 1
+    },
+    "coverage": "unknown",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": true,
+     "first_pts": 0,
+     "first_pts_s": 0.0,
+     "frames": 30,
+     "kind": "video",
+     "last_pts_s": 0.966666667,
+     "missing_numbers": null,
+     "time_base": "1/30000"
+    },
+    "mode": "fixed_offscreen",
+    "never_triggered": null,
+    "runs": [
+     {
+      "end_f": 0,
+      "id": "toast.show",
+      "run": 9,
+      "start_f": null,
+      "status": "start_unseen"
+     },
+     {
+      "end_f": 12,
+      "id": "toast.show",
+      "run": "t1",
+      "start_f": 2,
+      "status": "completed"
+     },
+     {
+      "end_f": 16,
+      "id": "toast.show",
+      "run": "t2",
+      "start_f": 6,
+      "status": "completed"
+     },
+     {
+      "end_f": 22,
+      "id": "toast.show",
+      "run": 3,
+      "start_f": 18,
+      "status": "completed"
+     },
+     {
+      "end_f": null,
+      "id": "toast.show",
+      "run": 4,
+      "start_f": 26,
+      "status": "incomplete"
+     }
+    ],
+    "trace": {
+     "complete": true,
+     "marked_gaps": [],
+     "rows": 38,
+     "unmarked_gaps": []
+    },
+    "valid": true,
+    "warnings": [
+     "end_without_start",
+     "run_incomplete"
+    ]
+   },
+   "v0.8.2": {
+    "info": {
+     "exit": 0,
+     "output": {
+      "audio": null,
+      "bit_rate": 5752,
+      "codec": "h264",
+      "container": "mp4",
+      "cost_model": "pixel",
+      "duration_s": 1.0,
+      "fps": 30.0,
+      "frames": 30,
+      "height": 48,
+      "key_frames": 1,
+      "mean_gop_frames": 30.0,
+      "mirrored": false,
+      "pix_fmt": "yuv420p",
+      "profile": "Baseline",
+      "retina": "0.8.2",
+      "rotation": 0,
+      "rotation_deg": 0,
+      "tokens": {
+       "ffmpeg_1fps": 5,
+       "ffmpeg_1fps_frames": 1,
+       "ffmpeg_1fps_over_retina": 0.0,
+       "per_full_frame": 5,
+       "retina_budget": 800,
+       "retina_budget_basis": "default: 4060 for this length (4000 + 60 per second, at most 12000), held to the cost of one frame per second (5) and never under 800; `analyze` raises it, and says so in its notes, when the manifest text alone needs more",
+       "retina_budget_is": "the limit `analyze` starts with, estimated before the video is analyzed; tokens.budget_effective in its manifest is the limit it used",
+       "retina_budget_min": 800,
+       "retina_budget_source": "default"
+      },
+      "width": 64
+     }
+    },
+    "probe": {
+     "exit": 0,
+     "output": {
+      "packets": [
+       {
+        "duration": 1000,
+        "pts": 0
+       },
+       {
+        "duration": 1000,
+        "pts": 1000
+       },
+       {
+        "duration": 1000,
+        "pts": 2000
+       },
+       {
+        "duration": 1000,
+        "pts": 3000
+       },
+       {
+        "duration": 1000,
+        "pts": 4000
+       },
+       {
+        "duration": 1000,
+        "pts": 5000
+       },
+       {
+        "duration": 1000,
+        "pts": 6000
+       },
+       {
+        "duration": 1000,
+        "pts": 7000
+       },
+       {
+        "duration": 1000,
+        "pts": 8000
+       },
+       {
+        "duration": 1000,
+        "pts": 9000
+       },
+       {
+        "duration": 1000,
+        "pts": 10000
+       },
+       {
+        "duration": 1000,
+        "pts": 11000
+       },
+       {
+        "duration": 1000,
+        "pts": 12000
+       },
+       {
+        "duration": 1000,
+        "pts": 13000
+       },
+       {
+        "duration": 1000,
+        "pts": 14000
+       },
+       {
+        "duration": 1000,
+        "pts": 15000
+       },
+       {
+        "duration": 1000,
+        "pts": 16000
+       },
+       {
+        "duration": 1000,
+        "pts": 17000
+       },
+       {
+        "duration": 1000,
+        "pts": 18000
+       },
+       {
+        "duration": 1000,
+        "pts": 19000
+       },
+       {
+        "duration": 1000,
+        "pts": 20000
+       },
+       {
+        "duration": 1000,
+        "pts": 21000
+       },
+       {
+        "duration": 1000,
+        "pts": 22000
+       },
+       {
+        "duration": 1000,
+        "pts": 23000
+       },
+       {
+        "duration": 1000,
+        "pts": 24000
+       },
+       {
+        "duration": 1000,
+        "pts": 25000
+       },
+       {
+        "duration": 1000,
+        "pts": 26000
+       },
+       {
+        "duration": 1000,
+        "pts": 27000
+       },
+       {
+        "duration": 1000,
+        "pts": 28000
+       },
+       {
+        "duration": 1000,
+        "pts": 29000
+       }
+      ],
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+       {
+        "avg_frame_rate": "30/1",
+        "codec_name": "h264",
+        "duration": "1.000000",
+        "nb_frames": "30",
+        "r_frame_rate": "30/1",
+        "start_time": "0.000000",
+        "time_base": "1/30000"
+       }
+      ]
+     }
+    },
+    "qa": {
+     "exit": 0,
+     "output": {
+      "audio_skipped": true,
+      "fps": 30.0,
+      "repeat_frames": [],
+      "repeat_runs": 0,
+      "repeat_s": [],
+      "repeated_frames": 0,
+      "status": "WARN",
+      "warn": [
+       [
+        "flash",
+        0.533,
+        0.6
+       ]
+      ]
+     }
+    }
+   }
+  },
+  "vfr-offset": {
+   "labels": {
+    "case": "vfr-offset",
+    "clean_control": true,
+    "coverage": "unknown",
+    "expect": "valid",
+    "expected_ranges": [
+     {
+      "engine_frames": [
+       5003,
+       5021
+      ],
+      "engine_s": [
+       1234.55,
+       1234.85
+      ],
+      "id": "menu.slide",
+      "media_s": [
+       0.3,
+       0.6
+      ],
+      "media_s_basis": "generated: engine and media differ by a constant offset (no drift); one anchor with 8.5 ms uncertainty",
+      "run": 1,
+      "status": "completed",
+      "what": "animation_run"
+     }
+    ],
+    "input": "vfr-offset",
+    "media": {
+     "constant": false,
+     "first_pts_s": 0.25,
+     "frames": 24,
+     "time_base": "1/90000"
+    },
+    "never_triggered": null,
+    "recorder_gap": {
+     "media_s": [
+      0.383333333,
+      0.483333333
+     ],
+     "note": "a 100 ms interval between presented frames 7 and 8; not judged by RM-01",
+     "positions": [
+      7,
+      8
+     ]
+    },
+    "warning_codes": []
+   },
+   "motion_validate": {
+    "clock": {
+     "kind": "monotonic",
+     "kind_source": "manifest",
+     "step_den": null,
+     "step_num": null
+    },
+    "coverage": "unknown",
+    "errors": [],
+    "exit": 0,
+    "media": {
+     "constant": false,
+     "first_pts": 22500,
+     "first_pts_s": 0.25,
+     "frames": 24,
+     "kind": "video",
+     "last_pts_s": 0.783333333,
+     "missing_numbers": null,
+     "time_base": "1/90000"
+    },
+    "mode": "realtime_device",
+    "never_triggered": null,
+    "runs": [
+     {
+      "end_f": 5021,
+      "id": "menu.slide",
+      "run": 1,
+      "start_f": 5003,
+      "status": "completed"
+     }
+    ],
+    "trace": {
+     "complete": false,
+     "marked_gaps": [],
+     "rows": 75,
+     "unmarked_gaps": []
+    },
+    "valid": true,
+    "warnings": []
+   },
+   "v0.8.2": {
+    "info": {
+     "exit": 0,
+     "output": {
+      "audio": null,
+      "bit_rate": 7345,
+      "codec": "h264",
+      "container": "mp4",
+      "cost_model": "pixel",
+      "duration_s": 0.55,
+      "fps": 43.636,
+      "frames": 24,
+      "height": 48,
+      "key_frames": 1,
+      "mean_gop_frames": 24.0,
+      "mirrored": false,
+      "pix_fmt": "yuv420p",
+      "profile": "Baseline",
+      "retina": "0.8.2",
+      "rotation": 0,
+      "rotation_deg": 0,
+      "tokens": {
+       "ffmpeg_1fps": 5,
+       "ffmpeg_1fps_frames": 1,
+       "ffmpeg_1fps_over_retina": 0.0,
+       "per_full_frame": 5,
+       "retina_budget": 800,
+       "retina_budget_basis": "default: 4033 for this length (4000 + 60 per second, at most 12000), held to the cost of one frame per second (5) and never under 800; `analyze` raises it, and says so in its notes, when the manifest text alone needs more",
+       "retina_budget_is": "the limit `analyze` starts with, estimated before the video is analyzed; tokens.budget_effective in its manifest is the limit it used",
+       "retina_budget_min": 800,
+       "retina_budget_source": "default"
+      },
+      "width": 64
+     }
+    },
+    "probe": {
+     "exit": 0,
+     "output": {
+      "packets": [
+       {
+        "duration": 1500,
+        "pts": 22500
+       },
+       {
+        "duration": 1500,
+        "pts": 24000
+       },
+       {
+        "duration": 1500,
+        "pts": 25500
+       },
+       {
+        "duration": 3000,
+        "pts": 27000
+       },
+       {
+        "duration": 1500,
+        "pts": 30000
+       },
+       {
+        "duration": 1500,
+        "pts": 31500
+       },
+       {
+        "duration": 1500,
+        "pts": 33000
+       },
+       {
+        "duration": 9000,
+        "pts": 34500
+       },
+       {
+        "duration": 1500,
+        "pts": 43500
+       },
+       {
+        "duration": 1500,
+        "pts": 45000
+       },
+       {
+        "duration": 3000,
+        "pts": 46500
+       },
+       {
+        "duration": 3000,
+        "pts": 49500
+       },
+       {
+        "duration": 3000,
+        "pts": 52500
+       },
+       {
+        "duration": 1500,
+        "pts": 55500
+       },
+       {
+        "duration": 1500,
+        "pts": 57000
+       },
+       {
+        "duration": 1500,
+        "pts": 58500
+       },
+       {
+        "duration": 1500,
+        "pts": 60000
+       },
+       {
+        "duration": 1500,
+        "pts": 61500
+       },
+       {
+        "duration": 1500,
+        "pts": 63000
+       },
+       {
+        "duration": 1500,
+        "pts": 64500
+       },
+       {
+        "duration": 1500,
+        "pts": 66000
+       },
+       {
+        "duration": 1500,
+        "pts": 67500
+       },
+       {
+        "duration": 1500,
+        "pts": 69000
+       },
+       {
+        "duration": 1500,
+        "pts": 70500
+       }
+      ],
+      "programs": [],
+      "stream_groups": [],
+      "streams": [
+       {
+        "avg_frame_rate": "480/11",
+        "codec_name": "h264",
+        "duration": "0.550000",
+        "nb_frames": "24",
+        "r_frame_rate": "60/1",
+        "start_time": "0.250000",
+        "time_base": "1/90000"
+       }
+      ]
+     }
+    },
+    "qa": {
+     "exit": 0,
+     "output": {
+      "audio_skipped": true,
+      "repeat_frames": [],
+      "repeat_runs": 0,
+      "repeat_s": [],
+      "repeated_frames": 0,
+      "status": "PASS"
+     }
+    }
+   }
+  }
+ },
+ "commands": {
+  "info": "retina info <clip> --json (path removed)",
+  "motion_validate": "retina motion validate <input> --json (build under test, summarised)",
+  "probe": "retina probe -v error -select_streams v:0 -show_entries stream=codec_name,time_base,start_time,duration,nb_frames,r_frame_rate,avg_frame_rate:packet=pts,duration -of json <clip>",
+  "qa": "retina qa <clip> --json --brief --no-audio"
+ },
+ "generator": {
+  "command": "retina gen --scenario motion-rm01 --seed 1 --out set",
+  "files": {
+   "bare/clip.mp4": "b1440088fcae47ad78d77d2ed566e93e8771c07d3d749ac5d4bca2395528ad94",
+   "clean-a/clip.mp4": "fa5e9ca569e3802c4b90e472e4a1ab2b1256f4aac9522613896fef0bf659de5c",
+   "clean-a/events.jsonl": "ddf5c684428407b49e29943d1a831b53f143b36fae8650e556a1080dec76dea8",
+   "clean-a/session.json": "c3e3844f6f7e763c9a557e06323c6d26741e95c442dd570d8dddf2a273b73759",
+   "clean-b/clip.mp4": "fa5e9ca569e3802c4b90e472e4a1ab2b1256f4aac9522613896fef0bf659de5c",
+   "clean-b/events.jsonl": "ddf5c684428407b49e29943d1a831b53f143b36fae8650e556a1080dec76dea8",
+   "clean-b/session.json": "c3e3844f6f7e763c9a557e06323c6d26741e95c442dd570d8dddf2a273b73759",
+   "gaps/events.jsonl": "32777a3ee392ad1ea79a40380ea3eadc44cc85d2def460f762c4f108f20aa3c9",
+   "gaps/frames/0000.png": "fcda591cd83908e233fd25d5e2fc54cc128f888531cae5dfe7c4ae1cc4c64243",
+   "gaps/frames/0001.png": "41efb68417cfa779bc6b107ef2da2b48e19b7c0109088b19a019adb0bdd1b065",
+   "gaps/frames/0002.png": "e67e9543c76a092feb59e30cccc42abd320f90779fc1697f1c22b76818895162",
+   "gaps/frames/0003.png": "8bb7944026e060f7f2970a0d16b772468696b76a8295128a439a199ed2665bdf",
+   "gaps/frames/0004.png": "28bfe8aa222d34bc808f7c36e5ffc04fa039739c73c672c37027a46b69d27b8a",
+   "gaps/frames/0005.png": "5130491a880a9b2cd0be20f287fc400cca6f0481eccd784c8994cb3c62a02490",
+   "gaps/frames/0007.png": "92c953da3b6d649fe7fdea96a95624008d191870324fe2808cb367626c9203e3",
+   "gaps/frames/0008.png": "4d7459055dc8de8cc02fa0c53a40bcc1201ee5fc072dc8503c1a460aa12507f7",
+   "gaps/frames/0009.png": "d869240f13ca13679bd298df2b6ab0d5af17f3f0b837021b719164d7b7511792",
+   "gaps/frames/0010.png": "c24c282313cefbbdde756836a571e76e0dbb799dc67ecb3c94fdbf03ca8fbc9b",
+   "gaps/frames/0011.png": "a2d0aa688ef374092e3ef252a570c9ea01814ecb3dd5f593a90f487aa32d8bf5",
+   "gaps/session.json": "1b61817da47ad9fc8a40c59e0bc898392b039c4ba25a1139b69711b613b3104c",
+   "interrupt/clip.mp4": "62f0fd2271a02bd5ec09c971264c58610ae3c39428942a2ae0b598c83104aa4a",
+   "interrupt/events.jsonl": "e2b18701c3c4568c550d88a651f02f7f8940e9084ff377b33e1cb923cab3a47e",
+   "interrupt/session.json": "c3e3844f6f7e763c9a557e06323c6d26741e95c442dd570d8dddf2a273b73759",
+   "invalid-alpha/events.jsonl": "4e7a992997cd69d5cac01eab97181be3eefdea6ec1171674f2eea2459772a300",
+   "invalid-alpha/session.json": "cd40279384cd6642cff14b78efb8091d27c043199a4d3d455cae5b4b16706fb4",
+   "invalid-anchor/events.jsonl": "4e5da531b012ac628624ddabe6ab62a839ebcf3fd1590a3066a018261a3b87d1",
+   "invalid-anchor/session.json": "412d3e3ec008005b3b48d8582b50dbbe0df1ce4203d54ae09dc59344ccbd870d",
+   "invalid-clock/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-clock/session.json": "8c06db48ff4272797f649bd173b2fa53a30bca8c6259f00a8a1e5c5f8df4bc9f",
+   "invalid-damaged-line/events.jsonl": "da2a14f4b858cdb9001de022afab5f9919c8830ed5b001d7f3430f2301a48dfb",
+   "invalid-damaged-line/session.json": "cd40279384cd6642cff14b78efb8091d27c043199a4d3d455cae5b4b16706fb4",
+   "invalid-duplicate-run/events.jsonl": "b3ae185cf95e5b75a02b091631c46a2eda774ae7d43d129d9c95295373079105",
+   "invalid-duplicate-run/session.json": "cd40279384cd6642cff14b78efb8091d27c043199a4d3d455cae5b4b16706fb4",
+   "invalid-json/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-json/session.json": "f3c3d4b090733c1cc5824cdc1dea231164bf2c89080ba65f8183633f076eb5f7",
+   "invalid-label-manifest/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-label-manifest/session.json": "912139218da2a93db8328dbbc16fbc4c7ad0687d07b665d4171f9f8f155bcb87",
+   "invalid-label-trace/events.jsonl": "d3494304b33ea0b9c8fdb92f6e9285d78352fe77f37ba13a714f8438e5f036ed",
+   "invalid-label-trace/session.json": "cd40279384cd6642cff14b78efb8091d27c043199a4d3d455cae5b4b16706fb4",
+   "invalid-live-step/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-live-step/session.json": "0000803e7afc44011b7353e63ccfe153afd8964c0e58e549d9059619cfdc1544",
+   "invalid-media/clip.mp4": "0a835f30fa1f3ecbe987a8000abf03a846766c3e33de0ebf40f19f43cc2b47fc",
+   "invalid-media/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-media/session.json": "6ce6ffd0ea472688f6275636eec4214850af1b255029408817252b44b07473c0",
+   "invalid-order/events.jsonl": "8a36f7e14b96e8173009c96e0c4bc53747b07c7fc3962c2920ebc1a32c51be85",
+   "invalid-order/session.json": "cd40279384cd6642cff14b78efb8091d27c043199a4d3d455cae5b4b16706fb4",
+   "invalid-path-absolute/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-path-absolute/session.json": "1dc2055223696d532fde38319cfc33aa37b97b32c366e5f26e32f5468eaf59c8",
+   "invalid-path-dir/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-path-dir/session.json": "6099ad976c467d806bc0d9d5d782b46ebf43040240135006d30dcb0e80b19f36",
+   "invalid-path-missing/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-path-missing/session.json": "2e7214b4f0e23a4e5704e111c1cdb1ac8d977b0f7cdfea39bdd6a2b210240b40",
+   "invalid-path-parent/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-path-parent/session.json": "08bda7825cbbb8c8dd75f32532ca0f844d3e40ec2e5ba31c6d7ba84c278959d7",
+   "invalid-path-symlink/events.jsonl": "symlink",
+   "invalid-path-symlink/session.json": "cd40279384cd6642cff14b78efb8091d27c043199a4d3d455cae5b4b16706fb4",
+   "invalid-path-url/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-path-url/session.json": "bff2cf0d0386b62eb1f8945df45c152b9aa65339b5bfa498468b98ee46a29594",
+   "invalid-permission/clip.mp4": "b1440088fcae47ad78d77d2ed566e93e8771c07d3d749ac5d4bca2395528ad94",
+   "invalid-permission/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-permission/session.json": "fde6915ea99752eaf1190ec96b14c77cb1d1e7faede0bfc3b4df408987cb977b",
+   "invalid-schema/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-schema/session.json": "b7e09d1b046ef2edb33926d413ff8fe1efc48c7b9c8453133563169ba65fd3a6",
+   "invalid-step/events.jsonl": "87adf50f432c53d662466fe851332dd347c7e23936c62a42aeb7b8bc1a21608f",
+   "invalid-step/session.json": "bbd3d171029618ac7fd32bc170e1bce7c9f220f2edd8dfd2c31840952fe36bef",
+   "labels/labels.json": "5581c39812a7d7a93a32f21abf31045bfd62016d6a2036f2d8d372ad11456aa8",
+   "no-anchors/clip.mp4": "6b0991b421c19dd866ca3f92b1f46726ee2fd55a906f78b9a4131186ac14dd1f",
+   "no-anchors/events.jsonl": "e1dba085df85a6c5fd34a85bc620f46a6735b4395a2e6794e30c7483f2cdd77b",
+   "no-anchors/session.json": "3125831b3867a99625de240f674a6d1fe8724921faac84641493d3e4df4e227a",
+   "repeat-overlap/clip.mp4": "2384676431b0ed2ba12edddc52f1be536b87a15be25de8b3e88d3fbe9c84c6a6",
+   "repeat-overlap/events.jsonl": "ebfa2b6293a8457b879a2bf21e2890aa64fb6b42ea7bed3d429e8aaf0276b4b3",
+   "repeat-overlap/session.json": "4ca1c752b65a117c14478d86d4883a871708799a2df15832bbce6a51d02fbda2",
+   "vfr-offset/clip.mp4": "a507f5c1e728a79a18e8d6e905640dbc2da12746ef7ba5060f0f5e6d71387278",
+   "vfr-offset/events.jsonl": "fcd123a854ff0330607c5dfc718d620404964b8808336c0e03b5d58846cecd6d",
+   "vfr-offset/session.json": "907663afa3240813a7a8633a9fa4bb6d31c7e0cb05e4ca31c754e72a77744efd"
+  }
+ },
+ "milestone": "RM-01",
+ "pinned": {
+  "sha256": "bdd0b3f8a25451f1bfb620a7ebc3de22f7b5a6b73b8044e08b7d6a69cd0f52bf",
+  "version": "retina 0.8.2"
+ },
+ "schema": "retina-motion-baseline/0.1"
+}

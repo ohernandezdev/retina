@@ -202,6 +202,39 @@ Examples:
   retina inspect video.mp4 --window 12.2..12.6 --crop 800,400,320,160 --out zoom --json
   retina inspect video.mp4 --frames 732..756 --stats-only --json";
 
+const MOTION_HELP: &str = "Retina Motion sessions (format motion/0.1), a development preview of milestone RM-01 of
+docs/retina-motion.md. Not part of a release: the format and the output may change.
+
+The format: docs/motion-session.md.";
+
+const MOTION_VALIDATE_HELP: &str = "Reads a session: session.json (or its directory), the media it names and its optional
+events.jsonl, or a video on its own. Reports, without changing any file:
+  media      the presentation timestamps as stored: time base, first and last times,
+             frame spacing (constant or variable); --timeline lists every frame
+  clock      simulation (fixed step) or a live clock, and where that was said
+  trace      rows, engine frames, marked and unmarked gaps, whether it is complete
+  animations runs per (id, run): completed, interrupted, ended, incomplete, start_unseen;
+             declared, observed and never triggered (unknown without a catalog and a
+             complete trace)
+  inputs     press, release (up, tap or cancel) and consumption, each with its frame
+  objects    per object: samples, and what a frame without a sample means (inactive only
+             when the manifest declares inactive_policy omitted and the trace is complete)
+  alignment  not performed: what the anchors would allow
+  claims     what this capture cannot establish (performance from a fixed step, causality)
+Engine frame ids (f) are never video positions (pos). Missing values stay null.
+
+File references in the manifest are relative paths inside the session directory: absolute
+paths, `..`, URLs and symbolic links leading out are refused. Nothing is downloaded or run.
+--media pairs a video with a manifest that names none, without editing the manifest.
+
+Exit status: 0 valid (warnings allowed), 3 invalid (see errors), 1 the input could not be
+read, 2 bad arguments. With --json a failure is printed as {\"error\": ...}.
+
+Examples:
+  retina motion validate capture/session.json --json
+  retina motion validate capture/ --media capture/recording.mp4 --json
+  retina motion validate recording.mp4 --timeline --json";
+
 #[derive(Parser)]
 #[command(name = "retina", version, about = ABOUT, long_about = LONG_ABOUT)]
 struct Cli {
@@ -530,15 +563,41 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Generate the video fixture used by the cross-platform smoke tests.
+    /// Retina Motion sessions (development preview, not released): validate a motion/0.1 session.
+    #[command(after_help = MOTION_HELP)]
+    Motion {
+        #[command(subcommand)]
+        cmd: MotionCmd,
+    },
+    /// Generate the video fixture used by the cross-platform smoke tests, or the synthetic
+    /// Retina Motion set (motion-rm01).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum MotionCmd {
+    /// Read a session (or a bare video) and report its timing, declarations, trace coverage and errors.
+    #[command(after_help = MOTION_VALIDATE_HELP)]
+    Validate {
+        /// session.json, the directory that holds it, or a video on its own.
+        input: PathBuf,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// List every frame's timestamps (pos, sample, pts, pts_s, cts, dur, key).
+        #[arg(long)]
+        timeline: bool,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -600,6 +659,14 @@ fn main() {
     // With --json a caller parses stdout, so a failure is reported there as JSON too.
     let json = std::env::args().any(|a| a == "--json");
     if let Err(e) = run(parse(json)) {
+        // A command line mistake found after parsing (exit status 2, as clap's own).
+        if let Some(u) = e.downcast_ref::<retina::motion::validate::UsageError>() {
+            if json {
+                println!("{}", serde_json::json!({"error": u.0, "usage": true}));
+            }
+            eprintln!("error: {u}");
+            std::process::exit(2);
+        }
         if json {
             let mut v = serde_json::json!({"error": format!("{e:#}")});
             // A file this build cannot read natively: say what was found, so that an agent can
@@ -812,7 +879,23 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Gen { scenario, seed, out } => {
-            gen::generate(&scenario, seed, &out)?;
+            if scenario == retina::motion::fixtures::SCENARIO {
+                anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
+                retina::motion::fixtures::write_set(&out)?;
+            } else {
+                gen::generate(&scenario, seed, &out)?;
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Validate { input, media, timeline, json } } => {
+            let (r, valid) = retina::motion::validate::validate(&retina::motion::validate::Opts { input, media, timeline })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::validate::text(&r))
+            }
+            if !valid {
+                std::process::exit(3);
+            }
         }
     }
     Ok(())

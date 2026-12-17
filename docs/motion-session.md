@@ -1,0 +1,211 @@
+# Motion sessions (`motion/0.1`)
+
+**Development preview of [RM-01](retina-motion.md#rm-01--define-a-session-and-a-baseline). No release includes it; the format and the report may change.**
+
+A motion session describes one captured interaction: the recording, the clock it was made with, and an optional trace of what the engine did. `retina motion validate` reads a session and reports what it establishes and what stays unknown. It changes no file, downloads nothing, runs nothing and does not call FFmpeg.
+
+The reader keeps three things apart:
+
+1. **Media timing.** The presentation timestamps the container stores, in its own time base. Variable spacing and a nonzero first timestamp stay as they are.
+2. **Declarations.** What the manifest says about the clock, coordinates, regions, telemetry and capture.
+3. **The trace.** What the engine recorded, row by row.
+
+It aligns nothing and detects nothing. Placing engine time on the media timeline is [RM-02](retina-motion.md#rm-02--measure-timing-and-recording-quality). Motion measurement and defect detection come later.
+
+## Files
+
+```text
+capture/
+  session.json     the manifest (required for a session)
+  events.jsonl     the trace (optional)
+  clip.mp4         the media (optional; or frames/000000.png ...)
+```
+
+A video on its own is also valid input. Its clock, events and cause stay unknown.
+
+```sh
+retina motion validate capture/session.json --json
+retina motion validate capture/ --json
+retina motion validate recording.mp4 --json
+retina motion validate capture/ --media capture/recording.mp4 --json
+retina motion validate capture/ --timeline --json
+```
+
+### Pairing a video without editing the session
+
+If a manifest has no `media` field, `--media PATH` pairs a video with it for one run. The report records `media.origin: "cli"`. The manifest, the trace and the video stay unchanged. `--media` is refused (exit status 2) when the manifest already names media or the input is a video.
+
+## The manifest
+
+```json
+{
+  "schema": "motion/0.1",
+  "mode": "fixed_offscreen",
+  "media": "clip.mp4",
+  "events": "events.jsonl",
+  "clock": {"kind": "simulation", "description": "engine delta time, one frame per step"},
+  "step_num": 1,
+  "step_den": 30,
+  "frames": 30,
+  "viewport": {"width": 64, "height": 48},
+  "logical_viewport": {"width": 32, "height": 24},
+  "coordinates": {"origin": "top_left", "units": "logical_px", "pivot": "top_left", "angle": "degrees_cw", "y": "down"},
+  "sample_phase": "after_animation_before_render",
+  "sample": "one row per object per frame, after the animation step",
+  "animations": ["card.open", "card.close", "toast.show"],
+  "inactive_policy": "omitted",
+  "seed": 1,
+  "regions": [{"id": "card", "bbox_px": [8, 16, 48, 32], "target": "card"}],
+  "telemetry": [{"channel": "frame_cpu_ms", "unit": "ms", "source": "engine"}],
+  "capture": {"source": "offscreen_render", "scope": "target_only", "permission": "not_required"}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | Required. `motion/0.1`. |
+| `mode` | Required. `fixed_offscreen` checks authored motion rendered at a fixed step. `realtime_device` records live playback with a live clock. `imported` describes a recording or export whose timing does not come from an engine step. |
+| `clock` | `simulation`, `monotonic`, `wall` or `unknown`, or `{"kind": ..., "description": ...}`. Free text alone is a description. Under `fixed_offscreen`, that implies `simulation`, and the report says the kind came from the mode (`kind_source: "mode"`). Otherwise the kind is unknown. `fixed_offscreen` with a live clock is an error, and so is a live mode with `simulation`. |
+| `step_num`, `step_den` | Required by `fixed_offscreen`. Seconds per engine frame = `step_num / step_den`. Engine frame `f` (zero based) is at `f × step` seconds of engine time. A live mode with a step is an error: record elapsed `t` instead. |
+| `frames` | The number of engine frames rendered. The trace is complete only when this is declared and every frame from 0 to `frames - 1` has rows or a marked gap. |
+| `media` | A relative path inside the session directory. It can name an MP4, MOV, WebM or MKV video, or an image sequence such as `frames/%06d.png`. A sequence keeps its own file numbers. A missing number is a dropped output and stays a gap. The sequence takes its times from the fixed step, if one is given. |
+| `events` | A relative path to the trace. |
+| `viewport`, `logical_viewport` | The rendered size in pixels and the size of the coordinate space used by the trace. |
+| `coordinates` | Either a description or `{origin, units, pivot, angle, y, space, description}`. Use `top_left`, `bottom_left` or `center` for `origin`. Use `px`, `logical_px` or `normalized` for `units`. Use `degrees_cw`, `degrees_ccw`, `radians_cw` or `radians_ccw` for `angle`. Use `down` or `up` for `y`. |
+| `sample_phase`, `sample` | When in the frame the engine sampled its objects, as a keyword and as a description. |
+| `animations` | The catalog of animations the build can play. Without it, coverage is unknown. |
+| `inactive_policy` | Describes what a frame without an object's sample means. `omitted`: inactive objects are left out. Silence means inactive only when the trace is complete. `sampled`: every object is sampled every frame, so silence is a missing sample. `unknown` is the default. A description in `sample` is not a declaration. |
+| `anchors` | `[{engine_s, engine_f?, media_pts_s, uncertainty_s, reference}]` are moments matched between the engine and the media, each with an error bound. An anchor without `uncertainty_s` is an error. One anchor can only inform an offset. Drift needs more. |
+| `regions` | `[{id, bbox_px \| bbox, target?, frames?, description?}]` lists named areas. `bbox_px` uses media pixels. `bbox` uses the manifest's coordinates. Each box is `[x, y, width, height]`. `frames` is `[first, end)` in engine frames. |
+| `telemetry` | `[{channel, unit, source}]` declares channels. Use `engine`, `os`, `browser`, `recorder` or `device` for `source`. A trace row on an undeclared channel is an error. |
+| `capture` | `{source, scope, permission, instrumentation, target?, recorder?}`. Anything left out is `unknown`. A session with media and `permission: "denied"` is an error. |
+| `mapping`, `seed`, `build`, `description`, `notes` | Kept as given. `mapping` is not applied: engine frames are never mapped to video positions in this version. |
+
+Unknown fields are warnings, for compatibility with later versions. Evaluation labels are errors in a manifest or trace: `label`, `labels`, `expected`, `expectation`, `expectations`, `expected_defects`, `ground_truth`, `fault`, `faults`, `injected`, `injected_faults` and `defect`. Keep labels in their own file. The validator does not read files that the session does not reference.
+
+### File references
+
+`media` and `events` must be relative paths inside the session directory. The following are refused:
+
+- absolute paths and `~`;
+- `..`;
+- anything with a colon, such as URLs, `file:` and drive letters;
+- backslashes and control characters;
+- paths longer than 1024 bytes;
+- symbolic links whose real path leaves the session directory;
+- directories, FIFOs and devices.
+
+Nothing is downloaded or executed. The manifest may be at most 1 MiB. The trace may be at most 512 MiB, with 1 MiB per line and 20 million rows.
+
+## The trace (`events.jsonl`)
+
+The trace has one JSON object per line, in engine order. Frame ids `f` and times `t` never go back. A frame may have several rows, and rows keep their file order within a frame. `f` is the engine's frame id and is never a video position. `fixed_offscreen` rows need `f`. Live rows need `f` or `t` in engine seconds.
+
+```jsonl
+{"f":2,"t":0.066666667,"ev":"down","x":16,"y":20,"target":"button.open"}
+{"f":3,"t":0.1,"ev":"tap","x":16,"y":20}
+{"f":3,"t":0.1,"ev":"consume","target":"card"}
+{"f":4,"t":0.133333333,"ev":"anim_start","id":"card.open","run":1,"target":"card","dur":0.3,"ease":"linear"}
+{"f":4,"t":0.133333333,"ev":"obj","obj":"card","x":4,"y":24,"sx":1,"sy":1,"rot":0,"a":1,"vis":true,"bbox_px":[8,48,48,30]}
+{"f":10,"t":0.333333333,"ev":"telemetry","channel":"frame_cpu_ms","value":null}
+{"f":10,"t":0.333333333,"ev":"anim_end","id":"card.open","run":1,"interrupted":true}
+{"f":10,"t":0.333333333,"ev":"anim_start","id":"card.close","run":2,"dur":0.2}
+{"ev":"gap","f":11,"frames":2,"reason":"trace writer paused"}
+```
+
+| `ev` | Fields |
+| --- | --- |
+| `obj`, `sample`, or absent with `obj` | An object sample. `obj` is the object's stable id. `x`, `y` are local coordinates, `sx`, `sy` scale factors, `rot` the angle and `a` alpha in [0, 1]. `vis` is a boolean visibility flag. `bbox_px` is the box in media pixels. A field left out or `null` is unknown, never zero. A visibility flag alone cannot establish what is visible after compositing. |
+| `down`, `up`, `tap`, `cancel` | `down` is a press. `up`, `tap` and `cancel` release it on the same `pointer` (an integer or string, default 0). A `tap` written alone is a release whose press time is unknown. Optional fields are `x`, `y` or `bbox_px`, and a stable `target`. |
+| `consume` | The application consumed the last input on that pointer. `target` is the consumer. Consumption is reported on its own frame, separate from press and release. |
+| `anim_start`, `anim_end` | `id` is the animation's name. `run` is an integer or string, one per instance. Use a distinct run for repeated or overlapping instances. `dur` is the declared duration in seconds. Optional fields are `ease` and a stable `target` (or `obj`). `interrupted` is read on `anim_end` and ignored, with a warning, on `anim_start`. |
+| `gap` | `f` and `frames` mark engine frames the trace did not record. A gap must be written before those frames. |
+| `telemetry` | `channel` must be declared in the manifest. `value` is a number, or `null` when the measurement is missing. |
+| `marker` | `name` labels a synchronisation point. |
+
+Each run has one status:
+
+| Status | Meaning |
+| --- | --- |
+| `completed` | The run ended with `interrupted: false`. |
+| `interrupted` | The run ended with `interrupted: true`, an intentional interruption. |
+| `ended` | The end row did not say whether the run was interrupted. |
+| `incomplete` | The trace has no end for the run, so its outcome is unknown. |
+| `start_unseen` | The trace has an end without its start. |
+
+An interruption can end one run and start the next in the same frame. The end row may come first.
+
+Animation coverage:
+
+- `declared`: the catalog;
+- `observed`: animations with a start or end row;
+- `not_observed`: declared but not observed;
+- `never_triggered`: listed only when the catalog is present and the trace is complete; otherwise it is `null`, with `coverage: "unknown"` and the reason;
+- `undeclared`: observed but not in the catalog.
+
+## The report
+
+`--json` prints one object. Its main parts are:
+
+| Key | What it holds |
+| --- | --- |
+| `valid` | Whether the session passed validation. Errors make it false. Warnings do not. |
+| `mode`, `clock`, `declared` | The manifest as understood. `declared` echoes the manifest with defaults made explicit. |
+| `media` | `kind`, `container`, `codec`, `width`, `height`, `time_base` such as `1/90000`, `first_pts`, `first_pts_s`, `first_cts`, `last_pts_s`, `end_s`, `edit_list` and `intervals`. `intervals` includes `constant`, `min_s`, `max_s` and the most common spacings in ticks. `origin` is `manifest`, `cli` or `input`. `--timeline` adds `pos`, `sample`, `pts`, `pts_s`, `cts`, `dur` and `key` for every frame. `pos` is the index in presentation order, the numbering used by `retina inspect --frame`. `pts` is the presentation time in ticks, which `retina probe` prints for the packet. `cts` is the stored composition time before any edit list. Matroska times are read as 1/90000 ticks. |
+| `trace` | Rows, rows per `ev`, engine frames (`first`, `last`, `with_rows`, `max_rows_per_frame`, `declared`), marked and unmarked gaps, `complete` and `incomplete_because`. The report lists the first 1000 gaps of each kind. `unmarked_gap_count` is `null` when more than 100000 were found. |
+| `animations` | Catalog, coverage, status counts and every run with its start and end (`f`, `t`, `line`). |
+| `inputs` | One entry per gesture: `press`, `release`, `release_kind`, `consumed`, `consumer`, `target`, `position` and `status`. |
+| `objects` | One entry per object: samples, frames with samples, silent frames and what they mean (`inactive`, `missing_sample` or `unknown`), plus fields that were missing. |
+| `telemetry` | One entry per declared channel: values and missing measurements. |
+| `alignment` | `not_performed`, with what the anchors would allow. |
+| `checks` | Declared engine frames compared with media frames, and the viewport compared with the media size. These compare counts only. |
+| `claims` | What this capture cannot establish. A fixed step cannot show interactive performance. Causality is not established. Event coverage is reported when it can be known. |
+| `errors`, `warnings` | Up to 200 each, as `{code, message, file?, line?, field?}`. `issue_counts` counts every issue. |
+
+The text output, without `--json`, is a short summary of the same.
+
+### Exit status
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The session is valid. Warnings are allowed. |
+| 3 | The session is invalid. See `errors`. |
+| 1 | The input could not be read, for example because the path does not exist. |
+| 2 | The arguments are wrong, including `--media` with a manifest that already names media. With `--json`, stdout holds `{"error": ..., "usage": true}`. |
+
+### Error codes
+
+| Area | Codes |
+| --- | --- |
+| Manifest | `manifest_malformed`, `manifest_not_object`, `manifest_too_large`, `schema_missing`, `schema_unsupported`, `mode_missing`, `mode_invalid`, `clock_invalid`, `clock_mode_conflict`, `step_missing`, `step_invalid`, `step_with_live_clock`, `frames_invalid`, `viewport_invalid`, `coordinates_invalid`, `field_invalid`, `catalog_invalid`, `catalog_duplicate`, `inactive_policy_invalid`, `anchor_invalid`, `anchor_uncertainty_missing`, `region_invalid`, `region_duplicate`, `telemetry_invalid`, `capture_invalid`, `capture_permission_denied`, `label_in_runtime_input` |
+| References | `path_invalid`, `path_empty`, `path_too_long`, `path_control_character`, `path_scheme`, `path_backslash`, `path_absolute`, `path_parent`, `path_pattern`, `path_missing`, `path_unreadable`, `path_escapes`, `path_not_file`, `path_not_directory` |
+| Media | `media_unreadable`, `media_empty` |
+| Trace | `trace_unreadable`, `trace_too_large`, `line_too_long`, `line_not_utf8`, `row_malformed`, `row_not_object`, `frame_invalid`, `time_invalid`, `event_invalid`, `stamp_missing`, `order_invalid`, `sample_invalid`, `input_invalid`, `anim_invalid`, `run_duplicate_start`, `gap_invalid`, `telemetry_undeclared` |
+
+| Warning code | When |
+| --- | --- |
+| `unknown_field` | A field is not part of `motion/0.1` and is ignored. |
+| `clock_kind_implied`, `clock_kind_unknown` | The clock kind came from the mode, or it is unknown. |
+| `mapping_not_applied` | `mapping` is kept as a description. |
+| `media_absent` | The session names no media. |
+| `sequence_numbers_missing`, `sequence_without_time_base` | An image sequence skips numbers or has no fixed step. |
+| `frame_count_differs` | The declared engine frames and media frames differ. |
+| `region_outside_media`, `anchor_outside_media` | A box or anchor lies outside the media. |
+| `anchors_absent` | A live session with media and a trace has no anchors. |
+| `time_off_step` | `t` is not `f × step` under a simulation clock. The frame id is used. |
+| `event_unknown` | An `ev` is not part of `motion/0.1`. It is counted and ignored. |
+| `run_missing`, `run_id_reused`, `run_incomplete`, `end_without_start` | A run is missing, reused, incomplete or ended without a start. |
+| `interrupted_on_start_ignored`, `interrupted_unknown` | `interrupted` appears on a start row, or is missing from an end row. |
+| `press_unreleased`, `release_without_press`, `consume_without_input` | An input event has no matching press, release or input. |
+| `rows_inside_gap` | Rows appear inside a marked gap. |
+
+## What a session cannot establish
+
+- A `fixed_offscreen` capture shows authored motion. It cannot show runtime stalls, frame pacing or device performance. The engine's fixed step is a declaration, not a measurement of when frames were presented.
+- Validation attributes no visible change to an input, the application or the recorder.
+- Engine frame ids and video positions are reported side by side but never mapped. Equal counts are only a count. Alignment with anchors and their uncertainty is RM-02.
+- Silence in the trace means inactivity only when `inactive_policy` is `omitted` and the trace is complete.
+- `never_triggered` requires a catalog and a complete trace. Otherwise, coverage is unknown.
+- A bare video has unknown clock, events, coverage and cause.
+
+The RM-01 baseline, with synthetic sessions, labels and observations from Retina 0.8.2, is in [bench/motion/rm01](../bench/motion/rm01/README.md).

@@ -2,7 +2,8 @@
 //!
 //! `fast` finds changes and `novelty` detects appearances. `digest` and `product` prepare
 //! the agent's views. `cpu` estimates motion for `analyze --motion`; `events` and `compiler`
-//! turn the backend's measurements into a selection. `gen` supplies test fixtures.
+//! turn the backend's measurements into a selection. `gen` supplies test fixtures. `motion`
+//! reads Retina Motion sessions (motion/0.1, development preview).
 
 pub mod backend;
 pub mod compiler;
@@ -15,6 +16,7 @@ pub mod fast;
 pub mod ff;
 pub mod gen;
 pub mod media;
+pub mod motion;
 pub mod novelty;
 pub mod product;
 pub mod profile;

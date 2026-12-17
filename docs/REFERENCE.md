@@ -282,6 +282,18 @@ status 3 on FAIL, so `retina qa wildlife2.webm && publish` works in a script. `-
 missing track a failure; `--no-audio` skips the audio checks. `qa` is a render check: a local
 2-frame glitch is `analyze`'s job.
 
+## `retina motion validate <session.json | dir | video>`
+
+Development preview of Retina Motion RM-01. No release includes it. The command reads a `motion/0.1` session or a video alone and reports the following without changing any file:
+
+- the media's stored presentation timestamps and time base;
+- the declared clock;
+- trace coverage;
+- animation runs and inputs;
+- what stays unknown.
+
+Exit status is 3 when the session is invalid. `--media` pairs a video with a manifest that names none. The format, report and error codes are in [motion-session.md](motion-session.md).
+
 ## Editing: `trim`, `concat`, `mux`, `convert`, `burn`
 
 | Command | What it does |
