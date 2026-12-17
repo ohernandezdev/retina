@@ -118,6 +118,50 @@ The expectation of a derived row:
 
 An estimate is correct when its displacement and direction are within the tolerances below and, when the report gives a scale and the truth has one, its scale is too. A scale the report leaves unknown (`null`) neither passes nor fails an estimate. It is counted as `scale.unknown`, and the scale coverage (scale correct over `measurable`) leaves it out. Displacement, scale and visibility are reported apart: errors, failures and coverage. Confidence is reported apart for correct estimates, for inaccurate ones and for estimates made where abstention was required (`measured_when_abstain`, formerly `false_confidence`).
 
+
+## Expanded set (seed 3) and the protocol for the review fixes
+
+Seed 3 was frozen in its own commit before any fix for the review of `73cc059` was evaluated. Its textures are band-limited sums of 24 cosines:
+
+- narrow band: wavelengths of 10 to 24 px;
+- broadband: wavelengths of 4 to 60 px.
+
+The layouts are new. It is not derived from seeds 1 or 2, and seed 2 is not used to tune anything. Speeds are in pixels per pair at 30 fps.
+
+| Case | What happens |
+| --- | --- |
+| `x-reg{16,32,48}-v{6,9,12}` | A square object of 16, 32 or 48 px moves 6, 9 or 12 px per pair at 15 degrees over a still narrow-band background (320x180, 11 pairs). |
+| `x-reg32-v{6,9,12}-broad` | The same at 32 px with broadband textures. |
+| `x-pan{16,24,32}`, `-broad` | The camera pans 16, 24 or 32 px per pair (and a quarter of that vertically) with a 32 px world card. |
+| `x-hd@{1920,1280,960,900,640}` | One 1920x1080 scene, a smooth pan of 7.2 px per pair and a 48 px world object, measured with `--max-side` 1920, 1280, 960, 900 and 640. |
+| `x-portrait-reg32-v9` | A 32 px object at 9 px per pair in a 180x320 picture. |
+| `x-scroll-fast` | A portrait scroll of 24 px per pair under a fixed header. |
+| `x-vfr-gap` | A pan of 120 px/s with 33 ms intervals and one of 233 ms (28 px). |
+| `x-still`, `x-flicker-h264`, `x-fade` | Still pictures: narrow band; H.264 with a per-frame brightness flicker of up to ±15 and noise; a fade to half. |
+| `x-textureless-edges` | Flat colours with edges only and a flat card moving. |
+| `x-rotate2`, `x-rotate8` | A 40 px card turning 2 or 8 degrees per pair about its centre. |
+| `x-mixed-box` | A box that holds a 24 px card moving 3 px per pair and as much still background. |
+| `x-panel-rest` | A panel covering 55 % of the width eases to rest over a still background; a still 24 px button. |
+| `x-zoom-tiny`, `x-zoom-tiny-ref` | A 2 % per frame zoom about (300, 20) with a 12x12 world card; the second adds a 14x14 world reference. |
+| `x-small-zoom` | A genuine small zoom, 0.3 % per pair about the centre, with a 40 px world card. |
+| `x-local-scale` | A 40 px button growing 3 % per pair on a still background. |
+| `x-unstable-ref` | A target moving 4 px per pair and a reference whose appearance changes every frame. |
+
+Label-side expectations add two rules to those above:
+
+- A region whose object turns 3 degrees or more per pair is `abstain`; from 0.5 degrees it is `either`.
+- A region whose box is less than 75 % covered by its object at the first frame is `abstain` (the box mixes motions).
+
+Rotating truth transforms are exported as a 2x2 matrix `a` with `t`.
+
+Protocol:
+
+1. Run `scripts/motion_rm03_eval.py --seed 3` on the code under review, before any fix, and keep its results as the "before" evidence.
+2. Develop the fixes. The independent review's own scenes (read only) are counterexamples to check against.
+3. Run seeds 3 and 1 on the final code, both trackers in matched serial order. Choose the default with the rule below, applied to seed 3, the expanded set. Seed 1 is reported for continuity.
+4. Run seed 2 once, at the end, to reproduce and report. Nothing is tuned on it.
+5. Report the observed reach apart from the theoretical search bound. The observed reach is, per tracker, the largest speed of the region and pan grids at which every pair of the case is measured within tolerance. The search bound is the `reach_working_px` the command reports.
+
 ## Choosing the default tracker
 
 Both trackers get the same points, windows, validity checks and fits. The rule, fixed before the evaluation:

@@ -49,6 +49,9 @@ pub struct Tex {
     /// When positive: a Gaussian spot of this standard deviation (texture units) instead of
     /// noise, for the renderer's own checks.
     pub spot: f64,
+    /// When `band[1] > 0`: a sum of 24 cosines with frequencies spread over `band` (cycles per
+    /// texture unit), random orientations and phases, instead of value noise (expanded set).
+    pub band: [f64; 2],
 }
 
 fn hash(seed: u64, x: i64, y: i64) -> f64 {
@@ -83,6 +86,19 @@ impl Tex {
         if self.spot > 0.0 {
             return self.base + self.amp * (-(u * u + v * v) / (2.0 * self.spot * self.spot)).exp();
         }
+        if self.band[1] > 0.0 {
+            const N: i64 = 24;
+            let mut s = 0.0;
+            for i in 0..N {
+                let (r0, r1, r2) = ((hash(self.seed, i, 1) + 1.0) / 2.0, (hash(self.seed, i, 2) + 1.0) / 2.0, (hash(self.seed, i, 3) + 1.0) / 2.0);
+                let f = self.band[0] * (self.band[1] / self.band[0]).powf(r0);
+                let th = std::f64::consts::TAU * r1;
+                s += (std::f64::consts::TAU * f * (u * th.cos() + v * th.sin()) + std::f64::consts::TAU * r2).cos();
+            }
+            // Unit variance, about +-2.5 at most; stretched to fill the amplitude.
+            let s = s * (2.0 / N as f64).sqrt();
+            return self.base + self.amp * (s / 2.2).clamp(-1.0, 1.0);
+        }
         let mut s = 0.0;
         for (o, w) in [(0u64, 0.45), (1, 0.33), (2, 0.22)] {
             let c = self.cell * (1u64 << o) as f64;
@@ -94,11 +110,20 @@ impl Tex {
 }
 
 fn tex(seed: u64, cell: f64) -> Tex {
-    Tex { seed, base: 128.0, amp: 90.0, cell, spot: 0.0 }
+    Tex { seed, base: 128.0, amp: 90.0, cell, spot: 0.0, band: [0.0, 0.0] }
 }
 
+/// A band-limited texture: wavelengths from 1/hi to 1/lo texture units.
+fn band(seed: u64, lo: f64, hi: f64) -> Tex {
+    Tex { seed, base: 128.0, amp: 90.0, cell: 1.0, spot: 0.0, band: [lo, hi] }
+}
+
+/// Wavelengths of 10 to 24 px (narrow band), and of 4 to 60 px (broadband).
+const NARROW: [f64; 2] = [1.0 / 24.0, 1.0 / 10.0];
+const BROAD: [f64; 2] = [1.0 / 60.0, 1.0 / 4.0];
+
 fn flat(v: f64) -> Tex {
-    Tex { seed: 0, base: v, amp: 0.0, cell: 1.0, spot: 0.0 }
+    Tex { seed: 0, base: v, amp: 0.0, cell: 1.0, spot: 0.0, band: [0.0, 0.0] }
 }
 
 pub enum Bg {
@@ -132,6 +157,8 @@ pub struct Sprite {
     pub flicker: bool,
     /// 0: before a cut, 1: after it, 2: in both.
     pub scene: u8,
+    /// Rotation about the centre at time t, radians, clockwise on screen (expanded set).
+    pub rot: F1,
 }
 
 pub struct Cam {
@@ -172,6 +199,10 @@ pub struct Case {
     pub large: bool,
     /// Scene time per presentation second (1 for the development set).
     pub warp: f64,
+    /// Region boxes given explicitly instead of the sprite's box (media pixels at frame 0).
+    pub boxes: Vec<(&'static str, [f64; 4])>,
+    /// Index entries for this one scene, each with extra command-line options (`--max-side`).
+    pub variants: Vec<(&'static str, Vec<&'static str>)>,
 }
 
 const FPS: f64 = 30.0;
@@ -212,7 +243,7 @@ fn no_light() -> Box<dyn Fn(f64) -> (f64, f64) + Sync> {
 }
 
 fn sprite(id: &'static str, attach: Attach, tex: Tex, half: [f64; 2], pos: F2, z: i32) -> Sprite {
-    Sprite { id, attach, tex, half, pos, scale: constant(1.0), z, flicker: false, scene: 2 }
+    Sprite { id, attach, tex, half, pos, scale: constant(1.0), z, flicker: false, scene: 2, rot: constant(0.0) }
 }
 
 fn base_case(name: &'static str, w: usize, h: usize, n: usize, cam: Cam) -> Case {
@@ -232,6 +263,8 @@ fn base_case(name: &'static str, w: usize, h: usize, n: usize, cam: Cam) -> Case
         regions: vec![],
         large: false,
         warp: 1.0,
+        boxes: vec![],
+        variants: vec![],
     }
 }
 
@@ -320,6 +353,7 @@ pub fn cases() -> Vec<Case> {
         z: 4,
         flicker: false,
         scene: 2,
+        rot: constant(0.0),
     });
     c.regions = vec![("r1", "a", "target"), ("r2", "b", "reference")];
     v.push(c);
@@ -353,6 +387,7 @@ pub fn cases() -> Vec<Case> {
         z: 4,
         flicker: false,
         scene: 2,
+        rot: constant(0.0),
     });
     c.regions = vec![("r1", "card", "target")];
     v.push(c);
@@ -395,6 +430,7 @@ pub fn cases() -> Vec<Case> {
                 z: 3,
                 flicker: false,
                 scene: 2,
+                rot: constant(0.0),
             });
         }
         let mut b = sprite("button", Attach::Screen, tex(47, 2.0), [12.0, 12.0], fixed([60.0, 120.0]), 2);
@@ -483,6 +519,192 @@ pub fn cases() -> Vec<Case> {
     v
 }
 
+/// The expanded set (seed 3), frozen before the review fixes were evaluated: other textures
+/// (band-limited cosine sums, narrow band and broadband) and layouts, fast UI speeds, small
+/// objects, fast pans, one 1080p scene measured at five working sizes, and negative controls.
+/// Speeds are in pixels per pair at 30 fps.
+pub fn expanded() -> Vec<Case> {
+    let mut v = vec![];
+    let (lw, lh) = (320usize, 180usize);
+    let per_s = |px_per_pair: f64| px_per_pair * FPS;
+    let dir15 = [15f64.to_radians().cos(), 15f64.to_radians().sin()];
+    // Objects of 16, 32 and 48 px moving 6, 9 and 12 px per pair over a still background.
+    let mut i = 0u64;
+    for (texname, b) in [("", NARROW), ("-broad", BROAD)] {
+        for size in [16.0, 32.0, 48.0] {
+            if !texname.is_empty() && size != 32.0 {
+                continue;
+            }
+            for speed in [6.0, 9.0, 12.0] {
+                i += 1;
+                let name: &'static str = Box::leak(format!("x-reg{}-v{}{texname}", size as u32, speed as u32).into_boxed_str());
+                let mut c = base_case(name, lw, lh, 12, still_cam(lw, lh));
+                c.bg = Bg::Tex(band(300 + i, b[0], b[1]));
+                let start = [24.0 + size / 2.0, 40.0 + size / 2.0];
+                c.sprites.push(sprite(
+                    "obj",
+                    Attach::Screen,
+                    band(400 + i, b[0], b[1]),
+                    [size / 2.0, size / 2.0],
+                    moving(start, [per_s(speed) * dir15[0], per_s(speed) * dir15[1]]),
+                    1,
+                ));
+                c.regions = vec![("r1", "obj", "target")];
+                v.push(c);
+            }
+        }
+    }
+    // Pans of 16, 24 and 32 px per pair with a world card.
+    for (texname, b) in [("", NARROW), ("-broad", BROAD)] {
+        for speed in [16.0, 24.0, 32.0] {
+            i += 1;
+            let name: &'static str = Box::leak(format!("x-pan{}{texname}", speed as u32).into_boxed_str());
+            let mut c = base_case(name, lw, lh, 8, pan_cam(lw, lh, [per_s(speed), per_s(speed) * 0.25]));
+            c.bg = Bg::Tex(band(300 + i, b[0], b[1]));
+            c.sprites.push(sprite("card", Attach::World, band(400 + i, b[0], b[1]), [16.0, 16.0], fixed([110.0, 0.0]), 1));
+            c.regions = vec![("r1", "card", "target")];
+            v.push(c);
+        }
+    }
+    // One 1080p scene (a smooth pan of 7.2 px per pair and a 48 px object moving across it),
+    // measured at five working sizes.
+    let mut c = base_case("x-hd", 1920, 1080, 12, pan_cam(1920, 1080, [per_s(7.2), 0.0]));
+    c.bg = Bg::Tex(band(351, 1.0 / 72.0, 1.0 / 30.0));
+    c.sprites.push(sprite("obj", Attach::World, band(451, NARROW[0], NARROW[1]), [24.0, 24.0], moving([-300.0, -120.0], [0.0, per_s(7.2)]), 1));
+    c.regions = vec![("r1", "obj", "target")];
+    c.variants = ["1920", "1280", "960", "900", "640"].iter().map(|m| (*m, vec!["--max-side", *m])).collect();
+    c.large = true;
+    v.push(c);
+    // A portrait object at 9 px per pair, mostly downwards; a fast portrait scroll under a header.
+    let (pw, ph) = (180usize, 320usize);
+    let mut c = base_case("x-portrait-reg32-v9", pw, ph, 12, still_cam(pw, ph));
+    c.bg = Bg::Tex(band(352, NARROW[0], NARROW[1]));
+    let d75 = [75f64.to_radians().cos(), 75f64.to_radians().sin()];
+    c.sprites.push(sprite(
+        "obj",
+        Attach::Screen,
+        band(452, NARROW[0], NARROW[1]),
+        [16.0, 16.0],
+        moving([50.0, 40.0], [per_s(9.0) * d75[0], per_s(9.0) * d75[1]]),
+        1,
+    ));
+    c.regions = vec![("r1", "obj", "target")];
+    v.push(c);
+    let mut c = base_case("x-scroll-fast", pw, ph, 10, pan_cam(pw, ph, [0.0, per_s(24.0)]));
+    c.bg = Bg::Tex(band(353, BROAD[0], BROAD[1]));
+    c.sprites.push(sprite("header", Attach::Screen, band(453, NARROW[0], NARROW[1]), [90.0, 14.0], fixed([90.0, 14.0]), 5));
+    c.sprites.push(sprite("card", Attach::World, band(454, NARROW[0], NARROW[1]), [50.0, 20.0], fixed([0.0, 60.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    // A variable interval: a 120 px/s pan with 33 ms intervals and one of 233 ms (28 px).
+    let mut c = base_case("x-vfr-gap", lw, lh, 14, pan_cam(lw, lh, [120.0, 0.0]));
+    c.bg = Bg::Tex(band(354, NARROW[0], NARROW[1]));
+    c.times = (0..14).map(|k| k as f64 * 0.033 + if k > 6 { 0.2 } else { 0.0 }).collect();
+    c.sprites.push(sprite("card", Attach::World, band(455, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([60.0, 10.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+
+    // Negative controls and edge cases.
+    let mut c = base_case("x-still", lw, lh, 12, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(360, NARROW[0], NARROW[1]));
+    c.sprites.push(sprite("card", Attach::Screen, band(460, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([160.0, 90.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    let mut c = base_case("x-flicker-h264", lw, lh, 16, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(361, BROAD[0], BROAD[1]));
+    c.sprites.push(sprite("card", Attach::Screen, band(461, BROAD[0], BROAD[1]), [16.0, 16.0], fixed([120.0, 80.0]), 1));
+    c.light = Box::new(|t| (1.0, 15.0 * hash(77, (t * 1000.0).round() as i64, 0)));
+    c.noise = 1.5;
+    c.container = Container::H264(22);
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    let mut c = base_case("x-fade", lw, lh, 16, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(362, NARROW[0], NARROW[1]));
+    c.sprites.push(sprite("card", Attach::Screen, band(462, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([200.0, 100.0]), 1));
+    c.light = Box::new(|t| (1.0 - 0.5 * ease(t, 0.0, 0.5), 0.0));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    let mut c = base_case("x-textureless-edges", lw, lh, 12, still_cam(lw, lh));
+    c.bg = Bg::Tex(flat(70.0));
+    c.sprites.push(sprite("bar", Attach::Screen, flat(150.0), [140.0, 6.0], fixed([160.0, 30.0]), 1));
+    c.sprites.push(sprite("card", Attach::Screen, flat(200.0), [24.0, 18.0], moving([80.0, 110.0], [per_s(4.0), 0.0]), 2));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    for (name, deg) in [("x-rotate2", 2.0), ("x-rotate8", 8.0)] {
+        let mut c = base_case(name, lw, lh, 12, still_cam(lw, lh));
+        c.bg = Bg::Tex(band(363, NARROW[0], NARROW[1]));
+        let mut s = sprite("card", Attach::Screen, band(463, NARROW[0], NARROW[1]), [20.0, 20.0], fixed([160.0, 90.0]), 1);
+        s.rot = Box::new(move |t| f64::to_radians(deg) * FPS * t);
+        c.sprites.push(s);
+        c.regions = vec![("r1", "card", "target")];
+        v.push(c);
+    }
+    // A box that holds a moving card and as much still background beside it.
+    let mut c = base_case("x-mixed-box", lw, lh, 12, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(364, NARROW[0], NARROW[1]));
+    c.sprites.push(sprite("card", Attach::Screen, band(464, NARROW[0], NARROW[1]), [12.0, 12.0], moving([120.0, 90.0], [per_s(3.0), 0.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    c.boxes = vec![("r1", [84.0, 78.0, 48.0, 24.0])];
+    v.push(c);
+    // A panel covering 55 % of the width eases to rest over a still background; a still button.
+    let mut c = base_case("x-panel-rest", lw, lh, 36, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(365, NARROW[0], NARROW[1]));
+    c.sprites.push(Sprite {
+        id: "panel",
+        attach: Attach::Screen,
+        tex: band(465, BROAD[0], BROAD[1]),
+        half: [88.0, 90.0],
+        pos: Box::new(|t| [320.0 + 88.0 - 176.0 * ease(t, 0.0, 1.0), 90.0]),
+        scale: constant(1.0),
+        z: 3,
+        flicker: false,
+        scene: 2,
+        rot: constant(0.0),
+    });
+    c.sprites.push(sprite("button", Attach::Screen, band(466, NARROW[0], NARROW[1]), [12.0, 12.0], fixed([50.0, 120.0]), 2));
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    // A 2 % per frame zoom about (300, 20) with a 12x12 world card; and with a 14x14 reference.
+    for (name, with_ref) in [("x-zoom-tiny", false), ("x-zoom-tiny-ref", true)] {
+        let mut c = base_case(name, lw, lh, 20, still_cam(lw, lh));
+        c.bg = Bg::Tex(band(366, NARROW[0], NARROW[1]));
+        c.cam.pivot = [300.0, 20.0];
+        c.cam.zoom = Box::new(|t| (0.02 * FPS * t).exp());
+        c.sprites.push(sprite("card", Attach::World, band(467, NARROW[0], NARROW[1]), [6.0, 6.0], fixed([-100.0, 80.0]), 1));
+        c.regions = vec![("r1", "card", "target")];
+        if with_ref {
+            c.sprites.push(sprite("ref", Attach::World, band(468, NARROW[0], NARROW[1]), [7.0, 7.0], fixed([-180.0, 120.0]), 1));
+            c.regions.push(("r2", "ref", "reference"));
+        }
+        v.push(c);
+    }
+    // A genuine small zoom (0.3 % per pair about the centre) with a 40 px world card.
+    let mut c = base_case("x-small-zoom", lw, lh, 24, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(367, BROAD[0], BROAD[1]));
+    c.cam.zoom = Box::new(|t| (0.003 * FPS * t).exp());
+    c.sprites.push(sprite("card", Attach::World, band(469, NARROW[0], NARROW[1]), [20.0, 20.0], fixed([50.0, 20.0]), 1));
+    c.regions = vec![("r1", "card", "target")];
+    v.push(c);
+    // A genuine local scale: a 40 px button growing 3 % per pair on a still background.
+    let mut c = base_case("x-local-scale", lw, lh, 11, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(368, NARROW[0], NARROW[1]));
+    let mut s = sprite("button", Attach::Screen, band(470, NARROW[0], NARROW[1]), [20.0, 20.0], fixed([160.0, 90.0]), 1);
+    s.scale = Box::new(|t| (0.03 * FPS * t).exp());
+    c.sprites.push(s);
+    c.regions = vec![("r1", "button", "target")];
+    v.push(c);
+    // A moving target and a reference whose appearance changes every frame.
+    let mut c = base_case("x-unstable-ref", lw, lh, 12, still_cam(lw, lh));
+    c.bg = Bg::Tex(band(369, NARROW[0], NARROW[1]));
+    c.sprites.push(sprite("a", Attach::Screen, band(471, NARROW[0], NARROW[1]), [16.0, 16.0], moving([60.0, 60.0], [per_s(4.0), 0.0]), 1));
+    let mut b = sprite("b", Attach::Screen, band(472, NARROW[0], NARROW[1]), [16.0, 16.0], fixed([250.0, 120.0]), 1);
+    b.flicker = true;
+    c.sprites.push(b);
+    c.regions = vec![("r1", "a", "target"), ("r2", "b", "reference")];
+    v.push(c);
+    v
+}
+
 /// The state of a case at a frame.
 struct State<'a> {
     case: &'a Case,
@@ -534,7 +756,14 @@ impl<'a> State<'a> {
             Attach::Screen => s,
             Attach::World => self.to_world(s),
         };
-        [(q[0] - pos[0]) / sc, (q[1] - pos[1]) / sc]
+        let d = [(q[0] - pos[0]) / sc, (q[1] - pos[1]) / sc];
+        let r = (sp.rot)(self.t);
+        if r == 0.0 {
+            return d;
+        }
+        // R(-r) * d
+        let (c, sn) = (r.cos(), r.sin());
+        [c * d[0] + sn * d[1], -sn * d[0] + c * d[1]]
     }
 
     fn background(&self, s: [f64; 2]) -> f64 {
@@ -683,8 +912,8 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Renders one case: its media and session under `root/<name>/`, its truth in
-/// `root/labels/<name>.json`. Returns the index entry.
-pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
+/// `root/labels/<name>.json`. Returns its index entries (one per variant).
+pub fn write_case(root: &Path, case: &Case) -> Result<Vec<Value>> {
     let n = case.times.len();
     let dir = root.join(case.name);
     std::fs::create_dir_all(&dir)?;
@@ -699,19 +928,48 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
                 continue;
             }
             let (sigma, o) = st.sprite_screen(sp);
-            let (bw, bh) = (2.0 * sp.half[0] * sigma, 2.0 * sp.half[1] * sigma);
+            let rot = (sp.rot)(st.t);
+            let area = (2.0 * sp.half[0] * sigma) * (2.0 * sp.half[1] * sigma);
+            // The box that holds the (possibly rotated) rectangle.
+            let (c, sn) = (rot.cos().abs(), rot.sin().abs());
+            let (bw, bh) = (2.0 * sigma * (c * sp.half[0] + sn * sp.half[1]), 2.0 * sigma * (sn * sp.half[0] + c * sp.half[1]));
             let bx = [o[0] - bw / 2.0, o[1] - bh / 2.0, bw, bh];
             // Area inside the picture, and visible (on top), as shares of the whole sprite.
             let ix = (bx[0] + bx[2]).min(case.w as f64) - bx[0].max(0.0);
             let iy = (bx[1] + bx[3]).min(case.h as f64) - bx[1].max(0.0);
-            let in_frame = (ix.max(0.0) * iy.max(0.0)) / (bw * bh);
-            let visible = seen[i] as f64 / 4.0 / (bw * bh);
-            objs.insert(sp.id.into(), json!({"sigma": sigma, "o": o, "box": bx, "in_frame": in_frame, "visible": visible.min(1.0), "textured": sp.tex.amp > 0.0, "flicker": sp.flicker}));
+            let in_frame = ((ix.max(0.0) * iy.max(0.0)) / (bw * bh)).min(1.0);
+            let visible = seen[i] as f64 / 4.0 / area;
+            let mut ob = json!({"sigma": sigma, "o": o, "box": bx, "in_frame": in_frame, "visible": visible.min(1.0), "textured": sp.tex.amp > 0.0, "flicker": sp.flicker});
+            if rot != 0.0 {
+                ob["rot"] = json!(rot);
+            }
+            objs.insert(sp.id.into(), ob);
         }
         frames.push(json!({"pos": k, "t": case.times[k], "scene_t": st.t, "after_cut": st.after_cut, "camera": {"zoom": st.zoom, "c": st.c, "pivot": case.cam.pivot, "roll": st.roll}, "objects": objs}));
         pics.push(px);
     }
 
+    // Each region's box at frame 0: the sprite's box rounded inward, or the box given.
+    let region_box = |rid: &str, sid: &str| -> [f64; 4] {
+        if let Some((_, b)) = case.boxes.iter().find(|(r, _)| *r == rid) {
+            return *b;
+        }
+        let b = &frames[0]["objects"][sid]["box"];
+        let (x0, y0) = (b[0].as_f64().unwrap().ceil(), b[1].as_f64().unwrap().ceil());
+        let (x1, y1) = ((b[0].as_f64().unwrap() + b[2].as_f64().unwrap()).floor(), (b[1].as_f64().unwrap() + b[3].as_f64().unwrap()).floor());
+        [x0, y0, x1 - x0, y1 - y0]
+    };
+    // The share of a region's box that its sprite's box covers at frame 0: under 0.75 the box
+    // mixes the object with what surrounds it.
+    let coverage = |rid: &str| -> f64 {
+        let Some((_, sid, _)) = case.regions.iter().find(|r| r.0 == rid) else { return 0.0 };
+        let Some(ob) = frames[0]["objects"].get(*sid) else { return 0.0 };
+        let r = region_box(rid, sid);
+        let o: Vec<f64> = ob["box"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let ix = (r[0] + r[2]).min(o[0] + o[2]) - r[0].max(o[0]);
+        let iy = (r[1] + r[3]).min(o[1] + o[3]) - r[1].max(o[1]);
+        (ix.max(0.0) * iy.max(0.0)) / (r[2] * r[3])
+    };
     // Pairs: the true screen motion of the background and of each sprite.
     let targets: Vec<&str> = case.regions.iter().filter(|r| r.2 == "target").map(|r| r.1).collect();
     let mut pairs = vec![];
@@ -731,11 +989,21 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
             let (s0, o0) = a.sprite_screen(sp);
             let (s1, o1) = b.sprite_screen(sp);
             let s = s1 / s0;
-            let t = [o1[0] - s * o0[0], o1[1] - s * o0[1]];
+            let (r0, r1) = ((sp.rot)(a.t), (sp.rot)(b.t));
             let fa = &frames[k]["objects"][sp.id];
             let fb = &frames[k + 1]["objects"][sp.id];
             let vis = fa["visible"].as_f64().unwrap().min(fb["visible"].as_f64().unwrap());
-            objs.insert(sp.id.into(), json!({"s": s, "t": t, "visible_min": vis}));
+            let t;
+            if r0 == 0.0 && r1 == 0.0 {
+                t = [o1[0] - s * o0[0], o1[1] - s * o0[1]];
+                objs.insert(sp.id.into(), json!({"s": s, "t": t, "visible_min": vis}));
+            } else {
+                // p' = s R(r1 - r0) (p - o0) + o1.
+                let (c, sn) = ((r1 - r0).cos(), (r1 - r0).sin());
+                let m = [[s * c, -s * sn], [s * sn, s * c]];
+                t = [o1[0] - m[0][0] * o0[0] - m[0][1] * o0[1], o1[1] - m[1][0] * o0[0] - m[1][1] * o0[1]];
+                objs.insert(sp.id.into(), json!({"s": s, "t": t, "a": m, "rot_deg": (r1 - r0).to_degrees(), "visible_min": vis}));
+            }
             // Non-target content that moves unlike the background (share of the picture).
             if !targets.contains(&sp.id) {
                 let bx: Vec<f64> = fa["box"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
@@ -767,9 +1035,10 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
                 Some(o) => {
                     let sp = case.sprites.iter().find(|s| s.id == *sid).unwrap();
                     let vis = o["visible_min"].as_f64().unwrap();
-                    if sp.tex.amp == 0.0 || sp.flicker || vis < 0.2 {
+                    let turn = o["rot_deg"].as_f64().unwrap_or(0.0).abs();
+                    if sp.tex.amp == 0.0 || sp.flicker || vis < 0.2 || turn >= 3.0 || coverage(rid) < 0.75 {
                         "abstain"
-                    } else if vis < 0.6 {
+                    } else if vis < 0.6 || turn >= 0.5 {
                         "either"
                     } else {
                         "measurable"
@@ -813,10 +1082,8 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
     let mut regions = vec![];
     let mut cli = vec![];
     for (rid, sid, role) in &case.regions {
-        let b = &frames[0]["objects"][*sid]["box"];
-        let (x0, y0) = (b[0].as_f64().unwrap().ceil(), b[1].as_f64().unwrap().ceil());
-        let (x1, y1) = ((b[0].as_f64().unwrap() + b[2].as_f64().unwrap()).floor(), (b[1].as_f64().unwrap() + b[3].as_f64().unwrap()).floor());
-        regions.push(json!({"id": rid, "bbox_px": [x0, y0, x1 - x0, y1 - y0]}));
+        let b = region_box(rid, sid);
+        regions.push(json!({"id": rid, "bbox_px": b}));
         cli.push(if *role == "target" { "--target" } else { "--reference" }.to_string());
         cli.push(rid.to_string());
     }
@@ -851,15 +1118,25 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
         "pairs": pairs,
     });
     write(&root.join("labels").join(format!("{}.json", case.name)), (serde_json::to_string(&truth)? + "\n").as_bytes())?;
-    Ok(
-        json!({"case": case.name, "input": case.name, "labels": format!("labels/{}.json", case.name), "cli": truth["cli"], "large": case.large, "size": [case.w, case.h], "frames": n}),
-    )
+    let entry = |name: String, extra: &[&str]| {
+        let mut c: Vec<Value> = truth["cli"].as_array().unwrap().clone();
+        c.extend(extra.iter().map(|x| json!(x)));
+        json!({"case": name, "input": case.name, "labels": format!("labels/{}.json", case.name), "cli": c, "large": case.large, "size": [case.w, case.h], "frames": n})
+    };
+    if case.variants.is_empty() {
+        return Ok(vec![entry(case.name.to_string(), &[])]);
+    }
+    Ok(case.variants.iter().map(|(suffix, extra)| entry(format!("{}@{suffix}", case.name), extra)).collect())
 }
 
 /// The scenes of a seed: 1 is the development set; 2 is a held-out variant with every texture
-/// drawn again and the scenes running 15 % faster (the same layouts, other pictures and speeds).
+/// drawn again and the scenes running 15 % faster (the same layouts, other pictures and speeds);
+/// 3 is the expanded set ([`expanded`]).
 pub fn cases_for(seed: u64) -> Result<Vec<Case>> {
-    anyhow::ensure!(seed == 1 || seed == 2, "the {SCENARIO} set has seeds 1 (development) and 2 (held out)");
+    anyhow::ensure!((1..=3).contains(&seed), "the {SCENARIO} set has seeds 1 (development), 2 (held out) and 3 (expanded)");
+    if seed == 3 {
+        return Ok(expanded());
+    }
     let mut v = cases();
     if seed == 2 {
         let shift = |t: &mut Tex| {
@@ -893,7 +1170,7 @@ pub fn write_some_seed(root: &Path, seed: u64, keep: impl Fn(&Case) -> bool) -> 
     std::fs::create_dir_all(root.join("labels"))?;
     let mut index = vec![];
     for c in all.iter().filter(|c| keep(c)) {
-        index.push(write_case(root, c)?);
+        index.extend(write_case(root, c)?);
     }
     let v = json!({"scenario": SCENARIO, "seed": seed, "cases": index});
     write(&root.join("labels").join("index.json"), (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
@@ -926,7 +1203,7 @@ mod tests {
         c.cam.pivot = [30.0, 20.0];
         c.cam.c = Box::new(|t| [5.0 + 60.0 * t, -3.0]);
         c.cam.zoom = Box::new(|t| 1.2 + 1.5 * t);
-        let spot = Tex { seed: 0, base: 0.0, amp: 250.0, cell: 1.0, spot: 1.5 };
+        let spot = Tex { seed: 0, base: 0.0, amp: 250.0, cell: 1.0, spot: 1.5, band: [0.0, 0.0] };
         c.sprites.push(sprite("blob", Attach::World, spot, [8.0, 8.0], moving([12.0, 4.0], [-30.0, 15.0]), 1));
         for k in 0..6 {
             let (px, _) = draw(&c, k);
@@ -961,6 +1238,29 @@ mod tests {
                 }
             }
         }
+        // A rotated sprite: the exported pair transform takes a local point's screen position on
+        // one frame to its screen position on the next (rotation clockwise on screen, y down).
+        let mut r = base_case("r", w, h, 2, still_cam(w, h));
+        let mut s = sprite("card", Attach::Screen, flat(200.0), [10.0, 10.0], moving([40.0, 30.0], [30.0, 0.0]), 1);
+        s.rot = Box::new(|t| (90.0 * FPS * t).to_radians());
+        s.scale = Box::new(|t| 1.0 + t);
+        r.sprites.push(s);
+        let (a, b) = (State::new(&r, 0), State::new(&r, 1));
+        let sp = &r.sprites[0];
+        let local = [3.0, -2.0];
+        let screen = |st: &State| {
+            let (sigma, o) = st.sprite_screen(sp);
+            let th = (sp.rot)(st.t);
+            [o[0] + sigma * (th.cos() * local[0] - th.sin() * local[1]), o[1] + sigma * (th.sin() * local[0] + th.cos() * local[1])]
+        };
+        let (p0, p1) = (screen(&a), screen(&b));
+        for (st, p) in [(&a, p0), (&b, p1)] {
+            let l = st.sprite_local(sp, p);
+            assert!((l[0] - local[0]).abs() < 1e-9 && (l[1] - local[1]).abs() < 1e-9);
+        }
+        // 90 degrees clockwise on screen: right becomes down.
+        let l = b.sprite_local(sp, [b.sprite_screen(sp).1[0], b.sprite_screen(sp).1[1] + 1.0]);
+        assert!(l[0] > 0.0 && l[1].abs() < 1e-9, "{l:?}");
         // The camera's pivot is the fixed point of a pure zoom.
         let mut z = base_case("z", w, h, 2, still_cam(w, h));
         z.cam.pivot = [30.0, 20.0];
