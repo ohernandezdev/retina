@@ -735,6 +735,8 @@ enum Cmd {
         scenario: String,
         #[arg(long)]
         seed: u64,
+        /// Where the files go. motion-rm03 needs a new path: anything already there is refused
+        /// (exit 2) and left as it was, and the set is published there only when complete.
         #[arg(long)]
         out: PathBuf,
     },

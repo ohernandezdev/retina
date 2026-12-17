@@ -757,8 +757,10 @@ fn hash_tree(root: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// `gen --scenario motion-rm03` never overwrites or mixes with existing data, and never leaves
-/// an incomplete set where a set is expected.
+/// `gen --scenario motion-rm03` writes only to a new path: anything already there (data, an
+/// empty directory with its mode and inode, a file, a symbolic link) is refused and left exactly
+/// as it was; a failed run leaves nothing at --out and no staging beside it; of two runs racing
+/// for the same new path, one publishes and the other changes nothing.
 #[test]
 fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
     let dir = tmp("motion_regions", "gen");
@@ -768,8 +770,9 @@ fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
         if let Some((k, v)) = env {
             c.env(k, v);
         }
-        c.output().unwrap()
+        c
     };
+    let names = || -> Vec<String> { std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect() };
     // Disposable placeholders where a set would go: refused, untouched.
     let placeholder = dir.join("placeholder");
     std::fs::create_dir_all(placeholder.join("pan")).unwrap();
@@ -778,50 +781,82 @@ fn gen_refuses_to_replace_and_never_leaves_a_partial_set() {
         std::fs::write(placeholder.join(p), t).unwrap();
     }
     let before = hash_tree(&placeholder);
-    let o = gen(&placeholder, None);
+    let o = gen(&placeholder, None).output().unwrap();
     assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(String::from_utf8_lossy(&o.stderr).contains("not empty"));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("exists"));
     assert_eq!(hash_tree(&placeholder), before);
-    // A file and a symbolic link: refused, untouched.
+    // A file, and an empty directory: refused, untouched.
     let file = dir.join("file");
     std::fs::write(&file, "data").unwrap();
-    assert_eq!(gen(&file, None).status.code(), Some(2));
+    assert_eq!(gen(&file, None).output().unwrap().status.code(), Some(2));
     assert_eq!(std::fs::read(&file).unwrap(), b"data");
+    let empty = dir.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert_eq!(gen(&empty, None).output().unwrap().status.code(), Some(2));
+    assert!(empty.is_dir() && std::fs::read_dir(&empty).unwrap().next().is_none());
     #[cfg(unix)]
     {
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&placeholder, &link).unwrap();
-        assert_eq!(gen(&link, None).status.code(), Some(2));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A private setgid directory (2750): same mode, inode and modification time afterwards.
+        let private = dir.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o2750)).unwrap();
+        let m0 = std::fs::metadata(&private).unwrap();
+        assert_eq!(gen(&private, None).output().unwrap().status.code(), Some(2));
+        let m1 = std::fs::metadata(&private).unwrap();
+        assert_eq!(
+            (m1.mode() & 0o7777, m1.ino(), m1.uid(), m1.gid(), m1.mtime(), m1.mtime_nsec()),
+            (0o2750, m0.ino(), m0.uid(), m0.gid(), m0.mtime(), m0.mtime_nsec())
+        );
+        assert_eq!(std::fs::read_dir(&private).unwrap().count(), 0);
+        // Symbolic links (to a set, to an empty directory, dangling): refused, untouched.
+        for (link, to) in [("link", placeholder.clone()), ("link-to-empty", empty.clone()), ("dangling", dir.join("nowhere"))] {
+            let l = dir.join(link);
+            std::os::unix::fs::symlink(&to, &l).unwrap();
+            assert_eq!(gen(&l, None).output().unwrap().status.code(), Some(2), "{link}");
+            assert_eq!(std::fs::read_link(&l).unwrap(), to);
+        }
         assert_eq!(hash_tree(&placeholder), before);
-        let empty = dir.join("empty-target");
-        std::fs::create_dir(&empty).unwrap();
-        let link2 = dir.join("link-to-empty");
-        std::os::unix::fs::symlink(&empty, &link2).unwrap();
-        assert_eq!(gen(&link2, None).status.code(), Some(2));
-        assert!(std::fs::read_dir(&empty).unwrap().next().is_none());
+        assert!(!dir.join("nowhere").exists() && std::fs::read_dir(&empty).unwrap().next().is_none());
     }
-    // An injected failure: nothing at --out, no staging left beside it.
+    // An injected failure (builds with debug assertions only): nothing at --out, no staging.
     let fresh = dir.join("fresh");
-    let o = gen(&fresh, Some(("RETINA_RM03_GEN_FAIL_AFTER", "2")));
-    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
-    assert!(!fresh.exists());
-    let empty_out = dir.join("empty-out");
-    std::fs::create_dir(&empty_out).unwrap();
-    assert_eq!(gen(&empty_out, Some(("RETINA_RM03_GEN_FAIL_AFTER", "0"))).status.code(), Some(1));
-    assert!(empty_out.is_dir() && std::fs::read_dir(&empty_out).unwrap().next().is_none());
-    let names = || -> Vec<String> { std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect() };
-    assert!(!names().iter().any(|n| n.contains("retina-gen")), "{:?}", names());
-    // A new directory and an empty one: written; a rerun over a set is refused and changes
-    // nothing.
-    let o = gen(&fresh, None);
+    if cfg!(debug_assertions) {
+        for after in ["0", "2"] {
+            let o = gen(&fresh, Some(("RETINA_RM03_GEN_FAIL_AFTER", after))).output().unwrap();
+            assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+            assert!(!fresh.exists());
+        }
+        assert!(!names().iter().any(|n| n.contains("retina-gen")), "{:?}", names());
+    }
+    // A new path: written; a rerun over the set is refused and changes nothing.
+    let o = gen(&fresh, None).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(fresh.join("labels/index.json").is_file() && fresh.join("pan/session.json").is_file());
     let set = hash_tree(&fresh);
-    assert_eq!(gen(&fresh, None).status.code(), Some(2));
+    assert_eq!(gen(&fresh, None).output().unwrap().status.code(), Some(2));
     assert_eq!(hash_tree(&fresh), set);
-    assert!(gen(&empty_out, None).status.success());
-    // The same set either way.
-    assert_eq!(hash_tree(&empty_out), set);
+    // Two runs racing for one new path: one publishes the complete set; the other fails (refused
+    // at the start, or at publication) and leaves no staging.
+    let race = dir.join("race");
+    let (a, b) = (gen(&race, None).spawn().unwrap(), gen(&race, None).spawn().unwrap());
+    let codes = [a.wait_with_output().unwrap().status.code(), b.wait_with_output().unwrap().status.code()];
+    assert_eq!(codes.iter().filter(|c| **c == Some(0)).count(), 1, "{codes:?}");
+    assert!(codes.iter().any(|c| matches!(c, Some(1) | Some(2))), "{codes:?}");
+    assert_eq!(hash_tree(&race), set);
+    // A path another writer creates while a run builds its set: the run fails at publication and
+    // the other writer's directory keeps its contents.
+    let late = dir.join("late");
+    let child = gen(&late, None).spawn().unwrap();
+    let t0 = std::time::Instant::now();
+    while !names().iter().any(|n| n.starts_with(".late.retina-gen")) && t0.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::fs::create_dir(&late).unwrap();
+    std::fs::write(late.join("theirs.txt"), "theirs").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(hash_tree(&late), vec![("theirs.txt".to_string(), format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"theirs")))]);
     assert!(!names().iter().any(|n| n.contains("retina-gen")), "{:?}", names());
 }
 

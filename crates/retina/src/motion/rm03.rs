@@ -1375,29 +1375,36 @@ pub fn write_some_seed(root: &Path, seed: u64, keep: impl Fn(&Case) -> bool) -> 
     Ok(v)
 }
 
-/// `retina gen --scenario motion-rm03`: writes the set of `seed` into `out` without ever
-/// replacing or mixing with anything there. `out` must be new or an empty directory; a file, a
-/// symbolic link or a non-empty directory is refused before anything is written (exit status
-/// 2). The set is generated in a fresh hidden directory beside `out` and moved into place only
-/// when complete, by a rename that never replaces (Linux: RENAME_NOREPLACE; elsewhere a rename,
-/// which cannot replace a file or a non-empty directory). On any failure the hidden directory is
-/// removed and `out` is left as it was, so an incomplete set is never found at `out`.
-/// `RETINA_RM03_GEN_FAIL_AFTER=N` (a test hook) fails the run after N cases.
+/// `retina gen --scenario motion-rm03`: writes the set of `seed` to `out`, a path that must not
+/// exist yet. Anything at `out` (a directory, empty or not, a file, a symbolic link, even a dangling
+/// one) is refused before anything is written (exit status 2), and left exactly as it was: its
+/// data, mode, owner and inode. The set is generated in a fresh hidden directory beside `out`
+/// (`.NAME.retina-gen-PID-K`) and published only when complete ([`publish`]): never over anything,
+/// even something another writer creates at `out` meanwhile. On a failure the hidden directory is
+/// removed and nothing is left at `out`. A process killed outright (SIGKILL) cannot remove it:
+/// the hidden directory then stays beside `out`, and is never reused or cleaned up by later runs.
+/// In builds with debug assertions (the tests'), `RETINA_RM03_GEN_FAIL_AFTER=N` fails the run
+/// after N cases; release builds ignore it.
 pub fn generate(out: &Path, seed: u64) -> Result<Value> {
     let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
     let all = cases_for(seed).map_err(|e| usage(format!("{e:#}")))?;
-    let existed_empty = match std::fs::symlink_metadata(out) {
-        Ok(m) if m.file_type().is_symlink() => return Err(usage(format!("--out {} is a symbolic link: give a new or empty directory", out.display()))),
-        Ok(m) if !m.is_dir() => return Err(usage(format!("--out {} exists and is not a directory", out.display()))),
-        Ok(_) => {
-            if std::fs::read_dir(out)?.next().is_some() {
-                return Err(usage(format!("--out {} is not empty: the set is written into a new or empty directory, never over files", out.display())));
-            }
-            true
+    match std::fs::symlink_metadata(out) {
+        Ok(m) => {
+            let what = if m.file_type().is_symlink() {
+                "a symbolic link"
+            } else if m.is_dir() {
+                "a directory"
+            } else {
+                "a file"
+            };
+            return Err(usage(format!(
+                "--out {} exists ({what}): give a new path; the set is published there only when complete, never over anything",
+                out.display()
+            )));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(anyhow::anyhow!("--out {}: {e}", out.display())),
-    };
+    }
     let name = out
         .file_name()
         .and_then(|n| n.to_str())
@@ -1415,7 +1422,7 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
             Err(e) => return Err(anyhow::anyhow!("{}: {e}", p.display())),
         }
     };
-    let fail_after: Option<usize> = std::env::var("RETINA_RM03_GEN_FAIL_AFTER").ok().and_then(|v| v.parse().ok());
+    let fail_after: Option<usize> = if cfg!(debug_assertions) { std::env::var("RETINA_RM03_GEN_FAIL_AFTER").ok().and_then(|v| v.parse().ok()) } else { None };
     let built = (|| -> Result<Value> {
         std::fs::create_dir_all(stage.join("labels"))?;
         let mut index = vec![];
@@ -1430,12 +1437,9 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
         Ok(v)
     })();
     let published = built.and_then(|v| {
-        if existed_empty {
-            // Fails if anything appeared in it meanwhile: that is not ours to replace.
-            std::fs::remove_dir(out).with_context(|| format!("--out {} changed during the run", out.display()))?;
-        }
-        rename_new(&stage, out).with_context(|| format!("--out {}: created by another writer during the run; it was left as it is", out.display()))?;
-        Ok(v)
+        publish(&stage, out)
+            .with_context(|| format!("--out {}: not published (it appeared during the run, or could not be created); nothing there was changed", out.display()))
+            .map(|_| v)
     });
     if published.is_err() {
         let _ = std::fs::remove_dir_all(&stage);
@@ -1443,29 +1447,80 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
     published
 }
 
-/// Renames `from` to `to` only when `to` does not exist.
-fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
-        let (a, b) = (c(from)?, c(to)?);
-        // SAFETY: two valid C strings and the current-directory descriptor.
-        let r = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
-        if r == 0 {
-            return Ok(());
-        }
-        let e = std::io::Error::last_os_error();
-        // A file system without RENAME_NOREPLACE: a plain rename still cannot replace a file or
-        // a non-empty directory.
-        if !matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
+/// Publishes the complete directory `stage` at `to`, never over anything: an atomic rename that
+/// fails if `to` exists (Linux and Android: `renameat2` with RENAME_NOREPLACE; macOS and iOS:
+/// `renamex_np` with RENAME_EXCL). Where that is not available (other systems, or a file system
+/// without it), [`publish_by_claim`].
+fn publish(stage: &Path, to: &Path) -> std::io::Result<()> {
+    match rename_exclusive(stage, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => publish_by_claim(stage, to),
+        r => r,
+    }
+}
+
+/// Claims `to` by creating it (which fails if anything is there, so nothing is ever replaced),
+/// then moves the staged entries into it, `labels` (with `index.json`, which marks a complete set)
+/// last. On a failure it removes what it moved and the directory it created. Not atomic: while it
+/// runs, or if the process is killed, `to` can hold part of the set without `labels/index.json`.
+fn publish_by_claim(stage: &Path, to: &Path) -> std::io::Result<()> {
+    let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(stage)?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<_>>()?;
+    names.sort_by_key(|n| (n == "labels", n.clone()));
+    std::fs::create_dir(to)?;
+    let mut moved = vec![];
+    for n in &names {
+        if let Err(e) = std::fs::rename(stage.join(n), to.join(n)) {
+            for m in &moved {
+                let _ = std::fs::remove_dir_all(to.join(m));
+            }
+            let _ = std::fs::remove_dir(to);
             return Err(e);
         }
+        moved.push(n.clone());
     }
-    if std::fs::symlink_metadata(to).is_ok() {
-        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    std::fs::remove_dir(stage)
+}
+
+/// Renames `from` to `to` atomically and only when `to` does not exist; `Unsupported` where the
+/// system or the file system has no such rename.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (a, b) = (c_path(from)?, c_path(to)?);
+    // SAFETY: two valid C strings and the current-directory descriptor.
+    let r = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
     }
-    std::fs::rename(from, to)
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => Err(std::io::ErrorKind::Unsupported.into()),
+        _ => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (a, b) = (c_path(from)?, c_path(to)?);
+    // SAFETY: two valid C strings.
+    let r = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOTSUP) => Err(std::io::ErrorKind::Unsupported.into()),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+fn rename_exclusive(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+fn c_path(p: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput.into())
 }
 
 /// Writes the development cases that `keep` selects.
@@ -1481,6 +1536,53 @@ pub fn write_set(root: &Path, seed: u64) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh directory under the temporary directory (TMPDIR), for one test.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("retina-rm03-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn staged(d: &Path) -> std::path::PathBuf {
+        let stage = d.join(".set.stage");
+        std::fs::create_dir_all(stage.join("labels")).unwrap();
+        std::fs::create_dir_all(stage.join("pan")).unwrap();
+        std::fs::write(stage.join("pan").join("clip.webm"), b"clip").unwrap();
+        std::fs::write(stage.join("labels").join("index.json"), b"{}").unwrap();
+        stage
+    }
+
+    /// Publication never replaces anything: an existing empty directory (mode 2750, setgid) is
+    /// left with its mode and inode, by the atomic rename and by the claim alike; a new path gets
+    /// the whole set and the staging directory is gone.
+    #[cfg(unix)]
+    #[test]
+    fn publication_never_replaces_anything() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = scratch("publish");
+        let stage = staged(&d);
+        let busy = d.join("busy");
+        std::fs::create_dir(&busy).unwrap();
+        std::fs::set_permissions(&busy, std::fs::Permissions::from_mode(0o2750)).unwrap();
+        let before = std::fs::metadata(&busy).unwrap();
+        for f in [publish as fn(&Path, &Path) -> std::io::Result<()>, publish_by_claim] {
+            assert!(f(&stage, &busy).is_err());
+            let after = std::fs::metadata(&busy).unwrap();
+            assert_eq!((after.mode(), after.ino(), std::fs::read_dir(&busy).unwrap().count()), (before.mode(), before.ino(), 0));
+            assert!(stage.join("labels").join("index.json").is_file());
+        }
+        let out = d.join("set");
+        publish(&stage, &out).unwrap();
+        assert!(out.join("labels").join("index.json").is_file() && out.join("pan").join("clip.webm").is_file() && !stage.exists());
+        let stage = staged(&d);
+        let out = d.join("set2");
+        publish_by_claim(&stage, &out).unwrap();
+        assert!(out.join("labels").join("index.json").is_file() && out.join("pan").join("clip.webm").is_file() && !stage.exists());
+        std::fs::set_permissions(&busy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// The renderer's own check of its conventions: the luma-weighted centroid of a Gaussian spot
     /// on black, under an off-centre zoom and a pan, sits at the exported screen position (pixel
