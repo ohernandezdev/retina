@@ -341,8 +341,9 @@ CPU, and measures from pixels, for each pair of consecutive presented frames (po
               velocity, scale when its evidence supports one, appearance_match, in-picture
               fraction and confidence; the global motion predicted at its centre and the
               residual (region minus predicted global) when both are measured; else
-              ambiguous (partly_visible) or unknown with reasons (not_visible, region_lost,
-              low_texture, no_correspondence, ...)
+              ambiguous (partly_visible; model_mismatch: a coherent turn of 1 degree per pair
+              or more) or unknown with reasons (not_visible, region_lost, low_texture,
+              no_correspondence, ...)
   differential  target against reference, only when both are measured, confident and matched:
               the scale ratio when both scales are known, the displacement when nothing zooms;
               not_justified when neither is supported
@@ -375,7 +376,8 @@ Positions and timestamps stay absolute; velocities use each pair's own interval;
 carried across a long interval (over 1.5 times the median).
 
 --method: flow (pyramidal Lucas-Kanade; the default, chosen by the RM-03 comparison in
-bench/motion/rm03) or block (normalized cross-correlation search). Both start from a coarse
+bench/motion/rm03) or block (normalized cross-correlation search, refined by a gradient step
+at full resolution). Both start from a coarse
 search of up to 48 working pixels. --frames FIRST..END analyses display positions [FIRST, END).
 --max-side scales pictures down to that longer side (default 1920). Limits: 8 targets and one
 reference, regions of 8x8 pixels at least, 2000 pairs and 200 segments listed (all counted in

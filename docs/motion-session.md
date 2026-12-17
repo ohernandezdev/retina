@@ -345,7 +345,7 @@ Each estimate is `measured`, `ambiguous` (an estimate that is shown but not used
 | `no_correspondence` | Textured windows found no consistent match in the next picture: a cut, a full-frame change, motion beyond the search reach, or content that left. |
 | `low_support` | No single motion holds half of the matched windows. |
 | `competing_motion` | Another motion holds a large share. For the global motion: a second coherent fit holds at least 15 % of the matched windows, however dominant the first (see [Layers](#layers)); or two translations at least 0.2 working pixels apart explain the matches better than one motion (a panel drifting under half a pixel, or easing to rest: two layers, not a zoom). For a region: a second fit holds at least 15 % and more than half as many windows as the first, or two translations explain a fitted scale better. Causes include layers, parallax and a large foreground transition. |
-| `model_mismatch` | An affine model explains 15 % more of the windows: rotation, shear or perspective. |
+| `model_mismatch` | For the global motion, an affine model explains 15 % more of the windows: rotation, shear or perspective. For a region, a similarity with rotation fitted to its matched windows turns at least 1 degree per pair, by at least 4 standard errors: the region turns, which the reported model (no rotation) cannot follow. A small box turning a few degrees keeps every window within the inlier tolerance, so this is judged from the turn itself. |
 | `partly_visible` | A region's appearance match is under 0.75 (see [Regions](#regions)). |
 | `not_visible`, `region_lost`, `outside_frame` | See [Regions](#regions). |
 
@@ -366,7 +366,7 @@ Each point is tracked from several starts, and the better track is kept:
 - the translation a coarse search finds. The search is an exhaustive normalized correlation of the whole picture, or of the region's box, over at most 48 working pixels, at the coarsest pyramid level where the area is at least 12 px and textured.
 - for a region, also the global motion at that point.
 
-A region's coarsest tracking level is the one at which its window still fits inside the region.
+A region's coarsest tracking level is the one at which its window still fits inside the region. Its tracking windows grow with its box, but never past it: the reference windows were sampled at least their radius inside the box and keep their place relative to it, so a window that grew with a growing box would straddle the region's edge and mix in what surrounds it (a still background, a panel moving otherwise).
 
 One robust fit gives the translation and scale. RANSAC hypotheses are scored by their truncated squared residuals within 0.4 working pixels, then least squares runs on a core that narrows to the residuals. A fitted scale, or for the global motion a translation, that two translations explain better is reported as two layers. Two layers whose motions differ by less than 0.2 working pixels per pair cannot be told apart.
 
@@ -381,7 +381,7 @@ What this cannot settle:
 - Layers under 0.2 working pixels per pair apart are one motion, mixed by their shares.
 
 - `flow` (the default): pyramidal Lucas-Kanade.
-- `block`: an exhaustive search for the best normalized correlation at each pyramid level, with a parabolic sub-pixel step.
+- `block`: an exhaustive search for the best normalized correlation at each pyramid level, with a parabolic sub-pixel step, then a gradient (Lucas-Kanade) step at full resolution from the match, kept when it stays within half a pixel. The parabolic step alone is biased by the sub-pixel phase, which a small region's spread turns into a scale error.
 
 `method.search_bound_working_px` (48) and `method.tracker_reach_working_px` are theoretical bounds. The reach observed on the RM-03 expanded set is in [bench/motion/rm03](../bench/motion/rm03/README.md#observed-reach). On those synthetic scenes both trackers followed pans of up to 48 px per pair and regions of 32 px or more moving up to 12 to 16 px per pair. Whether a 16 px region is followed depends on its texture more than its speed, and an object of 16 working pixels (a 48 px object at `--max-side 640` from 1080p) can be lost. Pictures wider or taller than `--max-side` (1920 by default) are scaled down for the measurement, and working pixels scale with them. Results are reported in media pixels.
 

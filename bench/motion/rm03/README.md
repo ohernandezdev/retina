@@ -305,6 +305,49 @@ On the review's own scenes (read-only, scored by an independent checker with the
 - the review's `scroll-header-footer`, whose still header and footer hold 21 % of the points: global ambiguous on all pairs (that content covers 24 % of the picture, `either` under the label policy);
 - `button-on-panel`, a growing button moving faster than its panel: 10 pairs instead of 13, once its box, sized by its appearance, passes 25 px and the tracking window grows from 9 to 11 px over the panel.
 
+## Seed-4 acceptance after the review of `2f11d95`
+
+`scripts/rm03_criteria.py` checks the six criteria above literally, for both trackers, over truth rows (exit status 1 when one is not met), and the `motion_regions` test `seed4_acceptance_criteria_as_frozen` does the same (ignored by default: `cargo test -p retina --test motion_regions -- --ignored seed4_acceptance`). Matched serial evaluations, 2 repetitions, before (`2f11d95`) and after:
+
+| Criterion | flow before → after | block before → after |
+| --- | --- | --- |
+| 1. No global or residual where abstention is required (92 pairs) | met → met | met → met |
+| 2. Still buttons: no false motion, no residual over 0.25 px | met → met | met → met |
+| 3. 24 px growing button: fitted scale within 0.01 on 27 of 29 | 25 → **29** | 15 → **29** |
+| 3. 20 px growing button: right displacement on 27 of 29 | 29 → 29 | 29 → 29 |
+| 4. Growing and pulsing targets: right displacement on 90 % | 242 of 242 → 242 of 242 | 242 of 242 → 242 of 242 |
+| 4. Scales wrong | 0 → 0 | 5 → **0** |
+| 4. Scales given where the truth makes them inapplicable | 2 → 2 | 1 → 2 |
+| 4. Rows measured where abstention is required: turning button | 5 → **0** | 5 → **0** |
+| 4. Rows measured where abstention is required: mixed box | 29 → 29 | 29 → 29 |
+| 4. Rows measured where abstention is required: cut, occlusion | 0 → 0 | 0 → 0 |
+| 5. Pan, scroll, zoom and slow pan | met → met | met → met |
+| 6. Seed 3 bounds | met (0 failures) → met (0) | met (5 scales out, max 0.0119) → met (0, max 0.0045) |
+
+Criteria 1, 2, 3, 5 and 6 are met by both trackers; **criterion 4 is not** (exit status 1), for two reasons:
+
+- **The mixed box is not observable from its pixels.** `y-grow20-mixed` holds the growing button and as much still background. A still card whose texture is the background under it, holding the same button, renders the same pictures, so any tracker gives the same report for both; but the box's label says `abstain` (half background) and the card's `measurable`. The test `mixed_box_is_indistinguishable_from_a_still_card` scores the one report against both truths: each of the 29 rows is either a measurement where the box must abstain or an abstention where the card is measurable, and every row measured is right for the card. The measured displacement (about 0.01 px), and the scale where given (within 0.01 of 1), are therefore valid for the box's content as a still card; only the claim that the box holds one object is not.
+- **Two pulse scales sit on the 24 px boundary.** On `y-pulse22`, at pairs 3 and 26 the truth's box is 23.76 px (a scale is not applicable under 24 px) while the tracker's box, 23.4 to 23.6 px, already gives its points the spread a scale needs (the threshold depends on the box the region was given). Both scales are right (errors 0.002 and 0.005). A rule refusing a scale under a 24 px box of its own moved the error to the other side: on seeds 3 and 1, still 24 px boxes tracked at 23.9 px lost scales the truth says are applicable (flow: 0 to 10 and 0 to 29 failures), so it was not kept. Telling 23.76 from 24.0 px needs the box's size to better than its estimate's 0.2 to 0.4 px.
+
+What changed (`db34336`, `7a6ead0`):
+
+- A region's tracking windows no longer reach past its box: they were sampled at least their radius inside it, and a radius recomputed from a grown box (4 to 5 px at 25 px) took in the background, whose edge the renderer steps by half pixels. Flow's 24 px button had a scale 0.011 to 0.017 too high every 5 pairs; the review's `button-on-panel` (a growing button moving faster than its panel) lost its tracks after 10 pairs and is now measured on 35 of 35, with both trackers.
+- Block matching refines its parabolic sub-pixel step with a gradient step at full resolution. Its region scales on seed 3 now err by at most 0.0045 (was 0.0119, 5 over 0.01).
+- A region whose matched windows turn coherently (at least 1 degree per pair, 4 standard errors) is `ambiguous` (`model_mismatch`): the 4 degree per pair turn reads 3.9 to 4.4 degrees on its first five pairs, with an error of about 0.4; the growing buttons read under 0.1.
+
+Seed 4 in full (failures = inaccurate + incomplete + measured where abstention was required; coverage over all four kinds):
+
+| Tracker | Failures | Coverage | Global ok / abstained | Regions ok / wrong / unknown / measured-where-abstain | Residuals ok / wrong / unknown / measured-where-abstain | CPU ms/pair | Max RSS MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| flow, 2f11d95 | 147 | 0.9184 | 549 / 31 | 634 / 4 / 40 / 34 | 430 / 1 / 34 / 34 | 62.8 | 48 |
+| flow, now | 132 | 0.9212 | 549 / 31 | 638 / 0 / 40 / 29 | 431 / 0 / 34 / 29 | 61.3 | 46 |
+| block, 2f11d95 | 135 | 0.9309 | 552 / 26 | 641 / 5 / 32 / 34 | 438 / 2 / 28 / 34 | 406 | 49 |
+| block, now | 126 | 0.9201 | 543 / 35 | 641 / 0 / 37 / 29 | 428 / 0 / 31 / 29 | 397 | 48 |
+
+Unknown means an applicable scale (or ratio) left unknown, mostly while a growing or pulsing target is 24 to 26 px. Block's 9 global pairs fewer are all in `y-panel70-subpixel`: with the refinement, block now tells the panel drifting by under half a pixel from the still background, as flow did (both 2 of 30 measured, the rest `competing_motion`; the label says `measurable` there, so this is coverage, not a failure).
+
+Seeds 3 and 1 (matched, 2 repetitions), `2f11d95` → now: flow 0 → 0 failures on both, coverage 0.9807 → 0.9807 and 0.9818 → 0.9818; block 7 → 0 and 2 → 0 failures, coverage 0.9691 → 0.9869 and 0.9784 → 0.9801. CPU per pair: flow 56.7 → 60.5 and 77.9 → 78.9 ms, block 395 → 415 and 560 → 596 ms (shared host; the block refinement adds one Lucas-Kanade solve per point); max RSS flow 165 → 192 and 240 → 255 MiB, block 285 → 284 and 241 → 253 MiB. The rule still picks **flow**: on seed 3 the failures are equal (0) and the coverage differs by 0.6 points, so step 3 (CPU) decides.
+
 ## Observed reach
 
 Search bounds, in working pixels: the coarse search covers ±48 (`search_bound_working_px`) and refines from level 1 of the pyramid. The trackers' own reach without that start (`tracker_reach_working_px`) is a theoretical bound only. Observed reach, final code, both trackers alike unless stated. A cell is pairs measured within tolerance out of pairs; the rest are abstentions (no inaccurate estimates).

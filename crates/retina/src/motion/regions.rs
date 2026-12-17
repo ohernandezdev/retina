@@ -8,7 +8,8 @@
 //!    picture outside the target boxes, with its support, competing motion and confidence, or
 //!    `unknown` / `ambiguous` with reasons (low texture, no correspondence, competing motion,
 //!    rotation, shear or perspective).
-//! 2. **Each region**: its own translation and scale, the global motion predicted at its centre,
+//! 2. **Each region**: its own translation and scale (or `ambiguous` when it turns), the global
+//!    motion predicted at its centre,
 //!    the residual (region minus predicted global), its visibility against its appearance when
 //!    given, and confidence.
 //! 3. **Target against reference**: their difference, only when both are measured.
