@@ -7,7 +7,7 @@
 //! so decoding stops there and `qa` reports it). MP4 sample entries are synthesised for the
 //! codecs MP4 can carry, so the packet-copy commands (`trim`, `concat`, `mux`) accept WebM.
 
-use super::mp4::{bounded_ratio, Edit, Entry, Kind, Sample, Track, Unsupported};
+use super::mp4::{bounded_ratio, Edit, Entry, Kind, NativeClock, Sample, Track, Unsupported};
 use super::mux;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
@@ -575,7 +575,7 @@ fn block(
     Some(ti)
 }
 
-fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], _scale: u64, path: &Path) -> Option<Track> {
+fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], scale: u64, path: &Path) -> Option<Track> {
     let kind = match info.kind {
         1 => Kind::Video,
         2 => Kind::Audio,
@@ -745,6 +745,7 @@ fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], _scale: u64, 
             language: lang3(&info.language),
             timestamp_jump: None,
             adds: vec![],
+            native: None,
         });
     }
     // VP8 keeps hidden (alt-ref) frames as frames of their own: find them in the frame tag.
@@ -853,6 +854,16 @@ fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], _scale: u64, 
         }
     }
     let display_end = by_pts.last().filter(|_| kind == Kind::Video).map(|&i| to_ts(frames[i].pts.saturating_add(frames[i].dur)));
+    // The stored clock, for reports that show it: video block times are whole ticks (`block`
+    // multiplies them by the scale), durations are rounded to ticks.
+    let native = (kind == Kind::Video && scale > 0).then(|| {
+        let s = scale as i64;
+        NativeClock {
+            ns_per_tick: scale,
+            pts: frames.iter().map(|f| f.pts.div_euclid(s)).collect(),
+            dur: frames.iter().map(|f| f.dur.max(0).saturating_add(s / 2) / s).collect(),
+        }
+    });
     Some(Track {
         display_end,
         id: info.number as u32,
@@ -869,6 +880,7 @@ fn build_track(r: &mut Rd, info: &TrackInfo, frames: &mut [Frame], _scale: u64, 
         language: lang3(&info.language),
         timestamp_jump,
         adds,
+        native,
     })
 }
 

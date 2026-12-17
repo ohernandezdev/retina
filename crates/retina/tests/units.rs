@@ -243,6 +243,7 @@ fn the_display_timeline_follows_composition_offsets_and_the_edit_list() {
         language: *b"und",
         timestamp_jump: None,
         adds: vec![],
+        native: None,
     };
     let p = presentation(&t, 1000);
     let f = |x: f64| (x * 30.0).round() as i64;

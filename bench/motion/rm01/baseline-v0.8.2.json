@@ -1665,7 +1665,7 @@
     "trace": {
      "complete": false,
      "marked_gaps": [],
-     "rows": 1,
+     "rows": 0,
      "unmarked_gaps": []
     },
     "valid": false,

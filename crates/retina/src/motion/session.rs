@@ -2,8 +2,9 @@
 //! its clock, media, trace, coordinates, regions, telemetry and scope. Every field the manifest
 //! leaves out stays unknown; nothing is filled in with zero.
 
-use super::{At, Issues, LABEL_KEYS, SCHEMA};
+use super::{describe, label_paths, quote, strip_labels, At, Issues, SCHEMA};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 /// Largest manifest read, bytes.
 pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
@@ -201,24 +202,35 @@ fn finite(v: &Value) -> Option<f64> {
 pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
     let mut m = Manifest::bare();
     let at = |f: &str| At::file(file).field(f);
+    // Evaluation labels, at any depth (inside build, notes, regions, unknown fields...): refused,
+    // and removed before anything is read, so that no label value can reach the report.
+    let (paths, n) = label_paths(v, 20);
+    for p in &paths {
+        issues.error(
+            "label_in_runtime_input",
+            format!("`{p}` looks like an evaluation label: keep labels in a separate file that the session does not reference"),
+            &at(p),
+        );
+    }
+    if n > paths.len() as u64 {
+        issues.error("label_in_runtime_input", format!("{} more evaluation label keys in the manifest", n - paths.len() as u64), &At::file(file));
+    }
+    let stripped = strip_labels(v);
+    let v = &stripped;
     let Some(o) = v.as_object() else {
         issues.error("manifest_not_object", format!("the manifest is {}, not a JSON object", type_name(v)), &At::file(file));
         return m;
     };
     for k in o.keys() {
-        if LABEL_KEYS.contains(&k.as_str()) {
-            issues.error(
-                "label_in_runtime_input",
-                format!("`{k}` looks like an evaluation label: keep labels in a separate file that the session does not reference"),
-                &at(k),
-            );
-        } else if !KNOWN.contains(&k.as_str()) {
-            issues.warn("unknown_field", format!("`{k}` is not a motion/0.1 field; it is ignored"), &at(k));
+        if !KNOWN.contains(&k.as_str()) {
+            issues.warn("unknown_field", format!("`{}` is not a motion/0.1 field; it is ignored", quote(k)), &at(k));
         }
     }
     match o.get("schema") {
         Some(Value::String(s)) if s == SCHEMA => {}
-        Some(Value::String(s)) => issues.error("schema_unsupported", format!("schema `{s}` is not supported; this build reads `{SCHEMA}`"), &at("schema")),
+        Some(Value::String(s)) => {
+            issues.error("schema_unsupported", format!("schema `{}` is not supported; this build reads `{SCHEMA}`", quote(s)), &at("schema"))
+        }
         Some(x) => issues.error("schema_unsupported", format!("schema is {}, not the string `{SCHEMA}`", type_name(x)), &at("schema")),
         None => issues.error("schema_missing", format!("the manifest has no `schema` (write \"schema\": \"{SCHEMA}\")"), &at("schema")),
     }
@@ -227,7 +239,7 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
         Some(Value::String(s)) if s == "realtime_device" => Mode::RealtimeDevice,
         Some(Value::String(s)) if s == "imported" => Mode::Imported,
         Some(x) => {
-            issues.error("mode_invalid", format!("mode {x} is not fixed_offscreen, realtime_device or imported"), &at("mode"));
+            issues.error("mode_invalid", format!("mode {} is not fixed_offscreen, realtime_device or imported", describe(x)), &at("mode"));
             Mode::Imported
         }
         None => {
@@ -251,7 +263,7 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
         Some(Value::Object(c)) => {
             for k in c.keys() {
                 if !["kind", "description", "reference"].contains(&k.as_str()) {
-                    issues.warn("unknown_field", format!("clock.{k} is not a motion/0.1 field; it is ignored"), &at(&format!("clock.{k}")));
+                    issues.warn("unknown_field", format!("clock.{} is not a motion/0.1 field; it is ignored", quote(k)), &at(&format!("clock.{k}")));
                 }
             }
             match c.get("kind") {
@@ -260,7 +272,9 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
                         kind = Some(k);
                         source = "manifest";
                     }
-                    None => issues.error("clock_invalid", format!("clock.kind `{s}` is not simulation, monotonic, wall or unknown"), &at("clock.kind")),
+                    None => {
+                        issues.error("clock_invalid", format!("clock.kind `{}` is not simulation, monotonic, wall or unknown", quote(s)), &at("clock.kind"))
+                    }
                 },
                 Some(x) => issues.error("clock_invalid", format!("clock.kind is {}, not a string", type_name(x)), &at("clock.kind")),
                 None => {}
@@ -407,11 +421,19 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
             issues.error("field_invalid", "seed must be an integer or a string", &at("seed"));
         }
     }
+    // Free-form metadata, echoed without its labels (removed above).
     if let Some(v) = o.get("build") {
         if v.is_string() || v.is_object() {
             echo.insert("build".into(), v.clone());
         } else {
             issues.error("field_invalid", "build must be a string or an object", &at("build"));
+        }
+    }
+    if let Some(v) = o.get("notes") {
+        if v.is_string() || v.is_object() || v.is_array() {
+            echo.insert("notes".into(), v.clone());
+        } else {
+            issues.error("field_invalid", "notes must be a string, an array or an object", &at("notes"));
         }
     }
     coordinates(o.get("coordinates"), &mut echo, issues, file);
@@ -420,11 +442,12 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
     match o.get("animations") {
         Some(Value::Array(a)) => {
             let mut names: Vec<String> = vec![];
+            let mut seen: HashSet<&str> = HashSet::new();
             for (i, x) in a.iter().enumerate() {
                 match x.as_str() {
                     Some(s) if !s.is_empty() => {
-                        if names.iter().any(|n| n == s) {
-                            issues.error("catalog_duplicate", format!("animation `{s}` is listed twice"), &at(&format!("animations[{i}]")));
+                        if !seen.insert(s) {
+                            issues.error("catalog_duplicate", format!("animation `{}` is listed twice", quote(s)), &at(&format!("animations[{i}]")));
                         } else {
                             names.push(s.to_string());
                         }
@@ -443,7 +466,7 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
         Some(Value::String(s)) if s == "sampled" => InactivePolicy::Sampled,
         Some(Value::String(s)) if s == "unknown" => InactivePolicy::Unknown,
         Some(x) => {
-            issues.error("inactive_policy_invalid", format!("inactive_policy {x} is not omitted, sampled or unknown"), &at("inactive_policy"));
+            issues.error("inactive_policy_invalid", format!("inactive_policy {} is not omitted, sampled or unknown", describe(x)), &at("inactive_policy"));
             InactivePolicy::Unknown
         }
         None => InactivePolicy::Unknown,
@@ -459,6 +482,16 @@ pub fn parse(v: &Value, file: &str, issues: &mut Issues) -> Manifest {
     capture(o.get("capture"), &mut m, &mut echo, issues, file);
     m.echo = echo;
     m
+}
+
+/// Warns about keys of `o` (at `path`) that motion/0.1 does not define.
+fn unknown_keys(o: &Map<String, Value>, path: &str, known: &[&str], issues: &mut Issues, file: &str) {
+    for k in o.keys() {
+        if !known.contains(&k.as_str()) {
+            let f = format!("{path}.{}", quote(k));
+            issues.warn("unknown_field", format!("{f} is not a motion/0.1 field; it is ignored"), &At::file(file).field(&f));
+        }
+    }
 }
 
 fn coordinates(v: Option<&Value>, echo: &mut Map<String, Value>, issues: &mut Issues, file: &str) {
@@ -477,12 +510,14 @@ fn coordinates(v: Option<&Value>, echo: &mut Map<String, Value>, issues: &mut Is
             ];
             let mut out = Map::new();
             for (k, x) in c {
-                let field = format!("coordinates.{k}");
+                let field = format!("coordinates.{}", quote(k));
                 match (allowed.iter().find(|a| a.0 == k), x) {
                     (Some((_, values)), Value::String(s)) if values.contains(&s.as_str()) => {
                         out.insert(k.clone(), x.clone());
                     }
-                    (Some((_, values)), _) => issues.error("coordinates_invalid", format!("{field} {x} is not one of {}", values.join(", ")), &at(&field)),
+                    (Some((_, values)), _) => {
+                        issues.error("coordinates_invalid", format!("{field} {} is not one of {}", describe(x), values.join(", ")), &at(&field))
+                    }
                     (None, Value::String(_)) if ["pivot", "space", "description"].contains(&k.as_str()) => {
                         out.insert(k.clone(), x.clone());
                     }
@@ -512,6 +547,7 @@ fn anchors(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>, i
             issues.error("anchor_invalid", format!("{f} is not an object"), &at(&f));
             continue;
         };
+        unknown_keys(o, &f, &["engine_s", "engine_f", "media_pts_s", "uncertainty_s", "reference", "description"], issues, file);
         let engine_s = o.get("engine_s").and_then(finite);
         let media = o.get("media_pts_s").and_then(finite);
         let unc = o.get("uncertainty_s");
@@ -575,18 +611,20 @@ fn regions(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>, i
         return;
     };
     let mut out = vec![];
+    let mut ids: HashSet<String> = HashSet::new();
     for (i, x) in a.iter().enumerate() {
         let f = format!("regions[{i}]");
         let Some(o) = x.as_object() else {
             issues.error("region_invalid", format!("{f} is not an object"), &at(&f));
             continue;
         };
+        unknown_keys(o, &f, &["id", "bbox_px", "bbox", "target", "description", "frames"], issues, file);
         let Some(id) = o.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             issues.error("region_invalid", format!("{f} needs a non-empty id"), &at(&format!("{f}.id")));
             continue;
         };
-        if m.region_ids.iter().any(|r| r == id) {
-            issues.error("region_duplicate", format!("region `{id}` is declared twice"), &at(&format!("{f}.id")));
+        if !ids.insert(id.to_string()) {
+            issues.error("region_duplicate", format!("region `{}` is declared twice", quote(id)), &at(&format!("{f}.id")));
             continue;
         }
         let px = o.get("bbox_px");
@@ -633,8 +671,14 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
         return;
     };
     let mut out = vec![];
+    let mut seen: HashSet<String> = HashSet::new();
     for (i, x) in a.iter().enumerate() {
         let f = format!("telemetry[{i}]");
+        let Some(o) = x.as_object() else {
+            issues.error("telemetry_invalid", format!("{f} is not an object"), &at(&f));
+            continue;
+        };
+        unknown_keys(o, &f, &["channel", "unit", "source", "description"], issues, file);
         let ch = x.get("channel").and_then(Value::as_str).filter(|s| !s.is_empty());
         let unit = x.get("unit").and_then(Value::as_str).filter(|s| !s.is_empty());
         let source = x.get("source").and_then(Value::as_str);
@@ -642,14 +686,18 @@ fn telemetry(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>,
             issues.error("telemetry_invalid", format!("{f} needs a channel name and a unit"), &at(&f));
             continue;
         };
-        if m.channels.iter().any(|c| c == ch) {
-            issues.error("telemetry_invalid", format!("channel `{ch}` is declared twice"), &at(&f));
+        if !seen.insert(ch.to_string()) {
+            issues.error("telemetry_invalid", format!("channel `{}` is declared twice", quote(ch)), &at(&f));
             continue;
         }
         let source = match source {
             Some(s @ ("engine" | "os" | "browser" | "recorder" | "device")) => s,
             Some(s) => {
-                issues.error("telemetry_invalid", format!("{f}.source `{s}` is not engine, os, browser, recorder or device"), &at(&format!("{f}.source")));
+                issues.error(
+                    "telemetry_invalid",
+                    format!("{f}.source `{}` is not engine, os, browser, recorder or device", quote(s)),
+                    &at(&format!("{f}.source")),
+                );
                 continue;
             }
             None => "unknown",
@@ -680,13 +728,13 @@ fn capture(v: Option<&Value>, m: &mut Manifest, echo: &mut Map<String, Value>, i
         None => {}
         Some(Value::Object(o)) => {
             for (k, x) in o {
-                let f = format!("capture.{k}");
+                let f = format!("capture.{}", quote(k));
                 match fields.iter().find(|a| a.0 == k) {
                     Some((_, values)) => match x.as_str() {
                         Some(s) if values.contains(&s) => {
                             out.insert(k.clone(), x.clone());
                         }
-                        _ => issues.error("capture_invalid", format!("{f} {x} is not one of {}", values.join(", ")), &at(&f)),
+                        _ => issues.error("capture_invalid", format!("{f} {} is not one of {}", describe(x), values.join(", ")), &at(&f)),
                     },
                     None if ["target", "recorder", "description"].contains(&k.as_str()) => match x.as_str() {
                         Some(_) => {

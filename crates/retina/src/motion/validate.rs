@@ -159,7 +159,7 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
     if let Some(v) = &video {
         media_frames = Some(v.frames.len());
         media_size = Some((v.width, v.height));
-        media_range = v.frames.first().zip(v.frames.last()).map(|(a, b)| (a.pts_s, b.pts_s + b.dur as f64 / v.timescale as f64));
+        media_range = v.frames.first().zip(v.frames.last()).map(|(a, b)| (a.pts_s, b.pts_s + v.secs(b.dur)));
         media = v.report(o.timeline);
     }
     if let Value::Object(mm) = &mut media {
@@ -223,7 +223,7 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
                 if b.len() == 4 && (b[0] < 0.0 || b[1] < 0.0 || b[0] + b[2] > sz.0 as f64 || b[1] + b[3] > sz.1 as f64) {
                     issues.warn(
                         "region_outside_media",
-                        format!("region `{}` reaches outside the {}x{} media", r["id"].as_str().unwrap_or(""), sz.0, sz.1),
+                        format!("region `{}` reaches outside the {}x{} media", super::quote(r["id"].as_str().unwrap_or("")), sz.0, sz.1),
                         &At::file(&manifest_file).field("regions"),
                     );
                 }
@@ -272,6 +272,14 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
         ),
         None => json!({}),
     };
+    // Coverage, never-triggered animations and inactivity are inferred only from a complete
+    // trace of a valid session: an error anywhere (a rejected row, a bad manifest) withholds them.
+    let valid = !issues.has_errors();
+    let basis: trace::Basis = match (complete, valid) {
+        (true, true) => Ok(()),
+        (false, _) => Err("the trace is incomplete: an animation may have run, or an object been active, where the trace has no usable rows"),
+        (true, false) => Err("the session is invalid: nothing is inferred from a trace that failed validation"),
+    };
     let claims = json!({
         "interactive_performance": match m.mode {
             Mode::FixedOffscreen => "not_supported: a fixed-step offscreen capture shows authored motion; it cannot show runtime stalls, frame pacing or device performance",
@@ -279,10 +287,14 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
             _ => "unknown",
         },
         "causality": "not_established: this version reads timing and declarations; it does not attribute visible changes to inputs, the application or the recorder",
-        "event_coverage": if tr.is_none() { "unknown: no event trace" } else if complete { "complete trace" } else { "unknown: the trace is incomplete" },
+        "event_coverage": match (&tr, basis) {
+            (None, _) => "unknown: no event trace",
+            (Some(_), Ok(())) => "complete trace",
+            (Some(_), Err(_)) if !complete => "unknown: the trace is incomplete",
+            (Some(_), Err(_)) => "unknown: the session is invalid",
+        },
     });
 
-    let valid = !issues.has_errors();
     let mut declared = m.echo.clone();
     declared.remove("clock");
     let report = json!({
@@ -299,9 +311,10 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
         "declared": declared,
         "media": media,
         "trace": trace_report.unwrap_or(Value::Null),
-        "animations": trace::animations(tr.as_ref(), &m, complete),
+        "animations": trace::animations(tr.as_ref(), &m, basis),
         "inputs": tr.as_ref().map(trace::inputs),
-        "objects": tr.as_ref().map(|t| trace::objects(t, &m, complete)),
+        "inputs_count": tr.as_ref().map(|t| json!({"total": t.gestures.len(), "listed": t.gestures.len().min(trace::MAX_LISTED)})),
+        "objects": tr.as_ref().map(|t| trace::objects(t, &m, basis)),
         "telemetry": telemetry,
         "alignment": alignment,
         "checks": checks,
@@ -364,20 +377,39 @@ pub fn text(r: &Value) -> String {
     let a = &r["animations"];
     if let Some(runs) = a["runs"].as_array() {
         if !runs.is_empty() {
-            s.push_str(&format!("  animation runs: {}\n", runs.len()));
-            for x in runs {
-                s.push_str(&format!("    {} run {}: {}\n", x["id"].as_str().unwrap_or("?"), x["run"], x["status"].as_str().unwrap_or("?")));
+            const SHOWN: usize = 20;
+            s.push_str(&format!("  animation runs: {}\n", a["runs_total"].as_u64().unwrap_or(runs.len() as u64)));
+            for x in runs.iter().take(SHOWN) {
+                let o = x["overlapped"]["count"].as_u64().unwrap_or(0);
+                s.push_str(&format!(
+                    "    {} run {}: {}{}\n",
+                    x["id"].as_str().unwrap_or("?"),
+                    x["run"],
+                    x["status"].as_str().unwrap_or("?"),
+                    if o > 0 { format!(" (started while {o} other run(s) of it were open)") } else { String::new() }
+                ));
+            }
+            let total = a["runs_total"].as_u64().unwrap_or(runs.len() as u64);
+            if total > SHOWN as u64 {
+                s.push_str(&format!("    ... {} more (see --json)\n", total - SHOWN as u64));
             }
         }
     }
     s.push_str(&format!(
-        "  coverage: {}{}\n",
+        "  coverage: {}{}{}\n",
         a["coverage"].as_str().unwrap_or("unknown"),
         match a["never_triggered"].as_array() {
             Some(n) if !n.is_empty() => format!(", never triggered: {}", n.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
-            _ => String::new(),
-        }
+            Some(_) => ", every declared animation was observed".to_string(),
+            None => String::new(),
+        },
+        a["coverage_unknown_because"].as_str().map(|w| format!(" ({w})")).unwrap_or_default()
     ));
+    if let Some(why) = r["objects"]["silence_unknown_because"].as_str() {
+        s.push_str(&format!("  object silence: unknown ({why})\n"));
+    } else if let Some(m) = r["objects"]["silence_means"].as_str() {
+        s.push_str(&format!("  object silence: {m}\n"));
+    }
     for e in r["errors"].as_array().into_iter().flatten() {
         s.push_str(&format!("  error {}: {}\n", e["code"].as_str().unwrap_or(""), e["message"].as_str().unwrap_or("")));
     }

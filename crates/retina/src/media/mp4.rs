@@ -245,6 +245,20 @@ pub struct Track {
     /// Matroska BlockAdditional of id 1 per sample (the alpha channel of VP8/VP9): offset and
     /// size, size 0 for none. Empty when no sample has one.
     pub adds: Vec<(u64, u32)>,
+    /// Matroska video only: the file's own clock, which `timescale` (1/90000) rounds. For reports
+    /// that must show the stored timestamps (`retina motion`); nothing else reads it.
+    pub native: Option<NativeClock>,
+}
+
+/// A Matroska track's clock as stored: TimestampScale (nanoseconds per tick) and, per sample in
+/// decode order, its block timestamp and its duration in those ticks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeClock {
+    pub ns_per_tick: u64,
+    /// Block timestamps (cluster timestamp plus the block's offset), ticks.
+    pub pts: Vec<i64>,
+    /// BlockDuration or DefaultDuration, else the time to the next frame, rounded to ticks.
+    pub dur: Vec<i64>,
 }
 
 impl Track {
@@ -880,6 +894,7 @@ fn parse_trak(b: &[u8], file_size: u64, budget: &mut u64) -> Result<Option<Track
         language,
         timestamp_jump: None,
         adds: vec![],
+        native: None,
     }))
 }
 

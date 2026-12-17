@@ -6,7 +6,7 @@ A motion session describes one captured interaction: the recording, the clock it
 
 The reader keeps three things apart:
 
-1. **Media timing.** The presentation timestamps the container stores, in its own time base. Variable spacing and a nonzero first timestamp stay as they are.
+1. **Media timing.** The presentation timestamps the container stores, in its own time base: the track's timescale for MP4 and MOV, and the file's TimestampScale for Matroska and WebM. Variable spacing and a nonzero first timestamp stay as they are.
 2. **Declarations.** What the manifest says about the clock, coordinates, regions, telemetry and capture.
 3. **The trace.** What the engine recorded, row by row.
 
@@ -67,21 +67,24 @@ If a manifest has no `media` field, `--media PATH` pairs a video with it for one
 | `mode` | Required. `fixed_offscreen` checks authored motion rendered at a fixed step. `realtime_device` records live playback with a live clock. `imported` describes a recording or export whose timing does not come from an engine step. |
 | `clock` | `simulation`, `monotonic`, `wall` or `unknown`, or `{"kind": ..., "description": ...}`. Free text alone is a description. Under `fixed_offscreen`, that implies `simulation`, and the report says the kind came from the mode (`kind_source: "mode"`). Otherwise the kind is unknown. `fixed_offscreen` with a live clock is an error, and so is a live mode with `simulation`. |
 | `step_num`, `step_den` | Required by `fixed_offscreen`. Seconds per engine frame = `step_num / step_den`. Engine frame `f` (zero based) is at `f × step` seconds of engine time. A live mode with a step is an error: record elapsed `t` instead. |
-| `frames` | The number of engine frames rendered. The trace is complete only when this is declared and every frame from 0 to `frames - 1` has rows or a marked gap. |
+| `frames` | The number of engine frames rendered. The trace is complete only when this is declared, every frame from 0 to `frames - 1` has rows, no frame is marked as a gap and no row was rejected (see [Coverage and inference](#coverage-and-inference)). |
 | `media` | A relative path inside the session directory. It can name an MP4, MOV, WebM or MKV video, or an image sequence such as `frames/%06d.png`. A sequence keeps its own file numbers. A missing number is a dropped output and stays a gap. The sequence takes its times from the fixed step, if one is given. |
 | `events` | A relative path to the trace. |
 | `viewport`, `logical_viewport` | The rendered size in pixels and the size of the coordinate space used by the trace. |
 | `coordinates` | Either a description or `{origin, units, pivot, angle, y, space, description}`. Use `top_left`, `bottom_left` or `center` for `origin`. Use `px`, `logical_px` or `normalized` for `units`. Use `degrees_cw`, `degrees_ccw`, `radians_cw` or `radians_ccw` for `angle`. Use `down` or `up` for `y`. |
 | `sample_phase`, `sample` | When in the frame the engine sampled its objects, as a keyword and as a description. |
 | `animations` | The catalog of animations the build can play. Without it, coverage is unknown. |
-| `inactive_policy` | Describes what a frame without an object's sample means. `omitted`: inactive objects are left out. Silence means inactive only when the trace is complete. `sampled`: every object is sampled every frame, so silence is a missing sample. `unknown` is the default. A description in `sample` is not a declaration. |
-| `anchors` | `[{engine_s, engine_f?, media_pts_s, uncertainty_s, reference}]` are moments matched between the engine and the media, each with an error bound. An anchor without `uncertainty_s` is an error. One anchor can only inform an offset. Drift needs more. |
+| `inactive_policy` | Describes what a frame without an object's sample means. `omitted`: inactive objects are left out. `sampled`: every object is sampled every frame, so silence is a missing sample. Either is applied only when the trace is complete and the session valid; otherwise silence is unknown. `unknown` is the default. A description in `sample` is not a declaration. |
+| `anchors` | `[{engine_s, engine_f?, media_pts_s, uncertainty_s, reference, description?}]` are moments matched between the engine and the media, each with an error bound. An anchor without `uncertainty_s` is an error. One anchor can only inform an offset. Drift needs more. |
 | `regions` | `[{id, bbox_px \| bbox, target?, frames?, description?}]` lists named areas. `bbox_px` uses media pixels. `bbox` uses the manifest's coordinates. Each box is `[x, y, width, height]`. `frames` is `[first, end)` in engine frames. |
-| `telemetry` | `[{channel, unit, source}]` declares channels. Use `engine`, `os`, `browser`, `recorder` or `device` for `source`. A trace row on an undeclared channel is an error. |
+| `telemetry` | `[{channel, unit, source, description?}]` declares channels. Use `engine`, `os`, `browser`, `recorder` or `device` for `source`. A trace row on an undeclared channel is an error. |
 | `capture` | `{source, scope, permission, instrumentation, target?, recorder?}`. Anything left out is `unknown`. A session with media and `permission: "denied"` is an error. |
-| `mapping`, `seed`, `build`, `description`, `notes` | Kept as given. `mapping` is not applied: engine frames are never mapped to video positions in this version. |
+| `mapping`, `seed`, `description` | Echoed in `declared`. `mapping` is not applied: engine frames are never mapped to video positions in this version. |
+| `build`, `notes` | Free-form metadata: `build` is a string or an object, `notes` a string, an array or an object. Echoed in `declared` without any evaluation label inside them. |
 
-Unknown fields are warnings, for compatibility with later versions. Evaluation labels are errors in a manifest or trace: `label`, `labels`, `expected`, `expectation`, `expectations`, `expected_defects`, `ground_truth`, `fault`, `faults`, `injected`, `injected_faults` and `defect`. Keep labels in their own file. The validator does not read files that the session does not reference.
+Unknown fields are warnings, for compatibility with later versions: at the top level and inside `clock`, `coordinates`, `regions[]`, `anchors[]`, `telemetry[]` and `capture`. Anything inside `build`, `notes` and unknown fields is not interpreted.
+
+Evaluation labels are errors at any depth of the manifest and of every trace row, including inside `build`, `notes`, arrays and unknown fields. The label keys are `label`, `labels`, `expected`, `expectation`, `expectations`, `expected_defects`, `ground_truth`, `fault`, `faults`, `injected`, `injected_faults` and `defect`. Each error names the key's path (such as `build.meta[1].expected`) but never its value. The manifest is read with every label key and its contents removed, so no label value reaches the report, valid or not. A trace row with a label is rejected whole. Keep labels in their own file. The validator does not read files that the session does not reference.
 
 ### File references
 
@@ -95,7 +98,16 @@ Unknown fields are warnings, for compatibility with later versions. Evaluation l
 - symbolic links whose real path leaves the session directory;
 - directories, FIFOs and devices.
 
-Nothing is downloaded or executed. The manifest may be at most 1 MiB. The trace may be at most 512 MiB, with 1 MiB per line and 20 million rows.
+Nothing is downloaded or executed. A hard link to a file outside the session directory cannot be told from a file inside it and is read.
+
+### Limits
+
+Memory, time and the report grow at most linearly with the input, within these limits:
+
+- The manifest may be at most 1 MiB. The trace may be at most 512 MiB, with 1 MiB per line and 20 million rows.
+- A name in the trace (an animation id, a run or pointer id, an object, a target, an easing, a gap reason, a marker name) may be at most 256 bytes; a longer one rejects its row (`name_too_long`). Distinct names may total 16 MiB.
+- At most 100,000 each of animation runs, inputs, objects and marked gaps are kept; the next one rejects its row (`trace_too_large`). At most 100,000 unmarked gaps and markers are kept; later ones are counted (`unmarked_gap_count` becomes `null`, markers stay in `by_ev`).
+- The report lists the first 10,000 runs, inputs and objects (by name), the first 1,000 gaps of each kind and up to 200 errors and warnings, with counts of them all. Unknown `ev` names are counted under at most 64 names. Input text quoted in a message is cut at 64 bytes.
 
 ## The trace (`events.jsonl`)
 
@@ -118,7 +130,7 @@ The trace has one JSON object per line, in engine order. Frame ids `f` and times
 | `obj`, `sample`, or absent with `obj` | An object sample. `obj` is the object's stable id. `x`, `y` are local coordinates, `sx`, `sy` scale factors, `rot` the angle and `a` alpha in [0, 1]. `vis` is a boolean visibility flag. `bbox_px` is the box in media pixels. A field left out or `null` is unknown, never zero. A visibility flag alone cannot establish what is visible after compositing. |
 | `down`, `up`, `tap`, `cancel` | `down` is a press. `up`, `tap` and `cancel` release it on the same `pointer` (an integer or string, default 0). A `tap` written alone is a release whose press time is unknown. Optional fields are `x`, `y` or `bbox_px`, and a stable `target`. |
 | `consume` | The application consumed the last input on that pointer. `target` is the consumer. Consumption is reported on its own frame, separate from press and release. |
-| `anim_start`, `anim_end` | `id` is the animation's name. `run` is an integer or string, one per instance. Use a distinct run for repeated or overlapping instances. `dur` is the declared duration in seconds. Optional fields are `ease` and a stable `target` (or `obj`). `interrupted` is read on `anim_end` and ignored, with a warning, on `anim_start`. |
+| `anim_start`, `anim_end` | `id` is the animation's name. `run` is an integer or string, one per instance; `1` and `"1"` are different runs. Use a distinct run for repeated or overlapping instances. `dur` is the declared duration in seconds. Optional fields are `ease` and a stable `target` (or `obj`). `interrupted` is read on `anim_end` and ignored, with a warning, on `anim_start`. |
 | `gap` | `f` and `frames` mark engine frames the trace did not record. A gap must be written before those frames. |
 | `telemetry` | `channel` must be declared in the manifest. `value` is a number, or `null` when the measurement is missing. |
 | `marker` | `name` labels a synchronisation point. |
@@ -140,8 +152,16 @@ Animation coverage:
 - `declared`: the catalog;
 - `observed`: animations with a start or end row;
 - `not_observed`: declared but not observed;
-- `never_triggered`: listed only when the catalog is present and the trace is complete; otherwise it is `null`, with `coverage: "unknown"` and the reason;
+- `never_triggered`: listed only when the catalog is present, the trace is complete and the session is valid; otherwise it is `null`, with `coverage: "unknown"` and the reason;
 - `undeclared`: observed but not in the catalog.
+
+Each run reports `overlapped`: `count`, the exact number of other runs of the same animation that were open when it started; `sample`, the run ids of at most four of them, the earliest started; and `truncated`, whether `count` is larger than the sample.
+
+### Coverage and inference
+
+A row the reader cannot use is rejected whole and counted once in `trace.bad_rows`, however many errors it raised: bad JSON, a bad stamp or order, a label, or an invalid field of a sample, an input, a run, a gap, a telemetry value or a marker. The trace is complete only when it was read to its end with no error, no rejected row, no marked or unmarked gap, every declared frame present and every row carrying `f`.
+
+`never_triggered`, `coverage: "complete"`, `claims.event_coverage: "complete trace"` and object silence meaning `inactive` or `missing_sample` are inferred only from a complete trace of a valid session. When the session has any error, even outside the trace, they are withheld: coverage and silence are `unknown`, with the reason in `coverage_unknown_because` and `silence_unknown_because`. The text output says the same.
 
 ## The report
 
@@ -151,18 +171,29 @@ Animation coverage:
 | --- | --- |
 | `valid` | Whether the session passed validation. Errors make it false. Warnings do not. |
 | `mode`, `clock`, `declared` | The manifest as understood. `declared` echoes the manifest with defaults made explicit. |
-| `media` | `kind`, `container`, `codec`, `width`, `height`, `time_base` such as `1/90000`, `first_pts`, `first_pts_s`, `first_cts`, `last_pts_s`, `end_s`, `edit_list` and `intervals`. `intervals` includes `constant`, `min_s`, `max_s` and the most common spacings in ticks. `origin` is `manifest`, `cli` or `input`. `--timeline` adds `pos`, `sample`, `pts`, `pts_s`, `cts`, `dur` and `key` for every frame. `pos` is the index in presentation order, the numbering used by `retina inspect --frame`. `pts` is the presentation time in ticks, which `retina probe` prints for the packet. `cts` is the stored composition time before any edit list. Matroska times are read as 1/90000 ticks. |
-| `trace` | Rows, rows per `ev`, engine frames (`first`, `last`, `with_rows`, `max_rows_per_frame`, `declared`), marked and unmarked gaps, `complete` and `incomplete_because`. The report lists the first 1000 gaps of each kind. `unmarked_gap_count` is `null` when more than 100000 were found. |
-| `animations` | Catalog, coverage, status counts and every run with its start and end (`f`, `t`, `line`). |
-| `inputs` | One entry per gesture: `press`, `release`, `release_kind`, `consumed`, `consumer`, `target`, `position` and `status`. |
-| `objects` | One entry per object: samples, frames with samples, silent frames and what they mean (`inactive`, `missing_sample` or `unknown`), plus fields that were missing. |
+| `media` | `kind`, `container`, `codec`, `width`, `height`, `time_base`, `timestamp_scale_ns` (Matroska and WebM), `first_pts`, `first_pts_s`, `first_cts`, `last_pts`, `last_pts_s`, `end_s`, `edit_list` and `intervals`. See [Media timestamps](#media-timestamps). `origin` is `manifest`, `cli` or `input`. `--timeline` adds `pos`, `sample`, `pts`, `pts_s`, `cts`, `dur` and `key` for every presented frame. |
+| `trace` | Rows used, rows per `ev`, `bad_rows`, `errors`, engine frames (`first`, `last`, `with_rows`, `max_rows_per_frame`, `declared`), marked and unmarked gaps, `complete` and `incomplete_because`. The report lists the first 1000 gaps of each kind. `unmarked_gap_count` is `null` when more than 100000 were found. |
+| `animations` | Catalog, coverage, status counts, `runs_total`, `runs_listed` and the listed runs with their start and end (`f`, `t`, `line`) and `overlapped`. |
+| `inputs`, `inputs_count` | One entry per listed gesture: `pointer`, `press`, `release`, `release_kind`, `consumed`, `consumer`, `target`, `position` and `status`; `inputs_count` has `total` and `listed`. |
+| `objects` | `tracks_total`, `tracks_listed` and one entry per listed object: samples, frames with samples, silent frames and what they mean (`inactive`, `missing_sample` or `unknown`), plus fields that were missing. |
 | `telemetry` | One entry per declared channel: values and missing measurements. |
 | `alignment` | `not_performed`, with what the anchors would allow. |
 | `checks` | Declared engine frames compared with media frames, and the viewport compared with the media size. These compare counts only. |
 | `claims` | What this capture cannot establish. A fixed step cannot show interactive performance. Causality is not established. Event coverage is reported when it can be known. |
 | `errors`, `warnings` | Up to 200 each, as `{code, message, file?, line?, field?}`. `issue_counts` counts every issue. |
 
-The text output, without `--json`, is a short summary of the same.
+The text output, without `--json`, is a short summary of the same: the first 20 runs, coverage with its reason, object silence, errors and warnings.
+
+### Media timestamps
+
+Every tick count of `media` is in `time_base`, `num/den` seconds per tick in lowest terms:
+
+- MP4 and MOV: 1 over the track's timescale. `pts` has the edit list applied and `cts` is the stored composition time before it. For presented frames, `pts` is the packet time that ffprobe and `retina probe` print. Samples an edit list hides are not listed; `retina probe` lists their packets, with negative times.
+- Matroska and WebM: the file's TimestampScale over 10^9 (1/1000 for the usual 1 ms ticks; 333333/1000000000 for a scale of 333,333 ns). `pts` and `cts` are the block timestamps as stored. Durations are BlockDuration or DefaultDuration, else the time to the next frame, rounded to the tick. ffprobe prints the same `pts`. `retina probe` prints Matroska in 1/1000 whatever the scale, so it matches only at the usual 1 ms scale. Retina's other commands read Matroska in 1/90000 ticks; this report does not.
+
+`intervals` holds the spacing between consecutive presented frames: `min_ticks`, `max_ticks`, `min_s`, `max_s`, the number of distinct spacings and the most common ones. `constant` is true when the spacings differ by at most one tick (`tolerance_ticks`): a clock that cannot hold the frame period (30 fps at 1 ms ticks is 33 and 34 ms) rounds every time to its tick. A genuine variation of one tick or less cannot be told from that rounding and is reported as constant.
+
+`pos` is a frame's index in presentation order, the numbering of `retina inspect --frame`. It is not an engine frame id.
 
 ### Exit status
 
@@ -180,7 +211,7 @@ The text output, without `--json`, is a short summary of the same.
 | Manifest | `manifest_malformed`, `manifest_not_object`, `manifest_too_large`, `schema_missing`, `schema_unsupported`, `mode_missing`, `mode_invalid`, `clock_invalid`, `clock_mode_conflict`, `step_missing`, `step_invalid`, `step_with_live_clock`, `frames_invalid`, `viewport_invalid`, `coordinates_invalid`, `field_invalid`, `catalog_invalid`, `catalog_duplicate`, `inactive_policy_invalid`, `anchor_invalid`, `anchor_uncertainty_missing`, `region_invalid`, `region_duplicate`, `telemetry_invalid`, `capture_invalid`, `capture_permission_denied`, `label_in_runtime_input` |
 | References | `path_invalid`, `path_empty`, `path_too_long`, `path_control_character`, `path_scheme`, `path_backslash`, `path_absolute`, `path_parent`, `path_pattern`, `path_missing`, `path_unreadable`, `path_escapes`, `path_not_file`, `path_not_directory` |
 | Media | `media_unreadable`, `media_empty` |
-| Trace | `trace_unreadable`, `trace_too_large`, `line_too_long`, `line_not_utf8`, `row_malformed`, `row_not_object`, `frame_invalid`, `time_invalid`, `event_invalid`, `stamp_missing`, `order_invalid`, `sample_invalid`, `input_invalid`, `anim_invalid`, `run_duplicate_start`, `gap_invalid`, `telemetry_undeclared` |
+| Trace | `trace_unreadable`, `trace_too_large`, `line_too_long`, `line_not_utf8`, `row_malformed`, `row_not_object`, `frame_invalid`, `time_invalid`, `event_invalid`, `stamp_missing`, `order_invalid`, `sample_invalid`, `input_invalid`, `anim_invalid`, `field_invalid`, `name_too_long`, `run_duplicate_start`, `gap_invalid`, `telemetry_undeclared`, `telemetry_invalid`, `label_in_runtime_input` |
 
 | Warning code | When |
 | --- | --- |
@@ -204,8 +235,9 @@ The text output, without `--json`, is a short summary of the same.
 - A `fixed_offscreen` capture shows authored motion. It cannot show runtime stalls, frame pacing or device performance. The engine's fixed step is a declaration, not a measurement of when frames were presented.
 - Validation attributes no visible change to an input, the application or the recorder.
 - Engine frame ids and video positions are reported side by side but never mapped. Equal counts are only a count. Alignment with anchors and their uncertainty is RM-02.
-- Silence in the trace means inactivity only when `inactive_policy` is `omitted` and the trace is complete.
-- `never_triggered` requires a catalog and a complete trace. Otherwise, coverage is unknown.
+- Silence in the trace means inactivity only when `inactive_policy` is `omitted`, the trace is complete and the session valid.
+- `never_triggered` requires a catalog, a complete trace and a valid session. Otherwise, coverage is unknown.
+- Constant spacing is judged to one tick of the media's own time base.
 - A bare video has unknown clock, events, coverage and cause.
 
 The RM-01 baseline, with synthetic sessions, labels and observations from Retina 0.8.2, is in [bench/motion/rm01](../bench/motion/rm01/README.md).

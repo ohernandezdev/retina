@@ -24,6 +24,9 @@ import guard
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE = os.path.join(ROOT, "bench", "motion", "rm01", "baseline-v0.8.2.json")
+# SHA-256 of the official retina-x86_64-unknown-linux-gnu 0.8.2 binary: a development build also
+# says `retina 0.8.2`, so the version alone cannot tell them apart.
+PINNED_SHA256 = "bdd0b3f8a25451f1bfb620a7ebc3de22f7b5a6b73b8044e08b7d6a69cd0f52bf"
 VIDEOS = ["bare", "clean-a", "clean-b", "interrupt", "repeat-overlap", "vfr-offset", "no-anchors"]
 PROBE = ["probe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=codec_name,time_base,start_time,duration,nb_frames,r_frame_rate,avg_frame_rate:packet=pts,duration", "-of", "json"]
@@ -92,6 +95,8 @@ def build(args):
     pinned = {"version": version.strip(), "sha256": sha256(args.pinned)}
     if not pinned["version"].startswith("retina 0.8.2"):
         raise SystemExit(f"the pinned binary is {pinned['version']!r}, not retina 0.8.2")
+    if pinned["sha256"] != PINNED_SHA256:
+        raise SystemExit(f"the pinned binary's SHA-256 is {pinned['sha256']}, not the official 0.8.2 Linux binary's {PINNED_SHA256}")
     cases = {}
     for c in labels["cases"]:
         name = c["case"]

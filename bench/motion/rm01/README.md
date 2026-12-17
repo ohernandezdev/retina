@@ -90,7 +90,9 @@ These are raw observations from the pinned release, which has no motion session 
 | `no-anchors` | PASS | 1/30000, 20 frames | — |
 | `gaps` | Not run: an image sequence | — | — |
 
-The packet `pts` values printed by 0.8.2 `probe` match the `pts` values in `retina motion validate --timeline` for every frame. `cargo test --test motion` checks the same agreement with the build's own probe.
+The packet `pts` values printed by 0.8.2 `probe` match the `pts` values in `retina motion validate --timeline` for every frame of these MP4 cases. `cargo test --test motion` checks the same agreement with the build's own probe, for MP4 and for Matroska at the usual 1 ms TimestampScale. At other scales `retina probe` prints Matroska in 1/1000 while `motion validate` and ffprobe keep the file's ticks; see [Media timestamps](../../../docs/motion-session.md#media-timestamps).
+
+The baseline was refrozen once after the first review. The only change is `cases.invalid-label-trace.motion_validate.trace.rows`, from 1 to 0: a trace row carrying a label is now rejected whole and counted in `bad_rows` instead of being read. The labels, the expected error code and every 0.8.2 observation are unchanged.
 
 ## Limitations
 

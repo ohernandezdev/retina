@@ -209,19 +209,24 @@ The format: docs/motion-session.md.";
 
 const MOTION_VALIDATE_HELP: &str = "Reads a session: session.json (or its directory), the media it names and its optional
 events.jsonl, or a video on its own. Reports, without changing any file:
-  media      the presentation timestamps as stored: time base, first and last times,
-             frame spacing (constant or variable); --timeline lists every frame
+  media      the presentation timestamps as stored, in the media's own time base (the MP4
+             timescale; the Matroska/WebM TimestampScale): first and last times, frame
+             spacing (constant when it varies by at most one tick); --timeline lists every
+             presented frame
   clock      simulation (fixed step) or a live clock, and where that was said
   trace      rows, engine frames, marked and unmarked gaps, whether it is complete
-  animations runs per (id, run): completed, interrupted, ended, incomplete, start_unseen;
-             declared, observed and never triggered (unknown without a catalog and a
-             complete trace)
+  animations runs per (id, run): completed, interrupted, ended, incomplete, start_unseen,
+             each with how many runs of it were open when it started; declared,
+             observed and never triggered
   inputs     press, release (up, tap or cancel) and consumption, each with its frame
-  objects    per object: samples, and what a frame without a sample means (inactive only
-             when the manifest declares inactive_policy omitted and the trace is complete)
+  objects    per object: samples, and what a frame without a sample means
   alignment  not performed: what the anchors would allow
   claims     what this capture cannot establish (performance from a fixed step, causality)
-Engine frame ids (f) are never video positions (pos). Missing values stay null.
+Never triggered, complete coverage and inactivity are inferred only from a complete trace
+(no rejected row, no gap) of a valid session; otherwise they are unknown. Engine frame ids
+(f) are never video positions (pos). Missing values stay null. Evaluation labels (expected,
+ground_truth, injected, ...) are refused at any depth and never printed. Long lists are cut
+at 10,000 entries with their totals.
 
 File references in the manifest are relative paths inside the session directory: absolute
 paths, `..`, URLs and symbolic links leading out are refused. Nothing is downloaded or run.
