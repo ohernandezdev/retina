@@ -1084,8 +1084,13 @@ fn releases(p: P) -> Vec<Case> {
             rows.sort_by_key(|x| x["f"].as_u64().unwrap());
             c.trace = Some(TraceSpec { rows, animations: vec![], anchors: if r.anchors { anchors.clone() } else { vec![] } });
         }
+        // A row is keyed by the region the gesture's target names and the gesture's pointer, as
+        // far as the session shows them: without a trace there is no pointer, and a target that
+        // no region (or two) declares names no region.
+        let region = if matches!(r.status, "no_region" | "ambiguous_owner") { Value::Null } else { json!("r1") };
+        let pointer = if r.trace { json!(0) } else { Value::Null };
         c.releases.push(
-            json!({"region": "r1", "pointer": 0, "status": r.status, "release_kind": r.kind, "release_frame": 20, "first_return": r.first, "settle": r.settle}),
+            json!({"region": region, "pointer": pointer, "status": r.status, "release_kind": r.kind, "release_frame": 20, "first_return": r.first, "settle": r.settle}),
         );
         if r.second {
             c.releases

@@ -85,7 +85,7 @@ These definitions are the truth's, set from the renderer's own state:
 - `layer_lag`: the leader, the follower and the lag in frames.
 - A truth event marked `abstain` must not be claimed: its identity is not observable from the pixels.
 - An event's box is its region's layer box at `first` (where it is, or would be when it is not drawn); a global event's is the picture.
-- Releases: `returned` with the first frame whose pair shows the control changing after the release (`first_return`) and the first frame from which it stays still until the end (`settle`); `no_return`, `not_visible`, `no_region` (the gesture's target is declared by no region), `ambiguous_owner` (by two), `no_trace`, `unaligned`.
+- Releases: one row per release, keyed by the region its gesture's target names and by its pointer: `returned` with the first frame whose pair shows the control changing after the release (`first_return`) and the first frame from which it stays still until the end (`settle`); `no_return`, `not_visible`, `no_region` (the gesture's target is declared by no region: the row names no region), `ambiguous_owner` (by two: no region either), `unaligned`. Without a trace, one row per region that declares a target, with no pointer: `no_trace`.
 - Claims: `visible` (the declared motion is seen, with its visible duration), `not_visible` (the region is visible and still throughout), `unknown` (the region is not observable during part of the run).
 
 ## What the scorer reads from a report
