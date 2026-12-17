@@ -14,6 +14,7 @@ pub mod fixtures;
 pub mod overhead;
 pub mod paths;
 pub mod rm02;
+pub mod rm03;
 pub mod session;
 pub mod timing;
 pub mod trace;

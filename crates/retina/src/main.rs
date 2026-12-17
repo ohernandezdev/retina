@@ -669,7 +669,7 @@ enum Cmd {
     /// Retina Motion set (motion-rm01) or the repeat evidence controls (repeats-m05).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "repeats-m05"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "repeats-m05"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
@@ -1067,6 +1067,9 @@ fn run(cli: Cli) -> Result<()> {
             } else if scenario == retina::motion::rm02::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::motion::rm02::write_set(&out)?;
+            } else if scenario == retina::motion::rm03::SCENARIO {
+                anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
+                retina::motion::rm03::write_set(&out)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;

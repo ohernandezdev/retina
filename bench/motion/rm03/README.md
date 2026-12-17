@@ -1,0 +1,108 @@
+# RM-03 synthetic scenes and evaluation
+
+These scenes belong to [Retina Motion RM-03](../../../docs/retina-motion.md#rm-03--separate-camera-motion-from-local-motion). They are drawn by an instrumented fixed-step 2-D renderer in code (`crates/retina/src/motion/rm03.rs`). Nothing is recorded from a real application, and nothing here is a benchmark claim: the scenes exist to test the estimator against transforms that are known exactly. Results depend on the machine and are not published here.
+
+```sh
+retina gen --scenario motion-rm03 --seed 1 --out rm03
+retina motion regions rm03/pan --target r1 --json
+python3 scripts/motion_rm03_eval.py --retina target/release/retina --work rm03-eval
+cargo test -p retina --test motion_regions
+```
+
+## What the estimator gets, and what it never gets
+
+The renderer writes three things per scene:
+
+- `rm03/<scene>/clip.webm` (or `clip.mp4`): the pictures, with their presentation timestamps.
+- `rm03/<scene>/session.json`: a `motion/0.1` manifest with the media, its timing (a fixed step, or `imported` for the variable-rate scene) and **neutral region boxes** (`r1`, `r2`): each object's box at the first frame, in media pixels (`bbox_px`). No name, role, trajectory or mask.
+- `rm03/labels/<scene>.json`: the truth, for evaluation only. No session references it and no command reads it. It holds, per frame, the camera (zoom, roll, the world point at the pivot), each object's screen transform (`sigma`, `o`), its visible and in-picture shares (counted from the renderer's own coverage), and, per pair, the background's true similarity transform (or why there is none: `cut`, `parallax`, `perspective`, `roll`), each object's, and what an honest estimator should do (`expect`).
+
+The command line gets only the session (or the video) and the region ids with their roles (`--target r1 --reference r2`, from `labels/index.json`'s `cli`). The `motion_regions` test changes and deletes every label file between two runs and checks that the reports are byte-identical (except the timing field).
+
+## Renderer conventions
+
+- Screen space is media pixels: the origin at the top-left corner, x right, y down. Pixel `(i, j)` covers `[i, i+1) x [j, j+1)` and averages 2x2 samples at `i + 0.25` and `i + 0.75`.
+- The camera projects `screen = zoom * R(roll) * (world - c) + pivot`: `c` is the world point shown at `pivot`, so a zoom keeps the pivot still. An off-centre pivot gives an off-centre zoom.
+- A sprite is a rectangle in local units placed by its centre: `screen = sigma * local + o`. World sprites move with the camera; screen sprites (UI) do not.
+- Frame `k` shows the state at its presentation time `t_k`, after animation and before rendering.
+
+A unit test (`rm03::tests::exported_transforms_match_the_pictures`) checks the conventions against the pictures: the centroid of a Gaussian spot under an off-centre zoom and a pan lies within 0.02 px of the exported position, its spread follows the exported scale within 3 %, each frame shows its own time and not a neighbour's, and the pivot is the fixed point of a zoom.
+
+## Scenes
+
+Landscape scenes are 320x180 and portrait scenes 180x320, at 30 fps in lossless VP9 (decoded luma equals rendered luma) unless noted.
+
+| Scene | What happens | Region |
+| --- | --- | --- |
+| `pan`, `pan-portrait` | The camera pans. | A card attached to the world: motion with the camera, residual 0. |
+| `zoom-centre` | Zoom in, 1.5 % per frame, about the centre. | A world card. |
+| `zoom-offcentre` | Zoom out about (90, 60). | A world card. |
+| `scroll`, `scroll-portrait` | A page scrolls under a fixed header. | A card on the page. |
+| `still` | Nothing moves. | A still card (a static control). |
+| `target-only` | Only the target moves. | The moving card. |
+| `small-on-moving` | A 16x16 object moves against a panning background. | The object. |
+| `distinct-reference` | Two cards move in different directions. | `r1` target, `r2` reference. |
+| `reference-hidden` | A panel covers the reference for a while. | `r1` target, `r2` reference. |
+| `reference-unstable` | The reference changes its appearance every frame. | `r1` target, `r2` reference. |
+| `occlusion-partial` | A still post covers part of a moving card. | The card. |
+| `occlusion-full` | A panel slides over a still card and away. | The card. |
+| `occlusion-full-moving` | A moving card passes behind a still panel and comes out elsewhere. | The card. |
+| `textureless` | A flat card over a flat background. | The card. |
+| `cut` | A hard cut to another scene at frame 18; the card exists before it only. | The card. |
+| `panel-button` | A panel 40 % of the width slides in while a 24x24 button scales from 1 to 1.25. | The button. |
+| `panel-only`, `button-only` | Each of the two alone. | The button (still in `panel-only`). |
+| `fade` | Still pictures dim to 60 % with an offset. | A still card. |
+| `parallax` | Two layers; the far one (top half) moves at 0.4 of the near one. | A card on the near layer. |
+| `roll` | The camera rolls 1 degree per frame. | None. |
+| `perspective` | A camera moving along a tilted ground plane. | None. |
+| `pan-h264` | A pan with a small object, H.264 at QP 22, with noise. | The object. |
+| `zoom-h264-portrait` | An off-centre zoom in portrait, H.264 at QP 22, with noise. | A world card. |
+| `vfr-offset` | A constant 150 px/s pan with intervals of 20 to 100 ms and a first timestamp of 1 s. | A card. |
+| `pan-720p`, `scroll-720x1280` | Representative sizes for time and memory (H.264 for the portrait one). Not in the test set. | An object, a card. |
+
+## Expectations (label side)
+
+Set by the renderer from its own truth, per pair:
+
+- **Global**: `abstain` when the background has no single similarity transform (cut, parallax, perspective, roll) or no texture; when content outside the targets that moves unlike the background covers at least half of the picture. `either` when it covers 20 % to 50 %. Otherwise `measurable`.
+- **A region**: `abstain` when its object is flat, changes its appearance every frame, is absent on either side of the pair (a cut), or is less than 20 % visible on either side. `either` from 20 % to 60 %. Otherwise `measurable`.
+
+## Tolerances (fixed before the first evaluation)
+
+Each estimate is scored once per pair:
+
+| Outcome | When |
+| --- | --- |
+| correct | Measured where `measurable` or `either`, within every tolerance below. |
+| inaccurate (failure) | Measured where `measurable` or `either`, outside a tolerance. |
+| false confidence (failure) | Measured where `abstain`. |
+| abstained | Not measured where `measurable`. Lowers coverage; not a failure. |
+| correct abstention | Not measured where `abstain`. |
+| either, abstained | Not measured where `either`. |
+
+`ambiguous` counts as not measured.
+
+| Quantity | Tolerance |
+| --- | --- |
+| Global endpoint error (mean over a 5x5 grid spanning the picture) | 0.25 px + 2 % of the true displacement at the centre |
+| Global scale error | 0.002 |
+| Global direction error at the centre | 5 degrees, when the true displacement there is at least 2 px |
+| Region endpoint error at the reported box centre | 0.5 px + 5 % of the true displacement |
+| Region scale error | 0.01 |
+| Region direction error | 10 degrees, when the true displacement is at least 2 px |
+| Residual endpoint error (when measured) | 0.6 px + 5 % of the true residual |
+| Differential displacement error (when shown) | 0.75 px + 5 % of the true difference; scale ratio 0.015 |
+| Visibility (scored apart) | the reported visible fraction within 0.25 of the true visible share at `pos` |
+| False motion on a static control | measured displacement over 0.5 px, or scale off by more than 0.005 (region) or 0.002 (global), where the truth is still |
+
+Usable coverage is correct over `measurable`. Direction errors in degrees, magnitude and endpoint errors in pixels, scale errors, confidence, visibility, time and memory are reported as distributions per scene, with raw counts.
+
+## Choosing the default tracker
+
+Both trackers get the same points, windows, validity checks and fits. The rule, fixed before the evaluation:
+
+1. The tracker with fewer failures (inaccurate plus false confidence) over every scene.
+2. If the failures differ by at most 2 % of the scored estimates, the one with more usable coverage.
+3. If coverage differs by at most 2 percentage points, the one with less CPU time per pair.
+
+Timing uses matched serial runs on one machine: per scene, one untimed warm-up per tracker, then the order block, flow, flow, block (twice by default), with the same thread settings; the medians are kept. Every run's report must be identical apart from its timing field.
