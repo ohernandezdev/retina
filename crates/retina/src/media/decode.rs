@@ -92,6 +92,9 @@ pub struct Video {
     pub hi_hw: bool,
     /// Optional smaller queue for mapped frames waiting behind the current decode job.
     pub(crate) mapped_buffer: Option<usize>,
+    /// Hold the consumer's own run to the queue budget as well (frames carrying their native
+    /// samples, `--repeat-details`). Off by default.
+    pub(crate) strict_queue: bool,
     /// Sample index -> display index (`None`: hidden by the edit list).
     sample_disp: Vec<Option<usize>>,
     /// Where decoding can start, ascending: key frames a fresh decoder can start on without
@@ -205,6 +208,7 @@ impl Video {
             alpha: false,
             reads: std::sync::atomic::AtomicU8::new(3),
             hi_ok: false,
+            strict_queue: false,
             hi_hw: false,
             mapped_buffer: None,
             width,
@@ -681,8 +685,13 @@ impl Video {
                                     g.0[j].items.extend(out);
                                     ready.notify_all();
                                     // Wait while the buffer is over budget, unless the consumer is
-                                    // on this run (it must always progress).
-                                    while j != g.1 && used.load(Ordering::SeqCst) > queue_budget && !abort.load(Ordering::SeqCst) {
+                                    // on this run (it must always progress). With a strict queue the
+                                    // consumer's run waits too, while its own frames are there for
+                                    // the consumer to take (taking them empties the slot and wakes it).
+                                    while (j != g.1 || (self.strict_queue && !g.0[j].items.is_empty()))
+                                        && used.load(Ordering::SeqCst) > queue_budget
+                                        && !abort.load(Ordering::SeqCst)
+                                    {
                                         g = ready.wait(g).unwrap();
                                     }
                                 }

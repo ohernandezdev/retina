@@ -267,6 +267,8 @@ pub struct Opts {
     pub scope: &'static str,
     /// Seconds from the first frame to frame `i` (`times[frames]` is the end).
     pub times: Vec<f64>,
+    /// Events listed per kind ([`LISTED`] by default); totals count them all.
+    pub listed: usize,
 }
 
 /// A run of one kind under construction or listed.
@@ -301,10 +303,10 @@ impl Kind {
         self.open = Some(Run { start: i, end: i + 1, max_score: score, reason, clipped: false });
         closed
     }
-    fn record(&mut self, r: Run) -> Run {
+    fn record(&mut self, r: Run, limit: usize) -> Run {
         self.runs_total += 1;
         self.frames_total += (r.end - r.start) as u64;
-        if self.listed.len() < LISTED {
+        if self.listed.len() < limit {
             self.listed.push(r.clone());
         }
         r
@@ -384,6 +386,11 @@ impl Collector {
         }
     }
 
+    /// Lists up to `n` events per kind (instead of [`LISTED`]).
+    pub fn set_listing(&mut self, n: usize) {
+        self.o.listed = n;
+    }
+
     /// Whether fingerprints are needed on the decoder's threads.
     pub fn wants_hash(&self) -> bool {
         self.o.search_window.is_some()
@@ -438,7 +445,7 @@ impl Collector {
             2 => (&mut self.stutter_k, "inferred_stutter"),
             _ => (&mut self.unknown, "unknown_pair"),
         };
-        let r = k.record(r);
+        let r = k.record(r, self.o.listed);
         self.emit(name, &r);
     }
 
@@ -569,6 +576,7 @@ impl Collector {
         let collide = self.collide;
         let in_report = self.in_report(id);
         let cache_limit = self.o.cache_bytes;
+        let limit = self.o.listed;
         let Some(r) = self.recur.as_mut() else { return };
         if matches!(pair, Pair::Unknown(why) if why != "first_frame") {
             r.index.clear();
@@ -633,7 +641,7 @@ impl Collector {
         match found {
             Some((first, _)) if in_report => {
                 r.events_total += 1;
-                if r.listed.len() < LISTED {
+                if r.listed.len() < limit {
                     r.listed.push((id, first));
                 }
                 self.emit_recurrence(id, first);
@@ -714,7 +722,7 @@ impl Collector {
             "motion_size": [self.o.motion_size.0, self.o.motion_size.1],
             "near_identical_max_score": NEAR_MAX,
             "stutter": {"median_window": STUTTER_WINDOW, "motion_floor_exclusive": 0.5, "ratio_exclusive": 0.1, "basis": "heuristic", "context": "restarts after a missing frame or a layout change"},
-            "listing_limit": LISTED,
+            "listing_limit": self.o.listed,
             "adjacent_coverage": {
                 "eligible_pairs": self.eligible,
                 "compared_pairs": self.compared,
@@ -796,6 +804,7 @@ impl Request {
             motion_size: crate::fast::scan_size(src),
             scope,
             times: (0..=n).map(|i| crate::fast::time_of(src, i)).collect(),
+            listed: LISTED,
         }))
     }
 }
@@ -805,7 +814,14 @@ impl Request {
 pub fn prepare(v: &mut crate::media::decode::Video) {
     v.hwaccel = crate::media::hwdec::Request::parse(Some("none"), None).expect("none is a known hwaccel");
     v.set_alpha(true);
+    // Each decoded frame waiting for the consumer now also holds its native samples: keep that
+    // queue small (a 1080p frame is about 3 MB).
+    v.mapped_buffer = Some(v.mapped_buffer.map_or(QUEUE_BYTES, |m| m.min(QUEUE_BYTES)));
+    v.strict_queue = true;
 }
+
+/// Bytes of decoded frames (with their native samples) waiting for the consumer, at most.
+pub const QUEUE_BYTES: usize = 64 << 20;
 
 /// Legacy outputs and what they measure, added to a report that has repeat details.
 pub const LEGACY_NOTE: &str = "repeated_frames, short_run_repeated_frames, repeat_runs, repeat_frames, stutters, stutter_totals and inspect repeats are heuristic motion-relative dips, not exact copies; their values and rules are unchanged";
@@ -879,6 +895,7 @@ mod tests {
             motion_size: (4, 2),
             scope: "full",
             times: (0..=n).map(|i| i as f64 / 30.0).collect(),
+            listed: LISTED,
         })
     }
 
@@ -1019,6 +1036,7 @@ mod tests {
             motion_size: (4, 2),
             scope: "window",
             times: (0..=n).map(|i| i as f64).collect(),
+            listed: LISTED,
         });
         for i in 0..n {
             c.push(i, 5.0, exact(&[if (8..13).contains(&i) { 9 } else { i as u8 }; 8]));
@@ -1056,6 +1074,33 @@ mod tests {
         };
         assert_eq!(compare(&derived(view(&a, 4)), &view(&a, 4)), Pair::Unknown("bit_depth_reduced"));
         assert_eq!(compare(&derived(view(&a, 4)), &view(&b, 4)), Pair::Unequal);
+    }
+
+    /// A long stream keeps bounded state: 25 scores, 20 rows per kind, one previous picture.
+    #[test]
+    fn long_streams_stay_bounded() {
+        let n = 200_000;
+        let mut c = collector(n, Some(64));
+        for i in 0..n {
+            // A copy every third frame, a return every 50th, moving scores with dips.
+            let k = if i % 3 == 2 {
+                i - 1
+            } else if i % 50 == 49 {
+                i - 40
+            } else {
+                i
+            };
+            c.push(i, if i % 3 == 2 { 0.0 } else { 5.0 }, exact(&(k as u64).to_le_bytes()));
+            assert!(c.stutter.ring.len() <= STUTTER_WINDOW);
+            assert!(c.recur.as_ref().unwrap().index.len() <= 65);
+        }
+        let r = c.finish(n).unwrap();
+        for k in ["exact_adjacent", "near_identical", "inferred_stutter", "unknown_pairs"] {
+            assert!(r[k]["runs"].as_array().unwrap().len() <= LISTED, "{k}");
+        }
+        assert!(r["exact_adjacent"]["runs_total"].as_u64().unwrap() > 60_000);
+        assert!(r["exact_recurrences"]["events"].as_array().unwrap().len() <= LISTED);
+        assert!(r.to_string().len() < 64 << 10);
     }
 
     impl Native {
