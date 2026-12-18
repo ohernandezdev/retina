@@ -76,7 +76,7 @@ The category is the false-alarm category of the scene. `positive` scenes hold th
 
 ### Review regression controls (seed 3)
 
-`retina gen --scenario motion-rm04 --seed 3 --out DIR`: 31 scenes at 320x180 (three at 1280x720), scored with the same rules (`python3 scripts/motion_rm04_eval.py --seed 3`). Development evidence, not a gate.
+`retina gen --scenario motion-rm04 --seed 3 --out DIR`: 39 scenes at 320x180 (three at 1280x720), scored with the same rules (`python3 scripts/motion_rm04_eval.py --seed 3`). Development evidence, not a gate.
 
 | Scene | Category | What happens | Truth |
 | --- | --- | --- | --- |
@@ -97,6 +97,9 @@ The category is the false-alarm category of the scene. `positive` scenes hold th
 | `trace-typed-ids` | positive | Two overlapping runs of `card.pulse` with run ids `1` and `"1"`; the card jumps at 24. | `position_jump` 24, association ambiguous between `card.pulse#1` and `card.pulse#"1"` |
 | `trace-unplaced` | positive | Anchors over the first 12 frames only; a run over 20 to 38; the card jumps at 30. | `position_jump` 30 (association checked by the CLI test: `uncertain`) |
 | `trace-boxes-agree`, `-contradict`, `-partial` | trace | The same pictures (the card moves 72 px right over 8 to 26); the trace's `bbox_px` samples agree, run the other way, or are partial (a third missing, a third declaring the card hidden). | claim `visible` 0.6 s (position checks by the CLI test) |
+| `trace-path-detour`, `-one-frame-thrice`, `-each-frame-twice`, `-conflicting-frame`, `-one-frame-slightly-off` | trace | The pictures of `trace-boxes-agree`; the trace's boxes take a 60 px detour over frames 14 to 20 (same endpoints), give one frame three times, every frame twice, two different boxes for frame 16, or frame 20 off by 5.5 px. | claim `visible` 0.6 s (position checks by the CLI test) |
+| `trace-path-closed`, `-closed-declared-still` | trace | The card goes 48 px right and back over 8 to 26; declared the same, or still at its start (same endpoints). | claim `visible` 0.6 s (position checks by the CLI test) |
+| `trace-path-noisy` | trace | Pixel noise of standard deviation 3 luma; declared boxes in whole pixels with up to 1 px of jitter. | claim `visible` 0.6 s (position check by the CLI test) |
 | `trace-curve-smooth-as-linear`, `-smooth-declared`, `-unknown-ease` | trace | The card follows smoothstep; the run declares `linear`, `smoothstep` or `spring`. | claim `visible` 0.6 s (curve checks by the CLI test) |
 
 ## Label policy
@@ -212,7 +215,7 @@ False positives by category, over the scenes of each (both seeds): `clean` 0 of 
 | CPU time, all scenes (3,216 frames) | 147 s (median 2.1 s per scene) | 160 s (median 2.2 s) |
 | Peak RSS of a run | 91 MiB | 95 MiB |
 
-Seed 3 (review regression controls, development): every criterion met with the review fixes (18 scored events found, 17 at the exact frame, median IoU 0.975; 5 of 5 abstentions; releases 7 of 7; claims 6 of 6; undetermined entries: 5 in `identity`, 1 in `dissolve`, none on the luma-step, colour or other scenes). The build of `6353b98` on the same set: dissolve and one content change missed, two false positives (an occlusion in the long dissolve, a disappearance for the new title layout), 10 fabricated observations and one track across a blind interval in the long dissolve, 6 unearned identities (the three 320x180 twin scenes), releases 3 of 7. Its two 1280x720 twin scenes were right: the review's own 1280x720 scenes, at other grid phases, are what showed that defect.
+Seed 3 (review regression controls, development, 39 scenes): every criterion met with the review fixes (18 scored events found, 17 at the exact frame, median IoU 0.975; 5 of 5 abstentions; releases 7 of 7; claims 14 of 14; undetermined entries: 5 in `identity`, 1 in `dissolve`, none on the luma-step, colour, trace or other scenes). The eight `trace-path-*` scenes were added after `b3f1d8a`, whose position checks called a detour, one frame declared three times, a conflicting frame and a still declaration of an out-and-back motion (over the whole trace) consistent; the CLI test `declared_paths_are_compared_over_time` checks them. The build of `6353b98` on the first 31 scenes: dissolve and one content change missed, two false positives (an occlusion in the long dissolve, a disappearance for the new title layout), 10 fabricated observations and one track across a blind interval in the long dissolve, 6 unearned identities (the three 320x180 twin scenes), releases 3 of 7. Its two 1280x720 twin scenes were right: the review's own 1280x720 scenes, at other grid phases, are what showed that defect.
 
 Every acceptance criterion is met on both seeds. This says little beyond these controls: the scenes are synthetic, small (320x180, 48 or 96 frames), lossless and noise-free; seed 2 keeps the layouts and event frames of seed 1; and the rules were adjusted on seed 1.
 
