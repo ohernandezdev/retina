@@ -497,11 +497,21 @@ pub fn check_index_path(p: &Path, s: &Sources, g: &Protect) -> Result<()> {
             return Err(refuse(p, "is inside --out: give another path"));
         }
     }
-    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    if parent.join("evidence.json").is_file() && parent.join("images").is_dir() {
+    if in_evidence_tree(p) {
         return Err(refuse(p, "is inside a published evidence directory: give another path"));
     }
     Ok(())
+}
+
+/// Whether `p` (or its lock beside it) would lie anywhere inside a published evidence directory
+/// (one holding `evidence.json` and `images/`), its `images/` included. The nearest ancestor of
+/// the path that exists is resolved (links, `.` and `..`), and it and every directory above it
+/// are checked; the components below it do not exist yet, so none of them is such a directory.
+fn in_evidence_tree(p: &Path) -> bool {
+    let is_set = |d: &Path| d.join("evidence.json").is_file() && d.join("images").is_dir();
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let abs = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
+    abs.ancestors().find_map(|d| std::fs::canonicalize(d).ok()).is_some_and(|real| real.ancestors().any(is_set))
 }
 
 /// What an index path held when a writer checked it.

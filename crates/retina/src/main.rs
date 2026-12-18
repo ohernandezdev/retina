@@ -478,10 +478,10 @@ fails instead of interleaving. It records the SHA-256 of the media, the manifest
 the analysis settings (--method, --max-side, --target) and the format and algorithm versions;
 any change makes it stale. A fresh index is reused unless --force is given. An existing file is
 replaced only when it starts like a Retina index; anything else (and an --index that is a symbolic
-link, a directory, an input, or inside an evidence directory) is refused with exit status 2 before
+link, a directory, an input, or anywhere inside an evidence directory) is refused with exit status 2 before
 any lock or file is created. An existing index is replaced by an atomic swap that is undone if the
 file swapped out is not the one checked; without such a swap, it is never replaced. Every stage
-reads the sources through descriptors held open (Linux, macOS), and a source changed or replaced
+reads the sources from the files held open (Linux, macOS), and a source changed or replaced
 while it was read fails the run. An invalid session is not indexed.
 
 Exit status: 0 indexed (or reused), 3 invalid session, 1 unreadable input, a source changed while
