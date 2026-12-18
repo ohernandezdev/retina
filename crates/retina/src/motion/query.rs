@@ -31,6 +31,7 @@ use super::{paths, SCHEMA};
 use crate::util::Rgb;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -1017,33 +1018,120 @@ impl std::io::Write for Capped {
 /// An encoded image, or how far it got before it could not fit.
 enum Png {
     Fits(Vec<u8>),
-    /// It needs more than this many bytes.
-    Over(u64),
+    /// It needs more than this many bytes (the first number); the second is how many were held
+    /// in memory when it stopped.
+    Over(u64, u64),
 }
 
-/// PNG of an image, deterministic for the same pixels, stopping as soon as it passes `cap` bytes
-/// (the compressed data goes out in chunks of 64 KiB, so the work spent on an image that cannot
-/// fit is bounded by the cap plus one chunk).
-fn png_capped(img: &Rgb, cap: u64) -> Result<Png> {
+/// The size of the chunks a PNG's compressed data goes out in.
+const PNG_CHUNK: u64 = 64 << 10;
+
+/// Writes the PNG of `img` into `w`, deterministic for the same pixels, its compressed data in
+/// chunks of [`PNG_CHUNK`] bytes.
+fn png_into(img: &Rgb, w: &mut impl std::io::Write) -> std::result::Result<(), png::EncodingError> {
     use std::io::Write;
+    let mut enc = png::Encoder::new(w, img.w as u32, img.h as u32);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Default);
+    let mut hw = enc.write_header()?;
+    let mut sw = hw.stream_writer_with_size(PNG_CHUNK as usize)?;
+    sw.write_all(&img.data).map_err(png::EncodingError::from)?;
+    sw.finish()?;
+    Ok(())
+}
+
+/// PNG of an image, stopping as soon as it passes `cap` bytes (the work spent on an image that
+/// cannot fit is bounded by the cap plus one chunk).
+fn png_capped(img: &Rgb, cap: u64) -> Result<Png> {
     let mut out = Capped { buf: Vec::new(), cap, over: false };
-    let r = (|| -> std::result::Result<(), png::EncodingError> {
-        let mut enc = png::Encoder::new(&mut out, img.w as u32, img.h as u32);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Default);
-        let mut w = enc.write_header()?;
-        let mut sw = w.stream_writer_with_size(64 << 10)?;
-        sw.write_all(&img.data).map_err(png::EncodingError::from)?;
-        sw.finish()?;
-        Ok(())
-    })();
+    let r = png_into(img, &mut out);
     // A refused write is never taken as done, even when the encoder reports success (it may
     // swallow the error of its last write): what it wrote then is incomplete.
     match r {
-        _ if out.over => Ok(Png::Over(cap + 1)),
+        _ if out.over => Ok(Png::Over(cap + 1, out.buf.len() as u64)),
         Ok(()) => Ok(Png::Fits(out.buf)),
         Err(e) => Err(anyhow!("cannot encode a PNG: {e}")),
+    }
+}
+
+/// A writer into a file that takes exactly `len` bytes and hashes them: the second encoding of an
+/// image goes straight to its file and must equal the first, byte for byte.
+struct Exact<'a> {
+    f: &'a mut std::fs::File,
+    len: u64,
+    n: u64,
+    h: Sha256,
+    /// Why a write was refused or failed (the encoder may swallow the error of its last write).
+    failed: Option<String>,
+}
+
+impl std::io::Write for Exact<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.n + b.len() as u64 > self.len {
+            self.failed = Some(format!("more than the {} bytes of the first encoding", self.len));
+            return Err(std::io::Error::other("longer than the first encoding"));
+        }
+        if let Err(e) = self.f.write_all(b) {
+            self.failed = Some(e.to_string());
+            return Err(e);
+        }
+        self.h.update(b);
+        self.n += b.len() as u64;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.f.flush()
+    }
+}
+
+/// Encodes `img` again into the new file `f`; fails unless the bytes are those of the first
+/// encoding (`len` bytes with SHA-256 `digest`).
+fn png_exact(img: &Rgb, f: &mut std::fs::File, len: u64, digest: &[u8; 32]) -> std::result::Result<(), String> {
+    let mut w = Exact { f, len, n: 0, h: Sha256::new(), failed: None };
+    let r = png_into(img, &mut w);
+    if let Some(why) = w.failed.take() {
+        return Err(why);
+    }
+    r.map_err(|e| e.to_string())?;
+    let got: [u8; 32] = w.h.finalize().into();
+    if w.n != len || &got != digest {
+        return Err(format!("{} bytes that differ from the first encoding's {len}", w.n));
+    }
+    Ok(())
+}
+
+/// Creates the new file `p`, fills it and syncs it.
+fn write_new(p: &Path, fill: impl FnOnce(&mut std::fs::File) -> Result<()>) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p).with_context(|| format!("cannot create {}", file_name(p)))?;
+    fill(&mut f)?;
+    f.sync_all().with_context(|| format!("cannot write {}", file_name(p)))?;
+    Ok(())
+}
+
+/// Encoded bytes held in memory during a query: the cache of finished images, and the one image
+/// being encoded.
+#[derive(Default)]
+struct Held {
+    cache: u64,
+    cache_peak: u64,
+    image_peak: u64,
+    live_peak: u64,
+}
+
+impl Held {
+    /// An image in progress holds `n` bytes besides the cache.
+    fn image(&mut self, n: u64) {
+        self.image_peak = self.image_peak.max(n);
+        self.live_peak = self.live_peak.max(self.cache + n);
+    }
+    fn add(&mut self, n: u64) {
+        self.cache += n;
+        self.cache_peak = self.cache_peak.max(self.cache);
+        self.live_peak = self.live_peak.max(self.cache);
+    }
+    fn release(&mut self, n: u64) {
+        self.cache -= n;
     }
 }
 
@@ -1087,6 +1175,13 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
 
 /// [`query`], telling `obs` each stage (tests).
 pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
+    query_with_cache(o, obs, CACHE_BYTES)
+}
+
+/// [`query_with`] with a cache of encoded images smaller than the 64 MiB one (tests that need
+/// a second pass on small pictures); a larger value is taken as 64 MiB.
+pub fn query_with_cache(o: &Opts, obs: index::Observer, cache_bytes: u64) -> Result<(Value, i32)> {
+    let cache_limit = cache_bytes.min(CACHE_BYTES);
     let t_all = Instant::now();
     let q = merge(o)?;
     let out = o.out.clone().ok_or_else(|| usage("give --out DIR: a new directory for the evidence"))?;
@@ -1230,13 +1325,14 @@ pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
     let pl = plan(&cx, &q, &critical);
 
     // 3. Decoding and encoding, pass 1: the candidates that may fit, each encoded only until it
-    // passes the byte limit. Bytes are kept in memory up to CACHE_BYTES.
+    // passes the byte limit. Finished images are kept in memory up to `cache_limit` bytes; the
+    // others keep only their size and SHA-256, and are encoded again when they are written.
     let attempt: Vec<usize> = if q.max_images == 0 || q.max_bytes < MIN_PNG { vec![] } else { (0..pl.listed.len().min(q.max_images + SPARE)).collect() };
     let t = Instant::now();
     let mut sizes: BTreeMap<usize, (Option<u64>, Option<u64>, [usize; 2])> = BTreeMap::new();
     let mut cache: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-    let mut cached = 0u64;
-    let mut cache_peak = 0u64;
+    let mut digests: BTreeMap<usize, [u8; 32]> = BTreeMap::new();
+    let mut held = Held::default();
     let mut decoded_samples = 0usize;
     let mut delivered = 0usize;
     let mut t_encode = 0.0;
@@ -1296,14 +1392,17 @@ pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
                 match png_capped(&pic, q.max_bytes)? {
                     Png::Fits(b) => {
                         let len = b.len() as u64;
-                        if cached + len <= CACHE_BYTES {
-                            cached += len;
+                        held.image(len);
+                        if held.cache + len <= cache_limit {
+                            held.add(len);
                             cache.insert(i, b);
+                        } else {
+                            digests.insert(i, Sha256::digest(&b).into());
                         }
-                        cache_peak = cache_peak.max(cached);
                         sizes.insert(i, (Some(len), None, [pic.w, pic.h]));
                     }
-                    Png::Over(at_least) => {
+                    Png::Over(at_least, kept) => {
+                        held.image(kept);
                         sizes.insert(i, (None, Some(at_least), [pic.w, pic.h]));
                     }
                 }
@@ -1372,32 +1471,16 @@ pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
     }
     accepted.sort_by_key(|&i| (pl.listed[i].pos, !pl.listed[i].overview, pl.listed[i].rect));
 
-    // Pass 2: accepted images whose bytes were not kept are encoded again from their frames.
-    let t = Instant::now();
-    let again: Vec<usize> = accepted.iter().copied().filter(|i| !cache.contains_key(i)).collect();
-    let mut reencoded = 0usize;
-    if !again.is_empty() {
-        let groups = by_pos(&again);
-        let want_pos: Vec<usize> = groups.keys().copied().collect();
-        let mut fresh: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        let (ds, got) = decode(&want_pos, &mut |d, img| {
-            for &i in groups.get(&d).map(|x| x.as_slice()).unwrap_or(&[]) {
-                let pic = picture(&pl.listed[i], &img)?;
-                match png_capped(&pic, u64::MAX)? {
-                    Png::Fits(b) if Some(b.len() as u64) == sizes.get(&i).and_then(|s| s.0) => {
-                        fresh.insert(i, b);
-                    }
-                    _ => bail!("internal: frame {d} encoded to another size the second time"),
-                }
-            }
-            Ok(())
-        })?;
-        decoded_samples += ds;
-        delivered += got;
-        reencoded = fresh.len();
-        cache.extend(fresh);
-    }
-    let t_pass2 = t.elapsed().as_secs_f64();
+    // Only what will be written stays: the bytes of images not accepted are released now.
+    let keep: BTreeSet<usize> = accepted.iter().copied().collect();
+    cache.retain(|i, b| {
+        let k = keep.contains(i);
+        if !k {
+            held.release(b.len() as u64);
+        }
+        k
+    });
+    digests.retain(|i, _| keep.contains(i));
 
     // Everything read came from the held files: a change made to them in place fails the run.
     pins.check()?;
@@ -1483,17 +1566,67 @@ pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
         ],
     });
     let meta_bytes = std::cell::Cell::new(0u64);
-    let files: Vec<(String, &Vec<u8>)> =
-        accepted.iter().zip(&evidence).map(|(&i, e)| (e["file"].as_str().unwrap_or_default().to_string(), &cache[&i])).collect();
+    let names: Vec<(usize, String)> = accepted.iter().zip(&evidence).map(|(&i, e)| (i, e["file"].as_str().unwrap_or_default().to_string())).collect();
     let core_for_file = core.clone();
+    let mut t_pass2 = 0.0;
+    let mut reencoded = 0usize;
     index::tell(obs, index::Stage::BeforePublish);
+    // Into this run's private staging directory: first the cached images, each released once
+    // written; then pass 2, the other accepted images encoded again from their frames straight
+    // into their files, each checked against its first encoding (length and SHA-256). At most
+    // the cache and one image are held at once; nothing is published unless every file is there.
     super::rm03::publish_new_as(&out, "retina-query", "images", |stage| {
         std::fs::create_dir(stage.join("images"))?;
-        for (name, b) in &files {
-            let p = stage.join(name);
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).with_context(|| name.clone())?;
-            std::io::Write::write_all(&mut f, b)?;
-            f.sync_all()?;
+        let mut written = 0usize;
+        for (i, name) in &names {
+            if let Some(b) = cache.remove(i) {
+                write_new(&stage.join(name), |f| std::io::Write::write_all(f, &b).with_context(|| format!("cannot write {name}")))?;
+                held.release(b.len() as u64);
+                written += 1;
+            }
+        }
+        index::tell(obs, index::Stage::Staged);
+        let t = Instant::now();
+        let again: Vec<usize> = names.iter().map(|x| x.0).filter(|i| digests.contains_key(i)).collect();
+        if !again.is_empty() {
+            let name_of: BTreeMap<usize, &str> = names.iter().map(|(i, n)| (*i, n.as_str())).collect();
+            let groups = by_pos(&again);
+            let want_pos: Vec<usize> = groups.keys().copied().collect();
+            let res = decode(&want_pos, &mut |d, img| {
+                for &i in groups.get(&d).map(|x| x.as_slice()).unwrap_or(&[]) {
+                    let pic = picture(&pl.listed[i], &img)?;
+                    let (name, len) = (name_of[&i], sizes[&i].0.unwrap_or(0));
+                    held.image(PNG_CHUNK.min(len));
+                    let r = write_new(&stage.join(name), |f| png_exact(&pic, f, len, &digests[&i]).map_err(|why| anyhow!("{name}: {why}")));
+                    if let Err(e) = r {
+                        // Another picture than in pass 1 means another source: say so when it is.
+                        pins.check()?;
+                        return Err(e.context(format!("frame {d} could not be written as encoded the first time")));
+                    }
+                    reencoded += 1;
+                    written += 1;
+                    index::tell(obs, index::Stage::Reencoded);
+                }
+                Ok(())
+            });
+            if res.is_err() {
+                // A source changed while it was decoded again: say so first.
+                pins.check()?;
+            }
+            let (ds, got) = res?;
+            decoded_samples += ds;
+            delivered += got;
+        }
+        t_pass2 = t.elapsed().as_secs_f64();
+        // Every accepted image is there, complete.
+        if written != names.len() {
+            bail!("internal: {written} of the {} images were written", names.len());
+        }
+        for (i, name) in &names {
+            let m = std::fs::symlink_metadata(stage.join(name))?;
+            if !m.is_file() || Some(m.len()) != sizes[i].0 {
+                bail!("internal: {name} holds {} bytes, not the {:?} encoded", m.len(), sizes[i].0);
+            }
         }
         let meta = serde_json::to_vec_pretty(&core_for_file)?;
         meta_bytes.set(meta.len() as u64 + 1);
@@ -1525,7 +1658,7 @@ pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
     core["output"] = json!({"dir": file_name(&out), "images_on_disk": disk_images, "image_bytes_on_disk": disk_bytes});
     core["cost"] = json!({
         "stages_s": {"input_validation": r6(t_resolve), "hashing": r6(t_hash), "index_read": r6(t_read), "decode": r6((t_pass1 - t_encode).max(0.0)), "encode": r6(t_encode),
-                     "second_pass": r6(t_pass2), "detector": 0.0, "write": r6(t_write), "total": r6(t_all.elapsed().as_secs_f64())},
+                     "second_pass": r6(t_pass2), "detector": 0.0, "write": r6((t_write - t_pass2).max(0.0)), "total": r6(t_all.elapsed().as_secs_f64())},
         "detector_s": 0.0,
         "media_bytes_hashed": cur.media.bytes,
         "index_bytes_read": ix_bytes,
@@ -1533,7 +1666,11 @@ pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
         "decoded_samples_basis": "the samples the decoder's plan reads for the frames encoded: each from the key picture before it (both passes)",
         "frames_delivered": delivered,
         "images_encoded_again": reencoded,
-        "encoded_bytes_kept": cache_peak,
+        "encoded_bytes_kept": held.live_peak,
+        "encoded_bytes": {
+            "cache_limit": cache_limit, "cache_peak": held.cache_peak, "image_peak": held.image_peak, "live_peak": held.live_peak,
+            "basis": "encoded PNG bytes held in memory, over both passes: the cache of finished images (at most cache_limit), the one image being encoded (in pass 2 it goes straight to its file, one chunk at a time), and their largest sum (live_peak, also encoded_bytes_kept); the process's peak resident memory is max_rss_kib",
+        },
         "frames_total": n,
         "cpu_s": cpu.map(r6),
         "max_rss_kib": rss,
@@ -1732,11 +1869,11 @@ mod tests {
         let n = full.len() as u64;
         match png_capped(&img, n).unwrap() {
             Png::Fits(b) => assert_eq!(b, full),
-            Png::Over(_) => panic!("the exact size must fit"),
+            Png::Over(..) => panic!("the exact size must fit"),
         }
         for cap in [n - 1, n - 4, n - 12, n / 2, 67, 1, 0] {
             match png_capped(&img, cap).unwrap() {
-                Png::Over(at_least) => assert_eq!(at_least, cap + 1),
+                Png::Over(at_least, kept) => assert!(at_least == cap + 1 && kept <= cap),
                 Png::Fits(b) => panic!("cap {cap}: a {}-byte file escaped", b.len()),
             }
         }

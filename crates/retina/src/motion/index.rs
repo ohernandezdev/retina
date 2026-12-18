@@ -600,7 +600,9 @@ fn lock(p: &Path) -> Result<std::fs::File> {
 }
 
 /// Stages of a run, for an observer (tests): after the sources are held open, after they are
-/// hashed, after the analysis (index) or the decoding (query), and just before publishing.
+/// hashed, after the analysis (index) or the decoding (query), and just before publishing. A
+/// query also tells when its cached images are in its private staging directory (`Staged`) and
+/// after each image its second pass writes there (`Reencoded`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Held,
@@ -608,6 +610,8 @@ pub enum Stage {
     Analysed,
     Decoded,
     BeforePublish,
+    Staged,
+    Reencoded,
 }
 
 /// A callback told each [`Stage`] as the run reaches it; `None` in the command line.

@@ -529,7 +529,9 @@ Everything not written is listed (`omitted`, with the reason), and `next_window`
 to inspect next. Coverage per moment counts the frames shown against the frames in the window,
 and the transitions and alerts shown against those in it, and says whether the alert lists are
 complete there. Candidates are counted exactly (candidates_total), the first 280 ranked and
-listed. Each PNG is encoded only until it passes --max-bytes. evidence.json is metadata, not
+listed. Each PNG is encoded only until it passes --max-bytes; at most 64 MiB of encoded images,
+plus the one being encoded, are held in memory (the others are encoded again straight into their
+files when written, and must equal the first encoding). evidence.json is metadata, not
 counted in --max-bytes. Model tokens are never estimated: `tokens.measured` is false.
 
 The index must be fresh: a missing, stale (another media, manifest, trace, setting or version),
