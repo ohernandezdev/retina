@@ -561,14 +561,17 @@ fn windows_give_the_events_of_the_whole_clip() {
 /// undetermined; a visually different object does not, and a unique return is taken up.
 #[test]
 fn rivals_anywhere_in_the_picture_make_identity_ambiguous() {
-    for (name, back) in [("twin-near-inplace", 28), ("twin-far-inplace", 28), ("twin-far-elsewhere", 28), ("twin-720", 25), ("twin-720-shift7", 25)] {
+    for (name, back) in
+        [("twin-near-inplace", 28), ("twin-far-inplace", 28), ("twin-far-elsewhere", 28), ("twin-720", 25), ("twin-720-shift7", 25), ("twin-arrives", 28)]
+    {
         let r = run3(name, &[]);
         assert!(pieces_of(&r).iter().all(|p| p.2 == "given"), "{name}: {:?}", pieces_of(&r));
         assert!(!candidates(&r).iter().any(|c| c.0 == "reappearance"), "{name}: {}", r["events"]);
         let u = r["undetermined"].as_array().unwrap();
         let e = u.iter().find(|e| e["class"] == "reappearance").unwrap_or_else(|| panic!("{name}: {u:?}"));
         assert_eq!(e["frames"][0], back, "{name}: {e}");
-        assert_eq!(e["evidence"]["rival_scan"]["rivals_at_loss"], 1, "{name}: {e}");
+        let rs = &e["evidence"]["rival_scan"];
+        assert_eq!(rs["rivals_at_loss"].as_u64().unwrap_or(0) + rs["rivals_now"].as_u64().unwrap_or(0), 1, "{name}: {e}");
     }
     for (name, back) in [("rival-distinct", 28u64), ("unique-720", 25)] {
         let r = run3(name, &[]);
@@ -771,6 +774,107 @@ fn declared_paths_are_compared_over_time() {
     let (c, t) = pos(&run3("trace-path-noisy", &[]));
     assert_eq!((c["status"].as_str(), t["status"].as_str()), (Some("consistent"), Some("consistent")), "{c}\n{t}");
     assert_eq!(c["deviations_total"].as_u64().unwrap_or(0), c["deviations"].as_array().unwrap().iter().filter(|d| d["proven"] == false).count() as u64, "{c}");
+}
+
+/// The stress controls for the scan allowance, generated once.
+fn stress() -> &'static PathBuf {
+    static SET: OnceLock<PathBuf> = OnceLock::new();
+    SET.get_or_init(|| {
+        let dir = tmp("motion_track", "stress");
+        retina::motion::rm04::write_cases(&dir, 0, &retina::motion::rm04::stress_controls()).unwrap();
+        dir
+    })
+}
+
+fn classes(r: &Value, rid: &str) -> Vec<(String, String, u64)> {
+    r["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["region"] == rid)
+        .map(|e| (e["class"].as_str().unwrap_or("").to_string(), e["status"].as_str().unwrap().to_string(), e["frames"][0].as_u64().unwrap()))
+        .collect()
+}
+
+/// A card that blinks one frame in four for 1,200 frames (300 gaps, past what a fixed number of
+/// scans per run allowed): every gap is found at its frame, the track never stays lost, and the
+/// scans stay within the region's allowance. A window gives the gaps inside it.
+#[test]
+fn a_long_blinking_control_keeps_every_gap() {
+    let r = run3("blink-long", &[]);
+    let c = classes(&r, "r1");
+    let gaps: Vec<u64> = c.iter().filter(|x| x.0 == "transient_gap" && x.1 == "candidate").map(|x| x.2).collect();
+    assert_eq!(gaps, (1..1200).step_by(4).collect::<Vec<u64>>());
+    assert_eq!(c.len(), 300, "{c:?}");
+    let t = &r["tracks"]["r1"];
+    assert_eq!(t["states"], json!({"visible": 900, "hidden": 300}), "{}", t["states"]);
+    assert_eq!(t["rival_scans"]["made"], 600, "{}", t["rival_scans"]);
+    assert_eq!(t["rival_scans"]["not_made"]["scan_allowance_spent"], 0);
+    assert_eq!((r["events_total"].as_u64(), r["events_listed"].as_u64()), (Some(300), Some(300)));
+    let w = run3("blink-long", &["--frames", "602..1200"]);
+    let gaps: Vec<u64> = classes(&w, "r1").iter().filter(|x| x.0 == "transient_gap" && x.1 == "candidate").map(|x| x.2).collect();
+    assert_eq!(gaps, (605..1200).step_by(4).collect::<Vec<u64>>());
+}
+
+/// When a region's scans cost more than its allowance earns, a return that cannot be checked is
+/// `identity_unverified` with that cause (never a disappearance, never "several matches"), the
+/// region is taken up again once the allowance covers a scan, and its scan work stays within
+/// the cap plus the per-frame allowance; another region keeps its own allowance whatever the
+/// order of the targets.
+#[test]
+fn an_exhausted_scan_allowance_is_undetermined_bounded_and_per_region() {
+    let input = stress().join("scan-allowance-720");
+    let (code, a) = track(&input, &["--target", "r1", "--target", "r2"]);
+    assert_eq!(code, 0, "{a}");
+    let (code, b) = track(&input, &["--target", "r2", "--target", "r1"]);
+    assert_eq!(code, 0, "{b}");
+    for rid in ["r1", "r2"] {
+        assert_eq!(a["tracks"][rid], b["tracks"][rid], "{rid} depends on the order of the targets");
+        assert_eq!(classes(&a, rid), classes(&b, rid), "{rid}");
+    }
+    // r1: every return needs a scan its allowance cannot pay at once.
+    let c = classes(&a, "r1");
+    assert!(!c.iter().any(|x| x.0 == "disappearance" || x.0 == "occlusion"), "{c:?}");
+    let und: Vec<&Value> = a["undetermined"].as_array().unwrap().iter().filter(|e| e["region"] == "r1").collect();
+    assert!(!und.is_empty());
+    for e in &und {
+        assert_eq!(e["class"], "transient_gap", "{e}");
+        let why = e["why"].as_str().unwrap();
+        assert!(why.contains("allowance") && !why.contains("more than one") && !why.contains("looks like the region is in view"), "{e}");
+        assert_eq!(e["evidence"]["return"]["cause"], "scan_allowance_spent", "{e}");
+    }
+    let t = &a["tracks"]["r1"];
+    let obs = t["observations"].as_array().unwrap();
+    let unv: Vec<&Value> = obs.iter().filter(|o| o["state"] == "identity_unverified").collect();
+    assert!(!unv.is_empty());
+    assert!(unv.iter().all(|o| o["redetection"]["cause"] == "scan_allowance_spent" && o["centre_px"].is_null()), "{:?}", unv[0]);
+    assert!(t["pieces"].as_array().unwrap().iter().filter(|p| p["start"]["reason"] == "reacquired").count() >= 3, "{}", t["pieces"]);
+    assert!(t["pieces"].as_array().unwrap().iter().any(|p| p["end"]["reason"] == "lost"));
+    let th = &a["thresholds"]["rival_scan"];
+    let bound = th["allowance_cap_samples"].as_f64().unwrap() + 120.0 * th["allowance_per_frame_samples"].as_f64().unwrap();
+    assert!(t["rival_scans"]["work_samples"].as_f64().unwrap() <= bound, "{}", t["rival_scans"]);
+    assert!(t["rival_scans"]["not_made"]["scan_allowance_spent"].as_u64().unwrap() > 0);
+    // r2 (blinking every 8 frames, cheaper scans): every gap found, nothing unverified.
+    let gaps: Vec<u64> = classes(&a, "r2").iter().filter(|x| x.0 == "transient_gap" && x.1 == "candidate").map(|x| x.2).collect();
+    assert_eq!(gaps, (3..120).step_by(8).collect::<Vec<u64>>());
+    assert_eq!(a["tracks"]["r2"]["rival_scans"]["not_made"]["scan_allowance_spent"], 0);
+}
+
+/// The other causes of a missing scan are named as such: a saturated scan (many look-alikes), and
+/// a region too small for any scan level. Neither is reported as a disappearance.
+#[test]
+fn scans_that_prove_nothing_name_their_cause() {
+    for (name, cause) in [("scan-saturated", "scan_saturated"), ("scan-no-template", "no_scan_template")] {
+        let (code, r) = track(&stress().join(name), &["--target", "r1"]);
+        assert_eq!(code, 0, "{r}");
+        let c = classes(&r, "r1");
+        assert!(!c.iter().any(|x| x.0 == "disappearance" || x.0 == "reappearance" && x.1 == "candidate"), "{name}: {c:?}");
+        let u = r["undetermined"].as_array().unwrap().iter().find(|e| e["region"] == "r1").unwrap_or_else(|| panic!("{name}: {c:?}"));
+        assert_eq!((u["class"].as_str(), u["frames"][0].as_u64()), (Some("transient_gap"), Some(20)), "{name}: {u}");
+        assert_eq!(u["evidence"]["return"]["rival_scan"]["not_searched_at_loss"], cause, "{name}: {u}");
+        assert!(!u["why"].as_str().unwrap().contains("more than one"), "{name}: {u}");
+        assert!(r["tracks"]["r1"]["rival_scans"]["not_made"][cause].as_u64().unwrap() >= 1, "{name}");
+    }
 }
 
 /// Many runs, gestures and object samples: exact totals, bounded lists, a bounded report.

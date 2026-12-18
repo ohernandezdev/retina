@@ -1175,6 +1175,30 @@ fn review_controls(p: P) -> Vec<Case> {
     c.events.push(ev("disappearance", Some("r1"), 14, 28));
     c.events.push(ev("reappearance", Some("r1"), 28, 29));
     v.push(c);
+    // An identical card arrives while the card is gone (frame 20, far away); the card returns in
+    // place at 28: what returns may be the newcomer.
+    let tex = obj_tex(p, 270);
+    let mut a = layer("card", tex, [20.0, 20.0], at([60.0 + dx, 40.0]));
+    a.shown = Box::new(|k| !(14..28).contains(&k));
+    let mut twin = layer("twin", tex, [20.0, 20.0], at([270.0, 145.0]));
+    twin.shown = Box::new(|k| k >= 20);
+    let mut c = base("twin-arrives", "identity", one_shot(bg_tex(p, 271), vec![a, twin]), vec![reg("r1", "card")]);
+    c.events.push(ev("disappearance", Some("r1"), 14, 28));
+    let mut e = ev("reappearance", Some("r1"), 28, 29);
+    e["abstain"] = json!(true);
+    e["why"] = json!("an identical card arrived while the card was gone: the identity of what returns is not observable");
+    c.events.push(e);
+    v.push(c);
+    // A card missing one frame in four for 1,200 frames (300 one-frame gaps): longer than any
+    // fixed number of scans a run could make.
+    let mut card = layer("card", obj_tex(p, 273), [20.0, 20.0], at([160.0 + dx, 90.0]));
+    card.shown = Box::new(|k| k % 4 != 1);
+    let mut c = base("blink-long", "positive", one_shot(bg_tex(p, 272), vec![card]), vec![reg("r1", "card")]);
+    c.times = steady(1200, 30.0);
+    for k in (1..1200).step_by(4) {
+        c.events.push(ev("transient_gap", Some("r1"), k, k + 1));
+    }
+    v.push(c);
     // 1280x720: a 320x120 card hidden for 10 frames returns 400 px away; an identical card far
     // away (at two sub-pixel phases of the search grid), or none.
     for (name, twin) in [("twin-720", Some(1000.0)), ("twin-720-shift7", Some(1007.0)), ("unique-720", None)] {
@@ -1871,6 +1895,60 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
     Ok(
         json!({"case": case.name, "input": case.name, "labels": format!("labels/{}.json", case.name), "cli": truth["cli"], "category": case.category, "size": [case.w, case.h], "frames": n}),
     )
+}
+
+/// Stress controls for the whole-picture scan allowance (tests only, no truth beyond the
+/// drawing; not part of any seed): a large card that blinks every other frame at 1280x720 (its
+/// scans cost more than its allowance earns) beside a smaller card that blinks every 8 frames
+/// (`r1`, `r2`); a card among 23 identical ones at 640x360 (a saturated scan); a 16 px card at
+/// 1920x1080 (no level fits a scan).
+pub fn stress_controls() -> Vec<Case> {
+    let p = P { tex_off: 9500, dx: 0.0, speed: 1.0 };
+    let mut v = vec![];
+    let mut big = layer("big", obj_tex(p, 1), [30.0, 30.0], at([300.0, 300.0]));
+    big.shown = Box::new(|k| k % 2 == 0);
+    let mut small = layer("small", obj_tex(p, 2), [40.0, 40.0], at([900.0, 400.0]));
+    small.shown = Box::new(|k| k % 8 != 3);
+    let mut c = base("scan-allowance-720", "stress", one_shot(bg_tex(p, 3), vec![big, small]), vec![reg("r1", "big"), reg("r2", "small")]);
+    (c.w, c.h) = (1280, 720);
+    c.times = steady(120, 30.0);
+    v.push(c);
+    let tex = obj_tex(p, 4);
+    let mut layers = vec![];
+    for (i, id) in [
+        "c00", "c01", "c02", "c03", "c04", "c05", "c06", "c07", "c08", "c09", "c10", "c11", "c12", "c13", "c14", "c15", "c16", "c17", "c18", "c19", "c20",
+        "c21", "c22", "c23",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut l = layer(id, tex, [12.0, 12.0], at([40.0 + 80.0 * (i % 8) as f64, 60.0 + 110.0 * (i / 8) as f64]));
+        if i == 0 {
+            l.shown = Box::new(|k| k != 20);
+        }
+        layers.push(l);
+    }
+    let mut c = base("scan-saturated", "stress", one_shot(bg_tex(p, 5), layers), vec![reg("r1", "c00")]);
+    (c.w, c.h) = (640, 360);
+    v.push(c);
+    let mut card = layer("card", obj_tex(p, 6), [8.0, 8.0], at([960.0, 540.0]));
+    card.shown = Box::new(|k| k != 20);
+    let mut c = base("scan-no-template", "stress", one_shot(bg_tex(p, 7), vec![card]), vec![reg("r1", "card")]);
+    (c.w, c.h) = (1920, 1080);
+    v.push(c);
+    v
+}
+
+/// Writes `cases` under `root` with their labels and `labels/index.json` (`seed` is recorded).
+pub fn write_cases(root: &Path, seed: u64, cases: &[Case]) -> Result<Value> {
+    std::fs::create_dir_all(root.join("labels"))?;
+    let mut index = vec![];
+    for c in cases {
+        index.push(write_case(root, c)?);
+    }
+    let v = json!({"scenario": SCENARIO, "seed": seed, "cases": index});
+    write(&root.join("labels").join("index.json"), (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
+    Ok(v)
 }
 
 /// Writes the cases of `seed` that `keep` selects under `root`, and `labels/index.json`.
