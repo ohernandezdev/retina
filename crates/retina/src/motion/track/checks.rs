@@ -47,8 +47,11 @@ pub(super) const POSITION_TOL_PX: f64 = 2.0;
 pub(super) const PATH_MIN_PX: f64 = 4.0;
 pub(super) const PATH_ANGLE_DEG: f64 = 30.0;
 pub(super) const PATH_RATIO: f64 = 1.25;
-/// Declared samples compared per run or region, at most (the first in trace order).
+/// Declared samples compared per run or region, at most (the first in time order).
 pub(super) const POSITION_SAMPLES: usize = 4096;
+/// A deviation of a single compared frame proves a disagreement only beyond this multiple of
+/// its tolerance; two or more frames in a row beyond the tolerance always do.
+pub(super) const DEVIATION_STRONG: f64 = 2.0;
 /// A progress curve's tolerance: 3 standard errors of the measured progress plus this (timestamp
 /// and box quantization).
 pub(super) const CURVE_FLOOR: f64 = 0.02;
@@ -219,6 +222,16 @@ pub(super) struct Aligned<'a> {
     period: f64,
     names: Vec<String>,
     places: Vec<Place>,
+    /// Declared object samples by object name, sorted by mapped time.
+    box_index: HashMap<String, BoxIndex>,
+}
+
+/// One object's samples: (mapped estimate, low, high, sample index) sorted by estimate, and how
+/// many fall outside the anchors' span.
+#[derive(Default)]
+struct BoxIndex {
+    mapped: Vec<(f64, f64, f64, u32)>,
+    unmapped: u64,
 }
 
 impl<'a> Aligned<'a> {
@@ -262,6 +275,7 @@ impl<'a> Aligned<'a> {
             period: median(&ivs).unwrap_or(0.0),
             names: vec![],
             places: vec![],
+            box_index: HashMap::new(),
         };
         if let Some(t) = tr {
             a.names = display_names(t);
@@ -269,6 +283,18 @@ impl<'a> Aligned<'a> {
             let unplaced = a.places.iter().filter(|p| !matches!(p, Place::Placed { .. })).count();
             if a.fit.is_some() {
                 a.json["runs_unplaced"] = json!(unplaced);
+                let mut ix: HashMap<String, BoxIndex> = HashMap::new();
+                for (i, b) in t.boxes.iter().enumerate() {
+                    let e = ix.entry(t.names.get(b.obj).to_string()).or_default();
+                    match a.map(&b.stamp) {
+                        Some((est, lo, hi)) => e.mapped.push((est, lo, hi, i as u32)),
+                        None => e.unmapped += 1,
+                    }
+                }
+                for e in ix.values_mut() {
+                    e.mapped.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.3.cmp(&y.3)));
+                }
+                a.box_index = ix;
             }
         }
         a
@@ -668,34 +694,44 @@ impl<'a> Aligned<'a> {
 
     /// Declared object boxes (`bbox_px`, media pixels) against the region's observed box at the
     /// frame each sample maps to, within `span` (media seconds) when given.
+    ///
+    /// Samples are found through a per-object index sorted by mapped time (built once), so a
+    /// listed claim looks only at its own interval. Declarations that map to the same frame are
+    /// collapsed: equal ones (centres within POSITION_TOL_PX of the frame's first one) count once, different ones are
+    /// a conflict of the trace with itself.
+    /// The comparison is frame by frame over time (not a median or the endpoints alone): every
+    /// stretch of compared frames where the declared centre is off by more than the tolerance is
+    /// a deviation, and two such frames in a row, or one beyond twice the tolerance, contradict.
+    /// The path compares net displacement and travel along the path (a closed path is not
+    /// still).
     pub(super) fn positions(&self, tr: &trace::Trace, r: &RegionState, target: Option<&str>, span: Option<(f64, f64)>) -> Value {
         let nc = |why: &str| json!({"status": "not_compared", "why": why});
         let Some(t) = target else { return nc("the region declares no trace object") };
         if self.fit.is_none() {
             return nc("engine time is not aligned to the media");
         }
+        let Some(ix) = self.box_index.get(t) else {
+            return json!({"status": "not_compared", "why": "the trace has no sample of this object", "samples": 0,
+                          "kept_samples_dropped_by_the_reader": tr.boxes_dropped});
+        };
         let mut skipped: HashMap<&'static str, u64> = HashMap::new();
-        let mut pairs: Vec<([f64; 2], [f64; 2], f64)> = vec![];
-        let (mut seen, mut vis_conflict, mut agree_hidden) = (0u64, 0u64, 0u64);
-        for bs in tr.boxes.iter().filter(|b| tr.names.get(b.obj) == t) {
-            let Some((est, lo, hi)) = self.map(&bs.stamp) else {
-                if span.is_none() {
-                    seen += 1;
-                    *skipped.entry("outside_the_anchors_span").or_default() += 1;
-                }
-                continue;
-            };
-            if let Some((a, b)) = span {
-                if est < a || est > b {
-                    continue;
-                }
+        let (lo_i, hi_i) = match span {
+            Some((a, b)) => (ix.mapped.partition_point(|x| x.0 < a), ix.mapped.partition_point(|x| x.0 <= b)),
+            None => (0, ix.mapped.len()),
+        };
+        let mut seen = (hi_i - lo_i) as u64;
+        if span.is_none() && ix.unmapped > 0 {
+            seen += ix.unmapped;
+            skipped.insert("outside_the_anchors_span", ix.unmapped);
+        }
+        // Each sample in time order to its one frame (within the mapping's bounds).
+        let mut at: Vec<(usize, usize)> = vec![];
+        for (n, &(_, lo, hi, bi)) in ix.mapped[lo_i..hi_i].iter().enumerate() {
+            if n >= POSITION_SAMPLES {
+                // The rest, in time order, are not read: counted at once.
+                skipped.insert("over_the_sample_limit", (hi_i - lo_i - n) as u64);
+                break;
             }
-            seen += 1;
-            if pairs.len() >= POSITION_SAMPLES {
-                *skipped.entry("over_the_sample_limit").or_default() += 1;
-                continue;
-            }
-            // The one frame shown at that time, within the mapping's bounds.
             let fa = self.pts.partition_point(|&x| x < lo - 1e-6);
             let fb = self.pts.partition_point(|&x| x <= hi + 1e-6);
             if fb <= fa {
@@ -706,9 +742,45 @@ impl<'a> Aligned<'a> {
                 *skipped.entry("several_frames_within_the_bounds").or_default() += 1;
                 continue;
             }
-            let k = fa;
+            at.push((fa, bi as usize));
+        }
+        at.sort_unstable();
+        // Per frame: collapse the declarations.
+        let (mut vis_conflict, mut agree_hidden, mut collapsed) = (0u64, 0u64, 0u64);
+        let mut conflicts: Vec<Value> = vec![];
+        let mut conflicts_total = 0u64;
+        // Compared frames: (frame, observed centre, declared centre, observed se).
+        let mut cmp: Vec<(usize, [f64; 2], [f64; 2], f64)> = vec![];
+        let mut i = 0;
+        while i < at.len() {
+            let k = at[i].0;
+            let mut j = i;
+            while j < at.len() && at[j].0 == k {
+                j += 1;
+            }
+            let decl: Vec<&trace::BoxSample> = at[i..j].iter().map(|x| &tr.boxes[x.1]).collect();
+            collapsed += (decl.len() - 1) as u64;
+            i = j;
+            let hidden = decl.iter().any(|d| d.vis == Some(false));
+            let boxes: Vec<[f64; 2]> =
+                decl.iter().filter(|d| d.vis != Some(false)).filter_map(|d| d.bbox.map(|b| [b[0] + b[2] / 2.0, b[1] + b[3] / 2.0])).collect();
+            let no_box = decl.iter().filter(|d| d.vis != Some(false) && d.bbox.is_none()).count() as u64;
+            if no_box > 0 {
+                *skipped.entry("no_bbox_px").or_default() += no_box;
+            }
+            // Distance of each box from the frame's first declaration (linear in the declarations).
+            let spread = boxes.first().map_or(0.0, |a| boxes.iter().map(|b| (a[0] - b[0]).hypot(a[1] - b[1])).fold(0.0, f64::max));
+            if (hidden && !boxes.is_empty()) || spread > POSITION_TOL_PX {
+                conflicts_total += 1;
+                if conflicts.len() < SAMPLE_LIST {
+                    conflicts.push(json!({"frame": self.first + k, "pts_s": r6(self.pts[k]), "declarations": decl.len(),
+                        "why": if hidden && !boxes.is_empty() { "declared both hidden and with a box" } else { "different boxes for one frame" },
+                        "spread_px": r3(spread)}));
+                }
+                continue;
+            }
             let st = r.frames[k].st;
-            if bs.vis == Some(false) {
+            if hidden {
                 if st == St::Visible {
                     vis_conflict += 1;
                 } else {
@@ -716,17 +788,17 @@ impl<'a> Aligned<'a> {
                 }
                 continue;
             }
-            let Some(b) = bs.bbox else {
-                *skipped.entry("no_bbox_px").or_default() += 1;
-                continue;
-            };
-            if st != St::Visible {
-                *skipped.entry("region_not_observed").or_default() += 1;
+            if boxes.is_empty() {
                 continue;
             }
+            if st != St::Visible {
+                *skipped.entry("region_not_observed").or_default() += boxes.len() as u64;
+                continue;
+            }
+            let n = boxes.len() as f64;
+            let d = [boxes.iter().map(|b| b[0]).sum::<f64>() / n, boxes.iter().map(|b| b[1]).sum::<f64>() / n];
             let o = r.frames[k].bx;
-            let se = r.frames[k].pos_se;
-            pairs.push(([o[0] + o[2] / 2.0, o[1] + o[3] / 2.0], [b[0] + b[2] / 2.0, b[1] + b[3] / 2.0], se));
+            cmp.push((k, [o[0] + o[2] / 2.0, o[1] + o[3] / 2.0], d, r.frames[k].pos_se));
         }
         let mut sk = serde_json::Map::new();
         let mut keys: Vec<_> = skipped.into_iter().collect();
@@ -734,61 +806,98 @@ impl<'a> Aligned<'a> {
         for (k, n) in keys {
             sk.insert(k.into(), json!(n));
         }
-        let mut v = json!({"samples": seen, "compared": pairs.len(), "skipped": sk, "declared_hidden_but_visible": vis_conflict, "declared_hidden_and_not_observed": agree_hidden,
-                           "units": "media pixels (box centres)", "kept_samples_dropped_by_the_reader": tr.boxes_dropped});
+        let truncated = sk.contains_key("over_the_sample_limit") || tr.boxes_dropped > 0;
+        let mut v = json!({"samples": seen, "compared_frames": cmp.len(), "same_frame_duplicates_collapsed": collapsed, "skipped": sk,
+                           "declared_hidden_but_visible_frames": vis_conflict, "declared_hidden_and_not_observed_frames": agree_hidden,
+                           "conflicting_frames": conflicts_total, "units": "media pixels (box centres)", "kept_samples_dropped_by_the_reader": tr.boxes_dropped});
+        if conflicts_total > 0 {
+            v["conflicts"] = json!(conflicts);
+        }
         if seen == 0 {
             v["status"] = json!("not_compared");
             v["why"] = json!("no declared sample of the object in the run's time");
             return v;
         }
-        if pairs.len() < POSITION_MIN_SAMPLES {
-            v["status"] = json!(if vis_conflict > 0 { "contradicts" } else { "insufficient" });
-            v["why"] = json!(if vis_conflict > 0 {
-                format!("samples declare the object hidden while its region is seen; fewer than {POSITION_MIN_SAMPLES} positions could be compared")
+        // Frame by frame.
+        let tol_at = |se: f64| POSITION_TOL_PX + 3.0 * se;
+        let errs: Vec<f64> = cmp.iter().map(|(_, o, d, _)| (o[0] - d[0]).hypot(o[1] - d[1])).collect();
+        let off: Vec<bool> = cmp.iter().zip(&errs).map(|(c, e)| *e > tol_at(c.3)).collect();
+        let mut deviations = vec![];
+        let (mut dev_total, mut isolated, mut proven) = (0u64, 0u64, 0u64);
+        let mut q = 0;
+        while q < cmp.len() {
+            if !off[q] {
+                q += 1;
+                continue;
+            }
+            let a = q;
+            while q < cmp.len() && off[q] {
+                q += 1;
+            }
+            let w = (a..q).max_by(|x, y| errs[*x].total_cmp(&errs[*y])).unwrap();
+            let strong = q - a >= 2 || errs[w] > DEVIATION_STRONG * tol_at(cmp[w].3);
+            dev_total += 1;
+            if strong {
+                proven += 1;
             } else {
-                format!("fewer than {POSITION_MIN_SAMPLES} samples could be compared")
-            });
-            return v;
+                isolated += 1;
+            }
+            if deviations.len() < SAMPLE_LIST {
+                let (ka, kb, kw) = (cmp[a].0, cmp[q - 1].0, cmp[w].0);
+                deviations.push(json!({
+                    "frames": [self.first + ka, self.first + kb], "pts_s": [r6(self.pts[ka]), r6(self.pts[kb])], "compared_frames": q - a,
+                    "worst": {"frame": self.first + kw, "distance_px": r3(errs[w]), "tolerance_px": r3(tol_at(cmp[w].3)),
+                              "observed_px": [r3(cmp[w].1[0]), r3(cmp[w].1[1])], "declared_px": [r3(cmp[w].2[0]), r3(cmp[w].2[1])]},
+                    "proven": strong,
+                }));
+            }
         }
-        let errs: Vec<f64> = pairs.iter().map(|(o, d, _)| (o[0] - d[0]).hypot(o[1] - d[1])).collect();
-        let se = pairs.iter().map(|x| x.2).fold(0.0, f64::max);
-        let tol = POSITION_TOL_PX + 3.0 * se;
-        let med = median(&errs).unwrap_or(0.0);
-        let max = errs.iter().copied().fold(0.0, f64::max);
-        let (first, last) = (pairs[0], pairs[pairs.len() - 1]);
-        let dobs = [last.0[0] - first.0[0], last.0[1] - first.0[1]];
-        let ddec = [last.1[0] - first.1[0], last.1[1] - first.1[1]];
-        let (lo, ld) = (dobs[0].hypot(dobs[1]), ddec[0].hypot(ddec[1]));
-        let path = if lo < PATH_MIN_PX && ld < PATH_MIN_PX {
-            json!({"status": "consistent", "why": "neither moves", "observed_px": [r3(dobs[0]), r3(dobs[1])], "declared_px": [r3(ddec[0]), r3(ddec[1])]})
-        } else if lo < PATH_MIN_PX || ld < PATH_MIN_PX {
-            json!({"status": "differs", "why": "one moves and the other does not", "observed_px": [r3(dobs[0]), r3(dobs[1])], "declared_px": [r3(ddec[0]), r3(ddec[1])]})
-        } else {
-            let ang = ((dobs[0] * ddec[0] + dobs[1] * ddec[1]) / (lo * ld)).clamp(-1.0, 1.0).acos().to_degrees();
-            let ratio = lo / ld;
-            let ok = ang <= PATH_ANGLE_DEG && (1.0 / PATH_RATIO..=PATH_RATIO).contains(&ratio);
-            json!({"status": if ok { "consistent" } else { "differs" }, "angle_deg": r3(ang), "length_ratio": r4(ratio),
-                   "observed_px": [r3(dobs[0]), r3(dobs[1])], "declared_px": [r3(ddec[0]), r3(ddec[1])]})
-        };
+        if !cmp.is_empty() {
+            let max = errs.iter().copied().fold(0.0, f64::max);
+            v["centre_error_px"] = json!({"median": r3(median(&errs).unwrap_or(0.0)), "max": r3(max)});
+            v["tolerance_px"] = json!({"min": r3(cmp.iter().map(|c| tol_at(c.3)).fold(f64::INFINITY, f64::min)), "max": r3(cmp.iter().map(|c| tol_at(c.3)).fold(0.0, f64::max))});
+            let (fk, lk) = (cmp[0].0, cmp[cmp.len() - 1].0);
+            let gap = cmp.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap_or(0);
+            v["coverage"] = json!({"first_frame": self.first + fk, "last_frame": self.first + lk, "frames_in_between": lk - fk + 1,
+                                   "compared_frames": cmp.len(), "largest_gap_frames": gap});
+            v["deviations_total"] = json!(dev_total);
+            v["deviations"] = json!(deviations);
+        }
+        let path = (cmp.len() >= POSITION_MIN_SAMPLES).then(|| path_shape(&cmp));
         let mut why = vec![];
-        if med > tol {
-            why.push("the declared box centres are farther from the observed ones than the tolerance");
+        if proven > 0 {
+            why.push("the declared box centres leave the observed ones by more than the tolerance (on two compared frames in a row, or by more than twice it on one)");
         }
-        if path["status"] == "differs" {
-            why.push("the declared path differs from the observed one");
+        if let Some(p) = &path {
+            if p["status"] == "differs" {
+                why.push("the declared path differs from the observed one");
+            }
         }
         if vis_conflict > 0 {
             why.push("samples declare the object hidden while its region is seen");
         }
-        v["status"] = json!(if why.is_empty() { "consistent" } else { "contradicts" });
-        if !why.is_empty() {
-            v["why"] = json!(why.join("; "));
+        let (status, w): (&str, Option<String>) = if !why.is_empty() {
+            ("contradicts", Some(why.join("; ")))
+        } else if conflicts_total > 0 {
+            (
+                "conflicting_declarations",
+                Some("the trace declares different boxes, or both a box and hidden, for one frame: no agreement can be claimed".into()),
+            )
+        } else if cmp.len() < POSITION_MIN_SAMPLES {
+            ("insufficient", Some(format!("fewer than {POSITION_MIN_SAMPLES} distinct observed frames could be compared")))
+        } else if truncated {
+            ("partly_compared", Some("no disagreement where compared, but samples were left out (sample limit, or samples the reader dropped)".into()))
+        } else {
+            ("consistent", (isolated > 0).then(|| format!("{isolated} isolated deviation(s) of one frame within twice the tolerance: not taken as a defect")))
+        };
+        v["status"] = json!(status);
+        if let Some(w) = w {
+            v["why"] = json!(w);
         }
-        v["centre_error_px"] = json!({"median": r3(med), "max": r3(max)});
-        v["tolerance_px"] = json!(r3(tol));
-        v["observed_se_px"] = json!(r3(se));
-        v["path"] = path;
-        v["note"] = json!("declared boxes are in media pixels (bbox_px): they are compared as given, never transformed; a region given away from its object's centre shows as an offset");
+        if let Some(p) = path {
+            v["path"] = p;
+        }
+        v["note"] = json!("declared boxes are in media pixels (bbox_px): they are compared as given, never transformed, and never used to track; a region given away from its object's centre shows as an offset");
         v
     }
 
@@ -1183,6 +1292,70 @@ impl Prefix {
         let i = self.moving.partition_point(|&q| q < b);
         (i > 0).then(|| self.moving[i - 1]).filter(|&q| q >= a)
     }
+}
+
+/// The shape of the observed and declared paths over the compared frames: net displacement
+/// (first to last), travel along the path (thinned to steps of at least PATH_MIN_PX, so pixel
+/// noise does not add up), and their class: `still` (no travel), `closed` (travel but no net
+/// displacement: out and back) or `moving`. Different classes differ; two moving paths must
+/// agree in direction (PATH_ANGLE_DEG) and net length (PATH_RATIO); travel lengths must agree
+/// within PATH_RATIO when either travels.
+fn path_shape(cmp: &[(usize, [f64; 2], [f64; 2], f64)]) -> Value {
+    let travel = |pts: &mut dyn Iterator<Item = [f64; 2]>| -> f64 {
+        let mut it = pts.peekable();
+        let Some(mut last) = it.next() else { return 0.0 };
+        let mut sum = 0.0;
+        let mut end = last;
+        for p in it {
+            end = p;
+            let d = (p[0] - last[0]).hypot(p[1] - last[1]);
+            if d >= PATH_MIN_PX {
+                sum += d;
+                last = p;
+            }
+        }
+        sum + (end[0] - last[0]).hypot(end[1] - last[1])
+    };
+    let (f, l) = (&cmp[0], &cmp[cmp.len() - 1]);
+    let dobs = [l.1[0] - f.1[0], l.1[1] - f.1[1]];
+    let ddec = [l.2[0] - f.2[0], l.2[1] - f.2[1]];
+    let (no, nd) = (dobs[0].hypot(dobs[1]), ddec[0].hypot(ddec[1]));
+    let (to, td) = (travel(&mut cmp.iter().map(|c| c.1)), travel(&mut cmp.iter().map(|c| c.2)));
+    let class = |net: f64, tr: f64| {
+        if net >= PATH_MIN_PX {
+            "moving"
+        } else if tr >= PATH_MIN_PX {
+            "closed"
+        } else {
+            "still"
+        }
+    };
+    let (co, cd) = (class(no, to), class(nd, td));
+    let mut v = json!({"observed": {"shape": co, "net_px": [r3(dobs[0]), r3(dobs[1])], "travel_px": r3(to)},
+                       "declared": {"shape": cd, "net_px": [r3(ddec[0]), r3(ddec[1])], "travel_px": r3(td)}});
+    let mut why = vec![];
+    if co != cd {
+        why.push("one path is still, closed (out and back) or moving and the other is not");
+    } else if co == "moving" {
+        let ang = ((dobs[0] * ddec[0] + dobs[1] * ddec[1]) / (no * nd)).clamp(-1.0, 1.0).acos().to_degrees();
+        v["angle_deg"] = json!(r3(ang));
+        v["net_length_ratio"] = json!(r4(no / nd));
+        if ang > PATH_ANGLE_DEG || !(1.0 / PATH_RATIO..=PATH_RATIO).contains(&(no / nd)) {
+            why.push("the net displacements differ in direction or length");
+        }
+    }
+    if co != "still" && cd != "still" {
+        let tr = to.max(1e-9) / td.max(1e-9);
+        v["travel_ratio"] = json!(r4(tr));
+        if !(1.0 / PATH_RATIO..=PATH_RATIO).contains(&tr) {
+            why.push("the lengths travelled along the paths differ");
+        }
+    }
+    v["status"] = json!(if why.is_empty() { "consistent" } else { "differs" });
+    if !why.is_empty() {
+        v["why"] = json!(why.join("; "));
+    }
+    v
 }
 
 /// The declared positions of each region's object over the whole trace (rows for the first

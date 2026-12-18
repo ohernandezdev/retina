@@ -2495,7 +2495,8 @@ fn thresholds() -> Value {
     });
     t["release"] = json!({"displaced_px": checks::DISPLACED_PX, "displaced_log_scale": checks::DISPLACED_LOG_SCALE, "away_px": checks::AWAY_PX, "away_log_scale": checks::AWAY_LOG_SCALE});
     t["declared_positions"] = json!({"min_samples": checks::POSITION_MIN_SAMPLES, "tolerance_px": checks::POSITION_TOL_PX, "path_min_px": checks::PATH_MIN_PX,
-        "path_angle_deg": checks::PATH_ANGLE_DEG, "path_length_ratio": checks::PATH_RATIO, "samples_per_check": checks::POSITION_SAMPLES});
+        "path_angle_deg": checks::PATH_ANGLE_DEG, "path_length_ratio": checks::PATH_RATIO, "samples_per_check": checks::POSITION_SAMPLES,
+        "deviation_strong": checks::DEVIATION_STRONG});
     t["slow_blend"] = json!({"frames_apart": SLOW_LAG, "kept_thumbnails": RUN_STORE, "edge_weight": BLEND_EDGE, "step_max": BLEND_STEP_MAX});
     t["surroundings_shown"] =
         json!({"sd_ratio": REVEAL_SD_RATIO, "sd_floor_luma": REVEAL_SD_FLOOR, "mean_sds": REVEAL_MEAN_SD, "mean_floor_luma": REVEAL_MEAN_FLOOR});
