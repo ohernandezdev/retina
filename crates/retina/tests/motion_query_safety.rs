@@ -1,8 +1,11 @@
 //! Retina Motion RM-05: regression tests for the review of 0e65233 (R1 to R6). What an index
 //! writer may replace, sources bound to the run that reads them, bounded work under small byte
 //! limits, exact candidate counts, picture sizes checked against the decoder, and coverage of
-//! windows the tracker never analysed. Every fixture is generated here; the expected values are
-//! written from the fixtures' construction, not from a run.
+//! windows the tracker never analysed. Then the re-review of 8530e55: large outputs hold at most
+//! the cache of encoded images and one image (N1), the held manifest and trace are read from
+//! their start whatever the offset their duplicated handles share (N2), and nothing is written
+//! anywhere inside a published evidence directory. Every fixture is generated here; the expected
+//! values are written from the fixtures' construction, not from a run.
 mod common;
 use common::*;
 use retina::motion::index::{self, BuildOpts, Stage};
@@ -426,7 +429,10 @@ fn swapped_media_never_mixes_sources() {
 /// Deterministic noise at 1920x1080 (each sample from a xorshift sequence), raw 4:2:0 encoded
 /// by Retina's own front end at 100 Mbit/s.
 fn noise_clip(path: &Path, n: u32) {
-    let (w, h) = (1920usize, 1080usize);
+    noise_clip_sized(path, n, 1920, 1080);
+}
+
+fn noise_clip_sized(path: &Path, n: u32, w: usize, h: usize) {
     let raw = path.with_extension("yuv");
     let mut data = Vec::with_capacity(w * h * 3 / 2 * n as usize);
     let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -437,7 +443,8 @@ fn noise_clip(path: &Path, n: u32) {
         data.push(16 + ((x >> 24) % 220) as u8);
     }
     std::fs::write(&raw, &data).unwrap();
-    let o = run(&["-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", "1920x1080", "-r", "30", "-i", s(&raw), "-c:v", "libx264", "-b:v", "100M", s(path)]);
+    let size = format!("{w}x{h}");
+    let o = run(&["-y", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size, "-r", "30", "-i", s(&raw), "-c:v", "libx264", "-b:v", "100M", s(path)]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     std::fs::remove_file(&raw).unwrap();
 }
@@ -454,7 +461,8 @@ fn tiny_byte_limits_bound_the_work_on_large_pictures() {
     let (code, r) = json_run(&["motion", "query", s(&v), "--max-images", "64", "--max-bytes", "1000", "--out", s(&d.join("tiny")), "--json"]);
     assert_eq!(code, 0, "{r}");
     assert_eq!((r["budget"]["images"].as_u64(), r["budget"]["bytes"].as_u64()), (Some(0), Some(0)));
-    assert_eq!(r["cost"]["encoded_bytes_kept"].as_u64(), Some(0), "nothing that cannot fit is kept");
+    assert_eq!(r["cost"]["encoded_bytes"]["cache_peak"].as_u64(), Some(0), "nothing that cannot fit is kept");
+    assert!(r["cost"]["encoded_bytes_kept"].as_u64().unwrap() <= 1000, "at most the image in progress, up to the cap: {}", r["cost"]);
     for o in r["omitted"].as_array().unwrap() {
         if o["reason"] == "max_bytes" {
             assert_eq!(o["bytes_at_least"], json!(1001), "{o}");
@@ -597,4 +605,372 @@ fn windows_past_the_analysed_range_are_not_analysed() {
     let w = cut["why"].as_str().unwrap();
     assert!(w.contains("listed 1000 of 1200") && !w.contains("not analysed"), "{w}");
     assert_eq!(cov("5..15", "early")["status"], json!("complete"));
+}
+
+/// Every file under `d`, with its SHA-256 (relative names, sorted).
+fn tree(d: &Path) -> Vec<(String, String)> {
+    let mut v = vec![];
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(x) = stack.pop() {
+        for e in std::fs::read_dir(&x).unwrap() {
+            let p = e.unwrap().path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let rel = p.strip_prefix(d).unwrap().to_string_lossy().into_owned();
+            if m.is_dir() {
+                stack.push(p);
+                v.push((rel, "dir".into()));
+            } else if m.is_file() {
+                v.push((rel, sha(&p)));
+            } else {
+                v.push((rel, "link".into()));
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+/// Re-review: an index (and its lock) is never written anywhere inside a published evidence
+/// directory, in `images/` or below, whatever the path's spelling; the refusal comes before any
+/// lock or temporary file, and the evidence keeps every file and byte.
+#[test]
+fn published_evidence_trees_are_never_written_into() {
+    let d = tmp("motion_query_safety", "evidence-tree");
+    let v = d.join("clip.mp4");
+    clip(&v, 30, 40);
+    index_ok(&v, &[]);
+    let ev = d.join("ev");
+    let (code, r) = json_run(&["motion", "query", s(&v), "--frames", "0..10", "--max-images", "3", "--out", s(&ev), "--json"]);
+    assert_eq!(code, 0, "{r}");
+    std::fs::create_dir(ev.join("images").join("sub")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ev.join("images"), d.join("alias")).unwrap();
+    let before = tree(&ev);
+    let top = names(&d);
+    let mut paths = vec![
+        ev.join("images").join("x.idx"),
+        ev.join("images").join("sub").join("x.idx"),
+        ev.join("images").join("missing").join("x.idx"),
+        ev.join("images").join("sub").join("..").join("y.idx"),
+        ev.join(".").join("images").join("z.idx"),
+        ev.join("w.idx"),
+    ];
+    if cfg!(unix) {
+        paths.push(d.join("alias").join("x.idx"));
+        paths.push(d.join("alias").join("sub").join("x.idx"));
+    }
+    for p in &paths {
+        for args in [
+            vec!["motion", "index", s(&v), "--index", s(p), "--json"],
+            vec!["motion", "index", s(&v), "--index", s(p), "--force", "--json"],
+            vec!["motion", "query", s(&v), "--index", s(p), "--reindex", "--frames", "0..4", "--out", s(&d.join("never")), "--json"],
+        ] {
+            let (code, r) = json_run(&args);
+            assert_eq!(code, 2, "{args:?}: {r}");
+            assert!(r["error"].as_str().unwrap().contains("inside a published evidence directory"), "{args:?}: {r}");
+            assert_eq!(tree(&ev), before, "{args:?}");
+            assert_eq!(names(&d), top, "{args:?}");
+        }
+    }
+    // Beside the evidence (not inside it), an index may still be written.
+    index_ok(&v, &["--index", s(&d.join("beside.idx"))]);
+    assert_eq!(tree(&ev), before);
+}
+
+/// A 160x120 session of 90 frames with one region on target `box`, two anchors and a trace of
+/// markers and runs on that target (written here, numbers chosen by hand).
+fn box_session(d: &Path) -> PathBuf {
+    let s_dir = d.join("s");
+    std::fs::create_dir_all(&s_dir).unwrap();
+    clip(&s_dir.join("clip.mp4"), 90, 40);
+    std::fs::write(
+        s_dir.join("session.json"),
+        r#"{"schema":"motion/0.1","mode":"realtime_device","clock":{"kind":"monotonic","description":"test clock"},
+ "media":"clip.mp4","events":"events.jsonl","viewport":{"width":160,"height":120},
+ "coordinates":{"origin":"top_left","units":"px","y":"down"},
+ "capture":{"permission":"not_required","scope":"target_only","source":"offscreen_render"},
+ "animations":["slide"],
+ "anchors":[{"engine_s":20.1,"media_pts_s":0.1,"reference":"a","uncertainty_s":0.002},{"engine_s":22.9,"media_pts_s":2.9,"reference":"b","uncertainty_s":0.002}],
+ "regions":[{"id":"boxr","bbox_px":[0,40,160,40],"target":"box"}]}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        s_dir.join("events.jsonl"),
+        r#"{"ev":"marker","name":"start","t":20.0}
+{"dur":0.6,"ev":"anim_start","id":"slide","run":1,"t":20.4,"target":"box"}
+{"ev":"anim_end","id":"slide","interrupted":false,"run":1,"t":21.0}
+{"ev":"marker","name":"tap","t":21.2}
+{"dur":0.8,"ev":"anim_start","id":"slide","run":2,"t":21.5,"target":"box"}
+{"ev":"anim_end","id":"slide","interrupted":false,"run":2,"t":22.3}
+{"ev":"marker","name":"end","t":22.8}
+"#,
+    )
+    .unwrap();
+    s_dir
+}
+
+/// N2: the held manifest and trace are read from their start by every stage, whatever the
+/// offset their open file shares with a duplicated handle (as an open of `/dev/fd/N` shares it on
+/// macOS): validation, cadence and track see the same session as from the paths, for normal,
+/// empty, missing and malformed inputs, and an index built from parked handles equals one built
+/// from the paths byte for byte.
+#[test]
+fn held_files_are_read_from_their_start_whatever_their_shared_offset() {
+    use retina::motion::{pin::Pins, validate};
+    use std::io::{Seek, SeekFrom};
+    use std::sync::Arc;
+    let d = tmp("motion_query_safety", "held-offsets");
+    let sd = box_session(&d);
+    let (man, ev) = (sd.join("session.json"), sd.join("events.jsonl"));
+    let good_man = std::fs::read(&man).unwrap();
+    let good_ev = std::fs::read(&ev).unwrap();
+    // A handle held open, with its offset (shared with a duplicate) parked at the end.
+    let parked = |p: &Path| -> Option<(Arc<std::fs::File>, std::fs::File)> {
+        let f = std::fs::File::open(p).ok()?;
+        let mut dup = f.try_clone().unwrap();
+        dup.seek(SeekFrom::End(0)).unwrap();
+        Some((Arc::new(f), dup))
+    };
+    let cases: [(&str, &[u8], Option<&[u8]>); 6] = [
+        ("normal", &good_man, Some(&good_ev)),
+        ("empty trace", &good_man, Some(b"")),
+        ("malformed trace", &good_man, Some(b"{\"ev\":\"marker\",\"t\":\nnot json\n")),
+        ("missing trace", &good_man, None),
+        ("empty manifest", b"", Some(&good_ev)),
+        ("malformed manifest", b"{\"schema\": \"motion/0.1\",", Some(&good_ev)),
+    ];
+    for (what, m, e) in cases {
+        std::fs::write(&man, m).unwrap();
+        match e {
+            Some(e) => std::fs::write(&ev, e).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&ev);
+            }
+        }
+        let opts = |pinned| validate::Opts { input: sd.clone(), media: None, timeline: true, pinned };
+        let (want, ok) = validate::validate(&opts(None)).unwrap();
+        let (hm, _dm) = parked(&man).unzip();
+        let (ht, mut dt) = parked(&ev).unzip();
+        let pinned = validate::Pinned { manifest: hm, media: None, trace: ht };
+        for round in 0..2 {
+            let (got, gok) = validate::validate(&opts(Some(pinned.clone()))).unwrap();
+            assert_eq!((&got, gok), (&want, ok), "{what}, read {round}");
+            if let Some(dt) = dt.as_mut() {
+                assert_eq!(dt.stream_position().unwrap(), e.unwrap().len() as u64, "{what}: the shared offset is never used");
+            }
+        }
+        if what == "normal" {
+            assert!(ok, "{want}");
+        }
+    }
+    std::fs::write(&man, &good_man).unwrap();
+    std::fs::write(&ev, &good_ev).unwrap();
+
+    // The whole index: from the paths, then from held files whose shared offsets are parked at
+    // the end before every stage.
+    let opts = |ip: &Path| BuildOpts {
+        input: sd.clone(),
+        media: None,
+        index: Some(ip.to_path_buf()),
+        targets: vec![],
+        method: None,
+        max_side: None,
+        force: false,
+        protect: Default::default(),
+    };
+    let (a, code) = index::index_cmd_with(&opts(&d.join("a.idx")), None, None).unwrap();
+    assert_eq!(code, 0, "{a}");
+    let src = index::resolve(&sd, None).unwrap();
+    let pins = Pins::open(&src).unwrap();
+    let dups: Vec<std::fs::File> =
+        [Some(&pins.media), pins.manifest.as_ref(), pins.trace.as_ref()].into_iter().flatten().map(|p| p.file.try_clone().unwrap()).collect();
+    assert_eq!(dups.len(), 3);
+    let park = || {
+        for mut f in dups.iter() {
+            f.seek(SeekFrom::End(0)).unwrap();
+        }
+    };
+    park();
+    let hook = |_s: Stage| park();
+    let (b, code) = index::index_cmd_with(&opts(&d.join("b.idx")), Some(&pins), Some(&hook)).unwrap();
+    assert_eq!(code, 0, "{b}");
+    let (ia, ib) = (std::fs::read(d.join("a.idx")).unwrap(), std::fs::read(d.join("b.idx")).unwrap());
+    assert_eq!(ia, ib, "the index from parked handles equals the one from the paths");
+    let ix = index::decode(&ib).unwrap();
+    assert_eq!(ix.coverage.track.status, "complete", "{:?}", ix.coverage.track);
+    assert!(ix.regions.iter().any(|r| r.id == "boxr" && r.tracked), "boxr is tracked");
+    assert_eq!(ix.trace.as_ref().map(|t| (t.alignment.as_str(), t.runs.len())), Some(("aligned", 2)));
+    assert_eq!(ix.media.pts.len(), 90);
+    // query --reindex from parked handles too: rebuilt, and the same index.
+    std::fs::write(d.join("c.idx"), &ib[..40]).unwrap();
+    let qo = query::Opts {
+        input: Some(sd.clone()),
+        index: Some(d.join("c.idx")),
+        frames: Some("0..10".into()),
+        max_images: Some(2),
+        out: Some(d.join("q")),
+        reindex: true,
+        ..Default::default()
+    };
+    let (r, code) = query::query_with(&qo, Some(&hook)).unwrap();
+    assert_eq!((code, r["index"]["status"].as_str()), (0, Some("rebuilt")), "{r}");
+    assert_eq!(std::fs::read(d.join("c.idx")).unwrap(), ia);
+}
+
+/// Mean absolute difference between a PNG of a whole frame and that frame decoded by the
+/// command line to RGB (an independent conversion).
+fn frame_mae(v: &Path, k: u64, png_path: &Path, w: usize, h: usize) -> f64 {
+    let raw = png_path.with_extension("rgb");
+    let o = run(&["-v", "error", "-y", "-i", s(v), "-vf", &format!("select=eq(n\\,{k})"), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", s(&raw)]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let want = std::fs::read(&raw).unwrap();
+    std::fs::remove_file(&raw).unwrap();
+    let dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(png_path).unwrap()));
+    let mut rd = dec.read_info().unwrap();
+    let mut buf = vec![0; rd.output_buffer_size()];
+    let info = rd.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width as usize, info.height as usize, want.len()), (w, h, w * h * 3));
+    buf.iter().zip(&want).map(|(&a, &b)| (a as f64 - b as f64).abs()).sum::<f64>() / want.len() as f64
+}
+
+/// N1: outputs far above the 64 MiB cache hold at most the cache and one image in memory. Two
+/// queries on the same clip, both with a second pass, 24 and 64 images (about 130 and 270 MB):
+/// the larger one's peak memory stays within 64 MiB of the smaller one's (holding every
+/// re-encoded image, as 8530e55 did, adds the 140 MB between them), the reported encoded bytes
+/// stay under the cache limit plus one image, and the images on disk are whole, counted as
+/// reported, and the frames' pixels (re-encoded ones included).
+#[test]
+fn large_outputs_hold_at_most_the_cache_and_one_image() {
+    let d = tmp("motion_query_safety", "large-output");
+    let v = d.join("noise.mp4");
+    noise_clip(&v, 48);
+    index_ok(&v, &[]);
+    let (code, small) = json_run(&["motion", "query", s(&v), "--max-images", "24", "--max-bytes", "1073741824", "--out", s(&d.join("some")), "--json"]);
+    assert_eq!(code, 0, "{small}");
+    let out = d.join("all");
+    let (code, r) = json_run(&["motion", "query", s(&v), "--max-images", "64", "--max-bytes", "1073741824", "--out", s(&out), "--json"]);
+    assert_eq!(code, 0, "{r}");
+    let ev = r["evidence"].as_array().unwrap();
+    assert_eq!(ev.len(), 49, "the overview and 48 frames");
+    let total: u64 = ev.iter().map(|e| e["bytes"].as_u64().unwrap()).sum();
+    assert!(total > 200 << 20, "{total} bytes: well above the cache");
+    let on_disk: u64 = std::fs::read_dir(out.join("images")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum();
+    assert_eq!((on_disk, r["budget"]["bytes"].as_u64()), (total, Some(total)));
+    for e in ev {
+        assert_eq!(std::fs::metadata(out.join(e["file"].as_str().unwrap())).unwrap().len(), e["bytes"].as_u64().unwrap(), "{e}");
+    }
+    let c = &r["cost"];
+    let some_bytes = small["budget"]["bytes"].as_u64().unwrap();
+    assert!(some_bytes > 100 << 20 && total - some_bytes > 100 << 20, "{some_bytes} and {total} bytes");
+    let (rss_all, rss_some) = (c["max_rss_kib"].as_u64().unwrap(), small["cost"]["max_rss_kib"].as_u64().unwrap());
+    assert!(rss_all < rss_some + (64 << 10), "peak RSS {rss_all} KiB for {total} bytes against {rss_some} KiB for {some_bytes} bytes");
+    let largest = ev.iter().map(|e| e["bytes"].as_u64().unwrap()).max().unwrap();
+    assert!(c["images_encoded_again"].as_u64().unwrap() >= 30, "{c}");
+    assert!(c["encoded_bytes"]["cache_peak"].as_u64().unwrap() <= 64 << 20, "{c}");
+    assert!(c["encoded_bytes_kept"].as_u64().unwrap() <= (64 << 20) + largest, "{c}");
+    // Pixels: the first image written from the cache and the last one encoded again, each
+    // closer to its own frame than half its distance to the next one (noise in every plane: the
+    // two RGB conversions differ in chroma upsampling and clipping, a wrong frame far more).
+    let crops: Vec<&Value> = ev.iter().filter(|e| e["kind"] == "crop").collect();
+    for e in [crops[0], crops[crops.len() - 1]] {
+        let (k, png_path) = (e["pos"].as_u64().unwrap(), out.join(e["file"].as_str().unwrap()));
+        let own = frame_mae(&v, k, &png_path, 1920, 1080);
+        let other = frame_mae(&v, if k == 0 { 1 } else { k - 1 }, &png_path, 1920, 1080);
+        assert!(own < other / 2.0, "{e}: mean error {own} against {other} for the next frame");
+    }
+    // The 24-image run's images are the same files, byte for byte.
+    for e in small["evidence"].as_array().unwrap() {
+        let twin = ev.iter().find(|x| x["pos"] == e["pos"] && x["kind"] == e["kind"] && x["crop"] == e["crop"]).unwrap();
+        assert_eq!(sha(&d.join("some").join(e["file"].as_str().unwrap())), sha(&out.join(twin["file"].as_str().unwrap())));
+    }
+}
+
+/// The private staging directory of a query publishing at `out`, if one is left.
+fn staging_of(out: &Path) -> Vec<String> {
+    let prefix = format!(".{}.retina-query-", out.file_name().unwrap().to_string_lossy());
+    names(out.parent().unwrap()).into_iter().filter(|n| n.starts_with(&prefix)).collect()
+}
+
+/// N1: with no cache, every image is encoded a second time straight into its file, the same
+/// bytes as with the cache; a write that fails in that pass, or a source changed while it runs,
+/// publishes nothing and leaves no staging directory.
+#[test]
+fn second_pass_failures_publish_nothing() {
+    let (d, v, _) = ab("second-pass");
+    let o = |out: &Path| query::Opts {
+        input: Some(v.clone()),
+        frames: Some("0..30".into()),
+        max_images: Some(8),
+        out: Some(out.to_path_buf()),
+        ..Default::default()
+    };
+    let (cached, _) = query::query_with(&o(&d.join("cached")), None).unwrap();
+    let (again, _) = query::query_with_cache(&o(&d.join("again")), None, 0).unwrap();
+    assert_eq!(cached["cost"]["images_encoded_again"], json!(0));
+    assert_eq!(again["cost"]["images_encoded_again"], json!(8));
+    assert_eq!(again["cost"]["encoded_bytes"]["cache_peak"], json!(0));
+    assert!(
+        again["cost"]["encoded_bytes_kept"].as_u64().unwrap()
+            <= again["evidence"].as_array().unwrap().iter().map(|e| e["bytes"].as_u64().unwrap()).max().unwrap()
+    );
+    assert_eq!(tree(&d.join("cached")), tree(&d.join("again")), "the same files and bytes");
+    let listing = names(&d);
+
+    // The images directory replaced by a file once the cache is written: pass 2 cannot write.
+    let out = d.join("broken");
+    let hook = |st: Stage| {
+        if st == Stage::Staged {
+            let stage = d.join(&staging_of(&out)[0]);
+            std::fs::rename(stage.join("images"), stage.join("images.moved")).unwrap();
+            std::fs::write(stage.join("images"), b"not a directory").unwrap();
+        }
+    };
+    let e = query::query_with_cache(&o(&out), Some(&hook), 0).unwrap_err();
+    assert!(format!("{e:#}").contains("could not be written"), "{e:#}");
+    assert!(!out.exists());
+    assert_eq!(names(&d), listing);
+
+    // Half the images cached, then the media rewritten in place after the first re-encoded one.
+    let out = d.join("changed");
+    let n = std::cell::Cell::new(0);
+    let hook = |st: Stage| {
+        if st == Stage::Reencoded {
+            n.set(n.get() + 1);
+            if n.get() == 1 {
+                let b = std::fs::read(d.join("B.mp4")).unwrap();
+                std::fs::OpenOptions::new().write(true).open(&v).and_then(|mut f| std::io::Write::write_all(&mut f, &b)).unwrap();
+            }
+        }
+    };
+    let small = cached["evidence"].as_array().unwrap().iter().map(|e| e["bytes"].as_u64().unwrap()).sum::<u64>() / 2;
+    let e = query::query_with_cache(&o(&out), Some(&hook), small).unwrap_err();
+    assert!(format!("{e:#}").contains("changed in place"), "{e:#}");
+    assert!(!out.exists() && staging_of(&out).is_empty());
+    assert_eq!(names(&d), listing);
+
+    // B renamed over the media during pass 2: the run reads the file it holds, and fails at
+    // the last check (the held file lost its name), or would show only A's pixels.
+    let (d, v, _) = ab("second-pass-rename");
+    let o = |out: &Path| query::Opts {
+        input: Some(v.clone()),
+        frames: Some("0..30".into()),
+        max_images: Some(8),
+        out: Some(out.to_path_buf()),
+        ..Default::default()
+    };
+    let out = d.join("renamed");
+    let n = std::cell::Cell::new(0);
+    let hook = |st: Stage| {
+        if st == Stage::Reencoded {
+            n.set(n.get() + 1);
+            if n.get() == 1 {
+                std::fs::copy(d.join("B.mp4"), d.join("t")).unwrap();
+                std::fs::rename(d.join("t"), &v).unwrap();
+            }
+        }
+    };
+    coherent_or_failed(query::query_with_cache(&o(&out), Some(&hook), 0), &out, &d);
+    assert!(n.get() >= 1, "pass 2 ran");
+    assert!(staging_of(&out).is_empty());
 }
