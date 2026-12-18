@@ -131,12 +131,44 @@ What changed, and what did not:
 - Under a tiny byte limit, each PNG is encoded only until it passes the limit, and nothing that cannot fit is kept. For 1080p noise this cut the query's CPU time from 1.69 to 0.74 seconds. The rest is decoding and the colour conversion of the 8 frames.
 - The exact budget and the budget one byte smaller behave as before: the first is spent exactly, and the second shows nothing.
 - Before, 16 copies of one critical window used 127 MiB against 36 for one copy, and every count stopped at 513 candidates. Now the windows are merged and counted as intervals, so both cost the same and the count is exact (20,001: 19,950 critical frames, the overview and the ordered crops of the rest).
-- Peak memory does not shrink with the byte limit. For 4K noise it is about 0.6 GB with nothing written, and the decoder's working set and the pictures in flight account for most of it. Decoded pictures wait in a queue of at most 64 MiB. Encoded bytes are kept up to 64 MiB, and an accepted image past that is encoded again from its frame when it is written. A query's memory is therefore bounded by the decoder's own needs plus these two limits plus the image being encoded. It does not grow with the number of candidates, frames or windows.
+- Peak memory does not shrink with the byte limit. For 4K noise it is about 0.6 GB with nothing written, and the decoder's working set and the pictures in flight account for most of it. Decoded pictures wait in a queue of at most 64 MiB. The "kept" column above is the cache of encoded images in the first pass only. On `c4b105f` the second pass still held every image it encoded again until publication, which the re-review measured (next section).
 - Planning lists at most 280 candidates (64 images, 16 spare and 200 listed omissions) and stops after 4,000,000 steps. The total is counted without listing: critical frames and ordered crops as intervals per crop, explicit candidates once each.
 - A window past the frames `motion track` analysed is now `not_analysed`. Before, it was reported as `partial` with the cut list's reason only. For the 20,000-frame recording, the tracker analysed frames 0 to 18,000, and the window 390..391 s lies wholly past them.
+
+### Large outputs
+
+The re-review of `8530e55` found that the second pass held every accepted image it encoded again until publication. Now the cached accepted images are written to the private staging directory and released one by one. Each other accepted image is then encoded again straight into its file and checked against its first encoding (length and SHA-256). The input is the re-review's 3840x2160 noise clip of 48 frames at 100 Mbit/s, generated the same way. The peak RSS of the whole process tree was sampled every 5 ms. Each query ran once, under a cap of 6 GiB. "Before" is `8530e55`, "after" is the fix.
+
+| Query (4K noise, 48 frames) | Before: wall s, CPU s, peak RSS MiB | After: wall s, CPU s, peak RSS MiB | Images, bytes (on disk = report) | After: `encoded_bytes_kept` (cache peak, largest image in progress) |
+| --- | --- | --- | --- | --- |
+| `--max-images 64 --max-bytes 1000` | 1.9, 12.8, 758 | 1.9, 13.0, 741 | 0, 0 | 77 (0, 77) |
+| `--max-images 1`, exact size of rank 0 | 0.9, 5.1, 635 | 0.9, 5.1, 640 | 1, 138,456 | 269,629 (138,456, 138,456; a second candidate was in progress beside the cached one) |
+| the same, one byte less | 0.9, 5.1, 641 | 0.9, 5.1, 637 | 0, 0 | 138,452 (0, 138,452) |
+| `--max-images 3 --max-bytes 1073741824` | 10.1, 14.8, 952 | 9.8, 14.4, 953 | 3, 47,762,329 | 71,613,839 (47,762,329, 23,851,510) |
+| `--max-images 64 --max-bytes 1073741824` | 67.8, 73.3, **2,119** | 48.4, 71.1, **1,266** | 46, 1,073,275,463; 44 encoded again | 71,583,250 (47,731,608, 23,851,642) |
+
+After the fix, peak memory no longer follows the bytes accepted. With 6, 12, 24 and 64 images (119 MB, 262 MB, 549 MB and 1,073 MB on disk), the peaks were 911, 1,223, 1,172 and 1,266 MiB. Before, the 64-image run climbed through the second pass from 1,209 to 2,074 MiB, one 23 MB image at a time, and only dropped after publication. Now it stays at 1,256 to 1,266 MiB through the second pass. That level is above the first pass's (992 MiB) by the second decoding session's working set, whatever the number of images. The second pass still encodes 44 images again (23.2 s of CPU besides 24.6 s in the first pass), but writes them as it goes: the separate write stage went from 18.1 s to nothing.
+
+On 1920x1080 noise of 48 frames, two queries that both take a second pass: 24 images (137 MB) and 64 images (287 MB). Before: 442–463 and 595–606 MiB, a difference of 132 to 164 MiB for 149 MB more on disk. After: 462–467 and 484–490 MiB, a difference of 21 to 23 MiB. `tests/motion_query_safety.rs` (`large_outputs_hold_at_most_the_cache_and_one_image`) checks this difference stays under 64 MiB. That test fails on `8530e55` (601,804 against 427,908 KiB).
+
+What a query holds, and the real bounds:
+
+- **Encoded data:** at most 64 MiB of finished images (the cache), plus the one image being encoded. In the first pass that image is up to `--max-bytes`. In the second it is written to its file in chunks of 64 KiB. `cost.encoded_bytes` reports the cache's peak, the largest image in progress and their largest sum (`live_peak`, also `encoded_bytes_kept`) over both passes.
+- **Decoded pictures:** a queue of at most 64 MiB, and the decoder's own working set, once per pass.
+- **Process RSS** (`max_rss_kib`): all of the above plus the decoder, the allocator and the program. For 4K noise that is 0.6 GB with nothing encoded, about 0.95 GB in the first pass and 1.2 to 1.3 GB in a second pass. These figures come from this machine and this clip; they are not a guarantee.
 
 ### Acceptance criteria
 
 `cargo test --release -p retina --test motion_query` checks criteria 1 to 10 in separate processes of the command line, plus the library entry point in the test's own process. Every check passed on `b808eea`, and again on `c4b105f` after the review fixes: the roadmap request (3 images, 133,254 bytes, frame 454 shown); reuse (40 samples, under 83, the index unchanged byte for byte, query CPU under a fifth of the build's); each invalidation with its reason, and fresh again after `motion index`; the budget grid on two scenes, counted on disk; pixels, order and timestamps of every image against `Case::draw` (mean error at most 4, under half the error against a neighbouring slot); typed and overlapping runs; time queries without a trace, refused action queries, unplaced actions; the reserve and protected critical windows; damaged indexes, traversing requests, an existing output, an input as index, a symbolic link, a held lock and a read-only output directory; and coverage counted against the frames shown. A temporary mutation that shifted every decoded frame by one position made the pixel checks fail, as they should.
 
 `cargo test --release -p retina --test motion_query_safety` adds the review's cases: files a writer must not replace, damaged and stale indexes, concurrent writers, destinations that appear or change during a build, media swapped during a query or a build, tiny byte limits on 1080p noise, 16 long critical windows, picture sizes against the decoder (including a rotated video), and windows past the analysed range. On `0e65233`, six of the seven that run without the new library hooks fail. Three fail on behaviour: an unrelated file is replaced, a wrong picture size is accepted, and a window past the analysed range is reported `partial`. The other three fail because the report lacks the new fields. The concurrent-writers test passes on both builds, as it should.
+
+The same file adds the re-review's cases of `8530e55`:
+
+- outputs far above the cache, with pixels against independent decodes and byte-identical images across two budgets;
+- a second pass with no cache, which gives the same files as with it;
+- a write that fails in the second pass, and the media rewritten in place or renamed over during it: none of these publish anything or leave a staging directory;
+- the held manifest and trace read from their start when a duplicated handle parks their shared offset at the end, for normal, empty, missing and malformed inputs, and an index from parked handles equal byte for byte to one from the paths;
+- indexes and locks refused anywhere inside a published evidence directory, its `images/` included and under other spellings, with every file and hash kept.
+
+On `8530e55` the large-output test fails on peak memory, and the evidence-directory test fails because an index is written into `images/` (exit 0).
