@@ -230,12 +230,13 @@ Examples:
   retina inspect video.mp4 --frames 732..756 --stats-only --json
   retina inspect video.mp4 --frames 732..756 --stats-only --repeat-details --json";
 
-const MOTION_HELP: &str = "Retina Motion (format motion/0.1), a development preview of milestones RM-01 to RM-03 of
+const MOTION_HELP: &str = "Retina Motion (format motion/0.1), a development preview of milestones RM-01 to RM-04 of
 docs/retina-motion.md. Not part of a release: the format and the output may change.
   validate   read a session (or a video) and report what it establishes (RM-01)
   cadence    timing and recording quality: gaps, holds, alignment, causes (RM-02)
   overhead   capture overhead from matched runs (RM-02)
   regions    global motion and the motion of chosen regions, from pixels (RM-03)
+  track      region tracks and candidate discontinuities: jumps, flashes, gaps, cuts (RM-04)
 
 The format and the reports: docs/motion-session.md.";
 
@@ -394,6 +395,61 @@ Examples:
   retina motion regions rm03/distinct-reference --target r1 --reference r2
   retina motion regions rm03/panel-button/clip.webm --target button=48,108,24,24
   retina motion regions rm03/pan-h264/clip.mp4 --frames 0..12 --method block --json";
+
+const MOTION_TRACK_HELP: &str = "Reads a session (or a video on its own) like `motion validate`, decodes its video once on the
+CPU, follows each region through the presented frames in order, and lists what changed:
+  tracks      per region and frame: state (visible, partly_visible, hidden, outside,
+              ambiguous_identity, identity_unverified, in_transition, unknown, ended), box,
+              centre, appearance_match,
+              velocity and acceleration from the stored timestamps; track pieces with why each
+              starts (given, reacquired, continued) and ends (lost, cut, left_the_picture,
+              identity_ambiguous, identity_unverified, transition, timing_gap_or_unmeasured_pair,
+              relocated, unknown,
+              end_of_analysis)
+  events      candidates with frames [first, end), times, box, evidence and reasons:
+              cut, dissolve, flash (of the picture or of one region; brighter or darker),
+              position_jump and scale_jump (of the picture or of a region), transient_gap (a layer
+              missing for 1 to 3 frames), disappearance, reappearance, content_change, occlusion,
+              layer_lag (one region repeating another's motion later), timing_gap; fade and
+              partial_blend are informational; undetermined entries say where the pixels cannot
+              decide. Luma only: a change of colour alone is not seen
+  trace       with a trace and two consistent anchors, within the anchors' span: the runs of a
+              region's declared object each event overlaps (run, ambiguous, none, or uncertain
+              when a run that cannot be placed may overlap it), declared runs checked against
+              the pixels (claims: duration, curve, declared bbox_px positions), and each
+              released control's return toward its state before the press (releases)
+A region is a box X,Y,W,H in media pixels at the first analysed frame, NAME=X,Y,W,H, or a manifest
+region id given in bbox_px (its `target` names the trace object it shows).
+
+Read the output with care:
+  measurement  an event says what the pixels show, not whether it was intended; its
+               interpretations are hypotheses. A global change is never blamed on a region.
+  identity     a track breaks wherever the region is not observed, at every cut and at every
+               timing gap; nothing is filled in between. A region is taken up again only where
+               its appearance returns at its last place, or is found once, and only once, nearby,
+               and a scan of the whole picture finds nothing else that looks like it, at the loss
+               and at the return. A look-alike makes it ambiguous_identity; a scan that cannot be
+               made (each region's scan allowance, a saturated scan, no usable template) makes it
+               identity_unverified, with the cause, and is tried again on later frames.
+  trace        a trace is a declaration: without an alignment from two anchors nothing is
+               associated, and claims are checked against the pixels.
+
+--method flow (default) or block, --frames FIRST..END, --max-side as `motion regions`. Limits:
+8 targets and one reference, 18000 frames per run, 2000 observations per region, 1000 events,
+claims and releases listed and 16 runs per association (all counted), 200000 declared object
+boxes kept, whole-picture scans within each region's allowance (it refills with the frames:
+thresholds.rival_scan); memory holds two picture pyramids, a 64 MiB decoding
+queue, 64 thumbnails (256 for a slow blend) and a few numbers per region and frame.
+
+Exit status: 0 measured (unknowns allowed), 3 invalid session (nothing measured), 1 missing or
+undecodable input, 2 bad arguments. docs/motion-session.md, bench/motion/rm04 (RM-04).
+
+Examples:
+  retina gen --scenario motion-rm04 --seed 1 --out rm04
+  retina motion track rm04/gap-1f --target r1 --json
+  retina motion track rm04/layer-delay --target r1 --target r2
+  retina motion track rm04/release-return --target r1 --json
+  retina motion track rm04/pos-jump/clip.webm --target card=50,70,40,40 --frames 0..40";
 
 #[derive(Parser)]
 #[command(name = "retina", version, about = ABOUT, long_about = LONG_ABOUT)]
@@ -739,11 +795,11 @@ enum Cmd {
     /// Retina Motion set (motion-rm01) or the repeat evidence controls (repeats-m05).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "repeats-m05"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "motion-rm04", "repeats-m05"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
-        /// Where the files go. motion-rm03 needs a new path: anything already there is refused
+        /// Where the files go. motion-rm03 and motion-rm04 need a new path: anything already there is refused
         /// (exit 2) and left as it was, and the set is published there only when complete.
         #[arg(long)]
         out: PathBuf,
@@ -822,6 +878,34 @@ enum MotionCmd {
         #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
         target: Vec<String>,
         /// A reference region, measured apart and compared with each target.
+        #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
+        reference: Option<String>,
+        /// Display positions FIRST..END (END exclusive).
+        #[arg(long, value_name = "FIRST..END")]
+        frames: Option<String>,
+        /// The point tracker: block or flow.
+        #[arg(long, value_name = "block|flow")]
+        method: Option<String>,
+        /// Scale pictures down to this longer side, pixels.
+        #[arg(long, value_name = "PIXELS")]
+        max_side: Option<usize>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Region tracks and candidate discontinuities (RM-04): jumps, flashes, gaps, cuts, from pixels.
+    #[command(after_help = MOTION_TRACK_HELP)]
+    Track {
+        /// session.json, the directory that holds it, or a video on its own.
+        input: PathBuf,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// A target region: [NAME=]X,Y,W,H in media pixels at the first analysed frame, or a
+        /// manifest region id (repeatable, at most 8).
+        #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
+        target: Vec<String>,
+        /// A reference region, followed like a target.
         #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
         reference: Option<String>,
         /// Display positions FIRST..END (END exclusive).
@@ -1169,6 +1253,8 @@ fn run(cli: Cli) -> Result<()> {
                 retina::motion::rm02::write_set(&out)?;
             } else if scenario == retina::motion::rm03::SCENARIO {
                 retina::motion::rm03::generate(&out, seed)?;
+            } else if scenario == retina::motion::rm04::SCENARIO {
+                retina::motion::rm04::generate(&out, seed)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;
@@ -1200,6 +1286,17 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{r}")
             } else {
                 print!("{}", retina::motion::regions::text(&r))
+            }
+            if !valid {
+                std::process::exit(3);
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Track { input, media, target, reference, frames, method, max_side, json } } => {
+            let (r, valid) = retina::motion::track::track(&retina::motion::track::Opts { input, media, targets: target, reference, frames, method, max_side })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::track::text(&r))
             }
             if !valid {
                 std::process::exit(3);

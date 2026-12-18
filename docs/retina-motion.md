@@ -18,6 +18,8 @@ A development preview of RM-02 is in the source tree too. It is `retina motion c
 
 A development preview of RM-03 is in the source tree too. It is `retina motion regions` ([global and regional motion](motion-session.md#global-and-regional-motion-motion-regions)), with [synthetic scenes and their exported truth](../bench/motion/rm03/README.md) and a comparison of block matching and optical flow. No release includes it.
 
+A development preview of RM-04 is in the source tree too. It is `retina motion track` ([region tracks and discontinuities](motion-session.md#region-tracks-and-discontinuities-motion-track)), with [synthetic controls, their separate truth, matching rules and acceptance criteria](../bench/motion/rm04/README.md). No release includes it.
+
 ## One recording, several questions
 
 The proposed workflow has four steps.

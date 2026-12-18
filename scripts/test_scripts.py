@@ -10,6 +10,7 @@ import speed
 import benchmark_tables
 import copy
 import rm03_score
+import rm04_score
 
 
 class Benchmark(unittest.TestCase):
@@ -350,6 +351,92 @@ class Rm03Scoring(unittest.TestCase):
         self.assertEqual(rm03_score.rule(s, "a", "b"), ("b", "less CPU per pair"))
         s["a"]["failures"] = 1
         self.assertEqual(rm03_score.rule(s, "a", "b")[0], "b")
+
+
+class Rm04Scoring(unittest.TestCase):
+    """The RM-04 matching rules on hand-made reports: each control must change the count it
+    names and nothing else (bench/motion/rm04/README.md, "Matching rules")."""
+
+    def truth(self):
+        pf = [{"pos": k, "regions": {"r1": {"box": [100 + 3 * k, 70, 40, 40], "visible": 0.0 if k == 24 else 1.0, "drawn": k != 24}}} for k in range(48)]
+        return {"case": "gap", "category": "positive", "media_ms": [round(1000 * k / 30) for k in range(48)], "per_frame": pf,
+                "events": [{"class": "transient_gap", "scope": "region", "region": "r1", "first": 24, "end": 25, "box": [172, 70, 40, 40]},
+                           {"class": "flash", "scope": "global", "region": None, "first": 10, "end": 11, "direction": "darker", "box": [0, 0, 320, 180]}],
+                "releases": [], "claims": []}
+
+    def report(self, events, pieces=None, obs=None):
+        pieces = pieces if pieces is not None else [{"piece": 1, "from": 0, "to": 23, "start": {"reason": "given"}}, {"piece": 2, "from": 25, "to": 47, "start": {"reason": "reacquired"}}]
+        obs = obs or []
+        return {"command": "motion track", "measured": True, "events": events, "events_total": len(events), "events_listed": len(events),
+                "tracks": {"r1": {"pieces": pieces, "observations": obs, "observations_total": len(obs), "observations_listed": len(obs)}}}
+
+    def gap(self, first=24, region="r1", box=(172, 70, 40, 40), status="candidate"):
+        return {"class": "transient_gap", "status": status, "scope": "region", "region": region, "frames": [first, first + 1], "box": list(box)}
+
+    def flash(self, scope="global", region=None, direction="darker"):
+        return {"class": "flash", "status": "candidate", "scope": scope, "region": region, "frames": [10, 11], "box": [0, 0, 320, 180], "direction": direction}
+
+    def test_exact_report_scores_clean(self):
+        s = rm04_score.score(self.report([self.gap(), self.flash()]), self.truth())
+        self.assertEqual(s["classes"]["transient_gap"]["detected"], 1)
+        self.assertEqual(s["classes"]["flash"]["detected"], 1)
+        self.assertEqual(s["false_positives"], [])
+        self.assertEqual(s["failures"], [])
+
+    def test_missing_duplicate_wrong_time_and_region(self):
+        s = rm04_score.score(self.report([self.flash()]), self.truth())
+        self.assertEqual(s["classes"]["transient_gap"]["missed"], 1)
+        s = rm04_score.score(self.report([self.gap(), self.gap(), self.flash()]), self.truth())
+        self.assertEqual((s["classes"]["transient_gap"]["detected"], s["classes"]["transient_gap"]["duplicate"]), (1, 1))
+        self.assertEqual(len(s["false_positives"]), 1)
+        s = rm04_score.score(self.report([self.gap(first=27), self.flash()]), self.truth())
+        self.assertEqual((s["classes"]["transient_gap"]["missed"], s["classes"]["transient_gap"]["false_positive"]), (1, 1))
+        s = rm04_score.score(self.report([self.gap(box=(10, 10, 40, 40)), self.flash()]), self.truth())
+        self.assertEqual(s["classes"]["transient_gap"]["missed"], 1)
+        s = rm04_score.score(self.report([self.gap(region="r2"), self.flash()]), self.truth())
+        self.assertEqual(s["classes"]["transient_gap"]["missed"], 1)
+        s = rm04_score.score(self.report([self.gap(first=25), self.flash()]), self.truth())
+        self.assertEqual(s["localization"][0]["frame_error"], 1)
+
+    def test_abstention_and_false_alarm(self):
+        s = rm04_score.score(self.report([self.gap(status="undetermined"), self.flash()]), self.truth())
+        self.assertEqual(s["classes"]["transient_gap"]["abstained"], 1)
+        s = rm04_score.score(self.report([self.gap(), self.flash(), {**self.gap(first=40), "class": "position_jump"}]), self.truth())
+        self.assertEqual(s["classes"]["position_jump"]["false_positive"], 1)
+
+    def test_global_event_blamed_on_a_region_is_unearned(self):
+        s = rm04_score.score(self.report([self.gap(), self.flash(scope="region", region="r1")]), self.truth())
+        self.assertEqual(s["classes"]["flash"]["missed"], 1)
+        self.assertIn("unearned_attribution", [f["kind"] for f in s["failures"]])
+        s = rm04_score.score(self.report([self.gap(), self.flash(direction="brighter")]), self.truth())
+        self.assertEqual(s["classes"]["flash"]["missed"], 1)
+
+    def test_continuity_and_fabrication(self):
+        s = rm04_score.score(self.report([self.gap(), self.flash()], pieces=[{"piece": 1, "from": 0, "to": 47, "start": {"reason": "given"}}]), self.truth())
+        self.assertEqual([f["kind"] for f in s["failures"]], ["continuity_across_blind"])
+        s = rm04_score.score(self.report([self.gap(), self.flash()], obs=[{"pos": 24, "state": "visible"}]), self.truth())
+        self.assertEqual([f["kind"] for f in s["failures"]], ["fabricated_observation"])
+
+    def test_association(self):
+        t = self.truth()
+        t["events"][0]["association"] = {"expect": "none"}
+        g = self.gap()
+        g["association"] = {"status": "run", "run": "a#1"}
+        s = rm04_score.score(self.report([g, self.flash()]), t)
+        self.assertEqual(s["associations"]["unearned"], 1)
+        g["association"] = {"status": "unknown"}
+        self.assertEqual(rm04_score.score(self.report([g, self.flash()]), t)["associations"]["correct"], 1)
+        t["events"][0]["association"] = {"expect": "run", "required": ["b#2"], "allowed": ["b#2", "a#1"]}
+        g["association"] = {"status": "ambiguous", "candidates": ["a#1", "b#2"]}
+        self.assertEqual(rm04_score.score(self.report([g, self.flash()]), t)["associations"]["ambiguous_ok"], 1)
+        g["association"] = {"status": "run", "run": "a#1"}
+        self.assertEqual(rm04_score.score(self.report([g, self.flash()]), t)["associations"]["unearned"], 1)
+
+    def test_partial_listings_are_refused(self):
+        r = self.report([self.gap()])
+        r["events_total"] = 5
+        with self.assertRaises(rm04_score.ScoreError):
+            rm04_score.score(r, self.truth())
 
 
 class Rm03Criteria(unittest.TestCase):

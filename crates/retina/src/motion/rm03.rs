@@ -1441,6 +1441,50 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
     finish(&stage, out, built, rename_exclusive)
 }
 
+/// Publishes a set that `build` writes into a staging directory at `out`, with the guarantees of
+/// [`generate`]: `out` must not exist (anything there is refused as a usage error and left as it
+/// was), the set is built in a fresh private hidden directory beside it, and it is published only
+/// when complete, by one move that never replaces anything. Used by later synthetic sets
+/// (`motion-rm04`); [`generate`] itself is unchanged.
+pub(crate) fn publish_new(out: &Path, build: impl FnOnce(&Path) -> Result<Value>) -> Result<Value> {
+    let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
+    match std::fs::symlink_metadata(out) {
+        Ok(m) => {
+            let what = if m.file_type().is_symlink() {
+                "a symbolic link"
+            } else if m.is_dir() {
+                "a directory"
+            } else {
+                "a file"
+            };
+            return Err(usage(format!(
+                "--out {} exists ({what}): give a new path; the set is published there only when complete, never over anything",
+                out.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::anyhow!("--out {}: {e}", out.display())),
+    }
+    let name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| usage(format!("--out {}: give a directory name", out.display())))?;
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("--out {}", out.display()))?;
+    let mut k = 0u32;
+    let stage = loop {
+        let p = parent.join(format!(".{name}.retina-gen-{}-{k}", std::process::id()));
+        match create_private_dir(&p) {
+            Ok(()) => break p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 1000 => k += 1,
+            Err(e) => return Err(anyhow::anyhow!("{}: {e}", p.display())),
+        }
+    };
+    let built = build(&stage);
+    finish(&stage, out, built, rename_exclusive)
+}
+
 /// Creates `p`, failing if anything is there; on Unix with mode 0700, so that while the set is
 /// built no other user can add anything to it (the removal after a failure then touches only this
 /// run's files). Elsewhere it gets the parent's default permissions.

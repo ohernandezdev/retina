@@ -177,9 +177,27 @@ pub struct Sample {
     pub value: Option<f64>,
 }
 
+/// One object sample's declared box, kept for `motion track`'s position checks when asked
+/// ([`read_full`]). Fields the row left out or set to null stay `None`, never zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxSample {
+    pub obj: Sym,
+    pub stamp: Stamp,
+    /// `bbox_px`: x, y, width, height in media pixels.
+    pub bbox: Option<[f64; 4]>,
+    pub vis: Option<bool>,
+}
+
+/// Object samples kept at most ([`read_full`]); later ones are counted.
+pub const MAX_BOX_SAMPLES: usize = 200_000;
+
 /// What the trace holds.
 #[derive(Debug, Default)]
 pub struct Trace {
+    /// Object samples (declared boxes), in trace order, when kept ([`read_full`]).
+    pub boxes: Vec<BoxSample>,
+    /// Object samples past [`MAX_BOX_SAMPLES`], not kept.
+    pub boxes_dropped: u64,
     /// Telemetry rows, in trace order, when kept ([`read_with`]).
     pub samples: Vec<Sample>,
     /// Telemetry rows past [`MAX_SAMPLES`], not kept.
@@ -250,6 +268,8 @@ struct Reader<'a> {
     bad: bool,
     /// Keep telemetry values.
     keep: bool,
+    /// Keep object samples' declared boxes.
+    keep_boxes: bool,
 }
 
 /// Reads the trace from `src`. Issues go to `issues`.
@@ -259,6 +279,12 @@ pub fn read(src: impl BufRead, m: &Manifest, file: &str, issues: &mut Issues) ->
 
 /// [`read`], also keeping every telemetry row's stamp and value when `keep` is set.
 pub fn read_with(src: impl BufRead, m: &Manifest, file: &str, issues: &mut Issues, keep: bool) -> Trace {
+    read_full(src, m, file, issues, keep, false)
+}
+
+/// [`read_with`], also keeping object samples' declared boxes (at most [`MAX_BOX_SAMPLES`]) when
+/// `keep_boxes` is set. The rows read, the checks and the issues are the same.
+pub fn read_full(src: impl BufRead, m: &Manifest, file: &str, issues: &mut Issues, keep: bool, keep_boxes: bool) -> Trace {
     let errors_before = issues.error_count;
     let mut r = Reader {
         m,
@@ -279,6 +305,7 @@ pub fn read_with(src: impl BufRead, m: &Manifest, file: &str, issues: &mut Issue
         mark_i: 0,
         bad: false,
         keep,
+        keep_boxes,
     };
     let mut src = src;
     let mut buf = Vec::new();
@@ -558,7 +585,7 @@ impl Reader<'_> {
         }
         let st = Stamp { f, t, line };
         match kind {
-            "obj" => self.sample(o, f, line, issues),
+            "obj" => self.sample(o, st, line, issues),
             "down" | "up" | "tap" | "cancel" | "consume" => self.input(kind, o, st, issues),
             "anim_start" | "anim_end" => self.anim(kind, o, st, issues),
             "gap" => self.gap(o, f, line, issues),
@@ -623,7 +650,8 @@ impl Reader<'_> {
         }
     }
 
-    fn sample(&mut self, o: &serde_json::Map<String, Value>, f: Option<u64>, line: u64, issues: &mut Issues) {
+    fn sample(&mut self, o: &serde_json::Map<String, Value>, st: Stamp, line: u64, issues: &mut Issues) {
+        let f = st.f;
         let at = self.at(line);
         let Some(obj) = o.get("obj").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             self.reject(issues, "sample_invalid", format!("line {line}: an object sample needs a non-empty obj (its stable id)"), &at.field("obj"));
@@ -690,6 +718,17 @@ impl Reader<'_> {
         }
         if o.get("vis") == Some(&Value::Bool(false)) {
             tr.invisible += 1;
+        }
+        if self.keep_boxes {
+            if self.tr.boxes.len() < MAX_BOX_SAMPLES {
+                let bbox = o.get("bbox_px").and_then(Value::as_array).and_then(|a| {
+                    let v: Vec<f64> = a.iter().filter_map(finite).collect();
+                    (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+                });
+                self.tr.boxes.push(BoxSample { obj: k, stamp: st, bbox, vis: o.get("vis").and_then(Value::as_bool) });
+            } else {
+                self.tr.boxes_dropped += 1;
+            }
         }
     }
 
