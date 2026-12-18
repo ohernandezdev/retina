@@ -5,35 +5,41 @@
 //!
 //! 1. **Observations**, one per frame: where the region's appearance is found (box, centre,
 //!    size), how much of it (`appearance_match`, in-picture share), its state (`visible`,
-//!    `partly_visible`, `hidden`, `outside`, `ambiguous_identity`, `unknown`, `ended`) and, between
+//!    `partly_visible`, `hidden`, `outside`, `ambiguous_identity`, `in_transition`, `unknown`,
+//!    `ended`) and, between
 //!    frames of one track piece, its velocity and acceleration from the stored timestamps.
 //! 2. **Track pieces**: runs of frames where the region is observed without a break. A piece ends
 //!    when the region is lost (hidden, outside the picture, identity ambiguous), at a cut (the
 //!    track ends there for good: identity across a cut is never assumed) and at a timing gap. A
 //!    new piece starts only when the region's appearance returns at its last place, or is found
-//!    once, and only once, nearby (`reacquired`). Nothing is filled in between.
+//!    once, and only once, nearby, and a bounded scan of the whole picture finds nothing else
+//!    that looks like it, at the loss and at the return (`reacquired`); without that evidence the
+//!    return stays undetermined. Nothing is filled in between.
 //! 3. **Events**: candidate discontinuities with the frames, timestamps, box, pixel evidence and
 //!    reasons: cuts, dissolves and fades, flashes (of the picture or of one region, either
 //!    direction), position and scale jumps (of the picture or of a region, judged against the
 //!    region's own motion on both sides), missing layers (`transient_gap`), disappearances and
 //!    reappearances, content changes, occlusions, layer lags between two regions, and timing
 //!    gaps. `undetermined` entries say where the pixels cannot decide.
-//! 4. With a trace and an alignment from anchors: the runs and inputs each region event overlaps,
-//!    declared motions checked against the pixels (`claims`), and the response of a control to
-//!    its release (`releases`). Without an alignment, these stay unknown.
+//! 4. With a trace and an alignment from anchors, within the anchors' span: the runs each region
+//!    event overlaps, declared motions and object boxes checked against the pixels (`claims`,
+//!    `declared_positions`), and the response of a control to its release against its state
+//!    before the press (`releases`), in `checks`. Without an alignment, these stay unknown.
 //!
 //! Pixels say what changed, not why: an event is a measurement, and its `interpretations` are
 //! hypotheses. Nothing here writes a file, runs a program or calls FFmpeg.
 
-use super::align::{self, Alignment, Anchor, Fit};
 use super::estimate::{self, Frame, Method, Plane, Reference, WBox};
 use super::regions::{self, Scale, Spec};
 use super::validate::{self, Loaded, UsageError};
-use super::{trace, SCHEMA};
+use super::SCHEMA;
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+
+mod checks;
+use checks::Aligned;
 
 /// Version of the track report.
 pub const REPORT_VERSION: u32 = 1;
@@ -52,6 +58,18 @@ pub const FLASH_MAX_FRAMES: usize = 3;
 /// Thumbnails for whole-picture tests: longer side, and how many are kept.
 const THUMB_SIDE: usize = 96;
 const THUMB_RING: usize = 64;
+/// Gradual transitions are also sought over frames SLOW_LAG apart (a long dissolve changes each
+/// picture by less than the luma quantum); a run's thumbnails are kept, thinned to at most
+/// RUN_STORE, however long it lasts.
+const SLOW_LAG: usize = 8;
+const RUN_STORE: usize = 256;
+/// A blend's endpoints are moved in to the last frame whose weight is at most BLEND_EDGE and the
+/// first whose weight is at least 1 - BLEND_EDGE (frames compared SLOW_LAG apart start and end
+/// up to SLOW_LAG - 1 frames outside the blend).
+const BLEND_EDGE: f64 = 0.015;
+/// In a run found over frames SLOW_LAG apart, no consecutive pair of the frames fitted may carry
+/// more than this share of the blend.
+const BLEND_STEP_MAX: f64 = 0.5;
 /// A pair whose motion-compensated thumbnail correlation is under this is a cut.
 const CUT_NCC: f64 = 0.5;
 /// A frame difference counts as change from this RMS (luma, thumbnails), and consecutive changes
@@ -89,6 +107,13 @@ const RING_PIXEL: f32 = 12.0;
 /// A layer edge has gone when the box's border contrast falls under this share of its recent
 /// median.
 const BORDER_DROP: f64 = 0.65;
+/// What a gone layer leaves: the box shows what surrounds it. Its luma spread is within this
+/// factor of the ring's (both floored at REVEAL_SD_FLOOR), and its mean within REVEAL_MEAN_SD of
+/// that spread (at least REVEAL_MEAN_FLOOR luma) from the ring's mean.
+const REVEAL_SD_RATIO: f64 = 1.5;
+const REVEAL_SD_FLOOR: f64 = 2.0;
+const REVEAL_MEAN_SD: f64 = 0.75;
+const REVEAL_MEAN_FLOOR: f64 = 4.0;
 /// Re-detection: correlation of a match, how far a second match must stay below the best, and
 /// the search radius in box sides; scales tried.
 const REDETECT_NCC: f64 = 0.8;
@@ -100,6 +125,13 @@ const REDETECT_EVERY_AFTER: usize = 30;
 /// Bounds of one search: samples per template side, and places tried before refinement.
 const TEMPLATE_SIDE: usize = 16;
 const SEARCH_POSITIONS: usize = 4096;
+/// The rival scan: places of the whole picture at most (at stride 1 of its level), the
+/// correlation a coarse peak needs, the peaks verified at full resolution at most, and the scans
+/// one run may make (later losses and returns are ambiguous: the evidence is not gathered).
+const SCAN_POSITIONS: usize = 65_536;
+const SCAN_NCC: f64 = 0.6;
+const SCAN_PEAKS: usize = 16;
+const MAX_SCANS: usize = 512;
 /// A size found by the search replaces the size the region had only when it matches its
 /// appearance better by this much; a size change found by search is a scale jump only past this
 /// (log scale): the search's scales are 10 % apart.
@@ -113,15 +145,6 @@ const LAG_CORR: f64 = 0.9;
 /// velocities at least LAG_MISMATCH) and the shift removes at least half of it.
 const LAG_MISMATCH: f64 = 0.1;
 const LAG_EXPLAINED: f64 = 0.5;
-/// A pair is still when the region moved under STILL_PX and its scale changed under
-/// STILL_LOG_SCALE; a control has settled when it stays still for SETTLE_MIN_S.
-const STILL_PX: f64 = 0.3;
-const STILL_LOG_SCALE: f64 = 0.004;
-const SETTLE_MIN_S: f64 = 0.25;
-const RESPONSE_WINDOW_S: f64 = 5.0;
-/// A declared linear ease agrees with the pixels when the share of the distance covered stays
-/// within this of the share of the time elapsed.
-const CURVE_TOLERANCE: f64 = 0.1;
 
 pub struct Opts {
     pub input: PathBuf,
@@ -188,10 +211,16 @@ struct FrameRec {
     how: &'static str,
     box_mean: f64,
     ring_mean: f64,
+    /// Luma standard deviation over the box and over its ring.
+    box_sd: f64,
+    ring_sd: f64,
     border: f64,
     ring_change: Option<f64>,
     /// Re-detection at this frame: evidence.
     redetect: Option<Value>,
+    /// Standard error of the box centre (media pixels): the translation errors accumulated since
+    /// the box was given or taken up again, plus half a pixel for the box's own rounding.
+    pos_se: f64,
 }
 
 /// One region over the pair (k, k + 1).
@@ -244,6 +273,29 @@ impl Template {
         while level + 1 < f.levels.len() && side / (1 << (level + 1)) as f64 >= 8.0 && b.w().max(b.h()) / (1 << level) as f64 > 16.0 {
             level += 1;
         }
+        Template::at_level(f, b, level)
+    }
+
+    /// The template for a scan of the whole picture: at the coarsest level where the box's shorter
+    /// side keeps 8 samples, or as coarse as 4 samples when the picture would otherwise hold more
+    /// than SCAN_POSITIONS places; `None` when no level fits (the scan is then not possible).
+    fn for_scan(f: &Frame, b: &WBox) -> Option<Template> {
+        let side = b.w().min(b.h());
+        let places = |l: usize| (f.levels[l].w * f.levels[l].h) as f64;
+        let mut level = 0;
+        while level + 1 < f.levels.len() && side / (1 << (level + 1)) as f64 >= 8.0 {
+            level += 1;
+        }
+        while places(level) > SCAN_POSITIONS as f64 && level + 1 < f.levels.len() && side / (1 << (level + 1)) as f64 >= 4.0 {
+            level += 1;
+        }
+        if places(level) > SCAN_POSITIONS as f64 {
+            return None;
+        }
+        Template::at_level(f, b, level)
+    }
+
+    fn at_level(f: &Frame, b: &WBox, level: usize) -> Option<Template> {
         let k = (1 << level) as f64;
         // At most 16 by 16 samples, whatever the box's shape: the cost of a search is bounded.
         let (gw, gh) = (((b.w() / k).round() as usize).clamp(4, TEMPLATE_SIDE), ((b.h() / k).round() as usize).clamp(4, TEMPLATE_SIDE));
@@ -278,6 +330,44 @@ impl Template {
         }
         normalize(buf)?;
         Some(buf.iter().zip(&self.vals).map(|(a, b)| (a * b) as f64).sum())
+    }
+
+    /// Every place of the picture, at stride 1 of this template's level, at the scales `s0` x
+    /// {0.9, 1, 1.12}: local maxima with a correlation of at least SCAN_NCC, strongest first, at
+    /// most SCAN_PEAKS, kept at least half the box's shorter side apart: (centre, scale, ncc).
+    fn scan(&self, f: &Frame, s0: f64) -> Vec<([f64; 2], f64, f64)> {
+        let p = &f.levels[self.level];
+        let k = (1 << self.level) as f64;
+        let mut buf = Vec::with_capacity(self.gw * self.gh);
+        let mut all = vec![];
+        for y in 0..p.h {
+            for x in 0..p.w {
+                let q = [x as f64 * k, y as f64 * k];
+                let mut best: Option<(f64, f64)> = None;
+                for m in [0.9, 1.0, 1.12] {
+                    if let Some(v) = self.at(p, q, s0 * m, &mut buf) {
+                        if best.is_none_or(|b| v > b.1) {
+                            best = Some((s0 * m, v));
+                        }
+                    }
+                }
+                if let Some((s, v)) = best.filter(|b| b.1 >= SCAN_NCC) {
+                    all.push((q, s, v));
+                }
+            }
+        }
+        all.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0[1].total_cmp(&b.0[1])).then(a.0[0].total_cmp(&b.0[0])));
+        let sep = 0.5 * s0 * self.size[0].min(self.size[1]);
+        let mut peaks: Vec<([f64; 2], f64, f64)> = vec![];
+        for m in all {
+            if peaks.iter().all(|p| (p.0[0] - m.0[0]).hypot(p.0[1] - m.0[1]) > sep) {
+                peaks.push(m);
+                if peaks.len() >= SCAN_PEAKS {
+                    break;
+                }
+            }
+        }
+        peaks
     }
 
     /// Matches around `c` within `radius` (working pixels), the best per place over the scales,
@@ -378,10 +468,16 @@ struct RegionState {
     ended: Option<&'static str>,
     /// Places where the region's appearance was also found when it was lost: other objects.
     competitors: Vec<[f64; 2]>,
+    /// The template for scans of the whole picture, and whether the scan at the last loss could
+    /// be made (no level fits, or the run's scan budget was spent).
+    scan_t: Option<Template>,
+    loss_scanned: bool,
     frames: Vec<FrameRec>,
     pairs: Vec<PairRec>,
     /// Pieces: (first frame index, start reason, identity evidence).
     starts: Vec<(usize, &'static str, Value)>,
+    /// Accumulated squared translation standard error of the box since it was given or taken up.
+    se2: f64,
 }
 
 /// A blend found between two frames: a dissolve or a fade.
@@ -389,8 +485,12 @@ struct Transition {
     kind: &'static str,
     a: usize,
     b: usize,
+    /// Frames apart over which its run was found (1 or SLOW_LAG).
+    lag: usize,
     residual: f64,
-    alphas: Vec<f64>,
+    /// Blend weights of the frames fitted between the endpoints (all of them, or a thinned set
+    /// for a long blend): (frame, weight).
+    alphas: Vec<(usize, f64)>,
     /// The share of the picture that changes between the endpoints (4 luma or more), and the box
     /// that holds it (working pixels).
     changed: f64,
@@ -409,27 +509,32 @@ impl Transition {
     }
 }
 
-/// Mean of a plane over a box (working pixels), and over the ring around it (the box grown by
-/// half its size, minus the box), both clipped to the picture.
-fn box_and_ring(p: &Plane, b: &WBox) -> (f64, f64) {
+/// Mean and standard deviation of a plane over a box (working pixels), and over the ring around
+/// it (the box grown by half its size, minus the box), both clipped to the picture:
+/// (box mean, ring mean, box sd, ring sd).
+fn box_and_ring(p: &Plane, b: &WBox) -> (f64, f64, f64, f64) {
     let clip = |x: f64, n: usize| x.round().clamp(0.0, n as f64) as usize;
     let (x0, x1, y0, y1) = (clip(b.x0 + 0.5, p.w), clip(b.x1 + 0.5, p.w), clip(b.y0 + 0.5, p.h), clip(b.y1 + 0.5, p.h));
     let (gw, gh) = (b.w() * 0.25, b.h() * 0.25);
     let (ox0, ox1, oy0, oy1) = (clip(b.x0 + 0.5 - gw, p.w), clip(b.x1 + 0.5 + gw, p.w), clip(b.y0 + 0.5 - gh, p.h), clip(b.y1 + 0.5 + gh, p.h));
-    let (mut sb, mut nb, mut sr, mut nr) = (0.0, 0usize, 0.0, 0usize);
+    let (mut sb, mut qb, mut nb, mut sr, mut qr, mut nr) = (0.0, 0.0, 0usize, 0.0, 0.0, 0usize);
     for y in oy0..oy1 {
         for x in ox0..ox1 {
             let v = p.px[y * p.w + x] as f64;
             if (x0..x1).contains(&x) && (y0..y1).contains(&y) {
                 sb += v;
+                qb += v * v;
                 nb += 1;
             } else {
                 sr += v;
+                qr += v * v;
                 nr += 1;
             }
         }
     }
-    (if nb > 0 { sb / nb as f64 } else { f64::NAN }, if nr > 0 { sr / nr as f64 } else { f64::NAN })
+    let stat = |s: f64, q: f64, n: usize| if n > 0 { (s / n as f64, (q / n as f64 - (s / n as f64).powi(2)).max(0.0).sqrt()) } else { (f64::NAN, f64::NAN) };
+    let ((bm, bsd), (rm, rsd)) = (stat(sb, qb, nb), stat(sr, qr, nr));
+    (bm, rm, bsd, rsd)
 }
 
 /// How strongly a box's outline is an edge: the mean absolute difference across the outline (1 px
@@ -571,9 +676,36 @@ struct Thumbs {
     k: [f64; 2],
     ring: VecDeque<(usize, Vec<f32>)>,
     means: Vec<f64>,
-    prev_diff: Option<Vec<f32>>,
-    run: Option<(usize, usize)>,
+    /// Blend runs over frames 1 and SLOW_LAG apart.
+    runs: [BlendRun; 2],
+    /// Frames that start a cut (pair k: frames k - 1, k).
+    cuts: Vec<usize>,
     transitions: Vec<Transition>,
+}
+
+/// A run of parallel changes between frames `lag` apart: the change of the last pair, the run's
+/// first and last pair (pair k: frames k - lag, k), and its thumbnails from frame first - lag on
+/// (thinned to RUN_STORE, the first and the last always kept).
+struct BlendRun {
+    lag: usize,
+    prev_diff: Option<Vec<f32>>,
+    span: Option<(usize, usize)>,
+    store: Vec<(usize, Vec<f32>)>,
+}
+
+impl BlendRun {
+    fn new(lag: usize) -> Self {
+        BlendRun { lag, prev_diff: None, span: None, store: vec![] }
+    }
+
+    fn keep(&mut self, d: usize, t: &[f32]) {
+        self.store.push((d, t.to_vec()));
+        if self.store.len() > RUN_STORE {
+            let n = self.store.len();
+            let old = std::mem::take(&mut self.store);
+            self.store = old.into_iter().enumerate().filter(|(i, _)| *i == 0 || i % 2 == 0 || *i == n - 1).map(|x| x.1).collect();
+        }
+    }
 }
 
 impl Thumbs {
@@ -601,16 +733,23 @@ impl Thumbs {
         (a, b)
     }
 
-    /// Closes a run of parallel changes over the pairs `first..=last` (pair k: frames k - 1, k)
-    /// and keeps it when frames `first - 1` and `last` are its endpoints' blend.
-    fn close_run(&mut self) {
-        let Some((first, last)) = self.run.take() else { return };
-        if last < first + 1 {
+    /// Closes run `ri` of parallel changes and keeps it when the frames between its endpoints
+    /// are their blend.
+    fn close_run(&mut self, ri: usize) {
+        let run = &mut self.runs[ri];
+        let lag = run.lag;
+        let store = std::mem::take(&mut run.store);
+        let Some((first, last)) = run.span.take() else { return };
+        if last < first + 1 || store.len() < 3 {
             return;
         }
-        let (a, b) = (first - 1, last);
-        let (Some(fa), Some(fb)) = (self.get(a).cloned(), self.get(b).cloned()) else { return };
-        let delta: Vec<f64> = fa.iter().zip(&fb).map(|(x, y)| (*y - *x) as f64).collect();
+        let (a, b) = (first - lag, last);
+        // A cut inside is not a blend.
+        if self.cuts.iter().any(|&c| c > a && c <= b) {
+            return;
+        }
+        let (fa, fb) = (&store[0].1, &store[store.len() - 1].1);
+        let delta: Vec<f64> = fa.iter().zip(fb).map(|(x, y)| (*y - *x) as f64).collect();
         let nd2: f64 = delta.iter().map(|x| x * x).sum();
         if nd2 <= 0.0 {
             return;
@@ -621,9 +760,8 @@ impl Thumbs {
         }
         let mut alphas = vec![];
         let mut worst: f64 = 0.0;
-        for k in a + 1..b {
-            let Some(x) = self.get(k) else { return };
-            let xa: Vec<f64> = x.iter().zip(&fa).map(|(p, q)| (*p - *q) as f64).collect();
+        for (k, x) in &store[1..store.len() - 1] {
+            let xa: Vec<f64> = x.iter().zip(fa).map(|(p, q)| (*p - *q) as f64).collect();
             let al = xa.iter().zip(&delta).map(|(p, q)| p * q).sum::<f64>() / nd2;
             // The residual over the 90 % best-fitting pixels: an object moving during a blend is a
             // local departure, not the end of the blend.
@@ -632,10 +770,24 @@ impl Thumbs {
             let keep = (r2.len() * 9 / 10).max(1);
             let res = (r2[..keep].iter().sum::<f64>() / keep as f64).sqrt() / (nd2 / delta.len() as f64).sqrt();
             worst = worst.max(res);
-            alphas.push(al);
+            alphas.push((*k, al));
         }
-        let monotone = alphas.windows(2).all(|w| w[1] >= w[0] - 0.1);
-        if worst > BLEND_RESIDUAL || !monotone || alphas.first().is_some_and(|&x| x < -0.05) || alphas.last().is_some_and(|&x| x > 1.05) {
+        let monotone = alphas.windows(2).all(|w| w[1].1 >= w[0].1 - 0.1);
+        if worst > BLEND_RESIDUAL || !monotone || alphas.first().is_some_and(|x| x.1 < -0.05) || alphas.last().is_some_and(|x| x.1 > 1.05) {
+            return;
+        }
+        // The blend's own endpoints: frames still at a weight of about 0 or 1 are outside it.
+        let a2 = alphas.iter().take_while(|x| x.1 <= BLEND_EDGE).last().map_or(a, |x| x.0);
+        let b2 = alphas.iter().find(|x| x.1 >= 1.0 - BLEND_EDGE).map_or(b, |x| x.0);
+        let inner: Vec<(usize, f64)> = alphas.iter().copied().filter(|x| x.0 > a2 && x.0 < b2).collect();
+        // A step, not a blend: nothing between the endpoints, or (frames SLOW_LAG apart, where
+        // a step of brightness or a moving object can pass for a run) most of the change between
+        // two consecutive frames.
+        let jumps = || {
+            let w: Vec<f64> = std::iter::once(0.0).chain(inner.iter().map(|x| x.1)).chain(std::iter::once(1.0)).collect();
+            w.windows(2).any(|p| p[1] - p[0] > BLEND_STEP_MAX)
+        };
+        if inner.is_empty() || (lag > 1 && jumps()) {
             return;
         }
         // Where the picture changes: all of it (a dissolve), or a part (an overlay fading in or out).
@@ -650,14 +802,76 @@ impl Thumbs {
         let changed = m as f64 / delta.len() as f64;
         let changed_box =
             WBox { x0: x0 as f64 * self.k[0] - 0.5, y0: y0 as f64 * self.k[1] - 0.5, x1: x1 as f64 * self.k[0] - 0.5, y1: y1 as f64 * self.k[1] - 0.5 };
-        let kind = if gain_fit(&fa, &fb).is_some_and(|c| c >= FADE_NCC) {
+        let kind = if gain_fit(fa, fb).is_some_and(|c| c >= FADE_NCC) {
             "fade"
         } else if changed >= DISSOLVE_SHARE {
             "dissolve"
         } else {
             "partial_blend"
         };
-        self.transitions.push(Transition { kind, a, b, residual: worst, alphas, changed, changed_box });
+        self.transitions.push(Transition { kind, a: a2, b: b2, lag, residual: worst, alphas: inner, changed, changed_box });
+    }
+
+    /// Frame `d`'s thumbnail `t` against the one `lag` frames before it, for run `ri`.
+    fn step(&mut self, ri: usize, d: usize, t: &[f32]) {
+        let lag = self.runs[ri].lag;
+        let back = d.checked_sub(lag).and_then(|b| self.get(b).cloned());
+        let Some(pt) = back else {
+            self.close_run(ri);
+            self.runs[ri].prev_diff = None;
+            return;
+        };
+        let diff: Vec<f32> = t.iter().zip(&pt).map(|(x, y)| x - y).collect();
+        let rms = (diff.iter().map(|x| (x * x) as f64).sum::<f64>() / diff.len().max(1) as f64).sqrt();
+        // Parallel changes, over the pixels that change least: an object moving during a
+        // blend changes a few pixels a lot, and is left out.
+        let parallel = self.runs[ri].prev_diff.as_ref().is_some_and(|p| {
+            let cut_at = |v: &[f32]| {
+                let mut a: Vec<f32> = v.iter().map(|x| x.abs()).collect();
+                a.sort_by(|x, y| x.total_cmp(y));
+                a[(a.len() * 9 / 10).min(a.len() - 1)]
+            };
+            let (cp, cd) = (cut_at(p), cut_at(&diff));
+            let (dot, na, nb) = p
+                .iter()
+                .zip(&diff)
+                .filter(|(x, y)| x.abs() <= cp && y.abs() <= cd)
+                .fold((0.0, 0.0, 0.0), |s, (x, y)| (s.0 + (*x * *y) as f64, s.1 + (*x * *x) as f64, s.2 + (*y * *y) as f64));
+            na > 0.0 && nb > 0.0 && dot / (na * nb).sqrt() >= BLEND_COS
+        });
+        // A transition changes most of the picture: a moving object changes a part only.
+        let spread = diff.iter().filter(|x| x.abs() >= 1.0).count() as f64 / diff.len().max(1) as f64;
+        let cut_in = self.cuts.iter().any(|&c| c > d - lag && c <= d);
+        if rms >= BLEND_RMS && spread >= 0.5 && !cut_in {
+            match self.runs[ri].span {
+                Some((s, _)) if parallel => {
+                    self.runs[ri].span = Some((s, d));
+                    self.runs[ri].keep(d, t);
+                }
+                _ => {
+                    self.close_run(ri);
+                    self.runs[ri].span = Some((d, d));
+                    let held: Vec<(usize, Vec<f32>)> = self.ring.iter().filter(|x| x.0 >= d - lag && x.0 < d).cloned().collect();
+                    for (k, x) in held {
+                        self.runs[ri].keep(k, &x);
+                    }
+                    self.runs[ri].keep(d, t);
+                }
+            }
+        } else {
+            self.close_run(ri);
+        }
+        self.runs[ri].prev_diff = Some(diff);
+    }
+
+    /// Closes both runs, and drops a run over frames SLOW_LAG apart that overlaps one found over
+    /// consecutive frames.
+    fn finish(&mut self) {
+        self.close_run(0);
+        self.close_run(1);
+        let fast: Vec<(usize, usize)> = self.transitions.iter().filter(|t| t.lag == 1).map(|t| (t.a, t.b)).collect();
+        self.transitions.retain(|t| t.lag == 1 || !fast.iter().any(|&(a, b)| t.a < b && a < t.b));
+        self.transitions.sort_by_key(|t| (t.a, t.b));
     }
 }
 
@@ -677,7 +891,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     if o.targets.len() > regions::MAX_TARGETS {
         return Err(UsageError(format!("at most {} --target regions (and one --reference)", regions::MAX_TARGETS)).into());
     }
-    let l = validate::load(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false }, false)?;
+    let l = validate::load_full(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false }, false, true)?;
     let Loaded { report: vr, valid, manifest: m, video, media_path, sequence, bare, trace: tr, .. } = l;
     let session = json!({"valid": valid, "errors": vr["errors"], "warnings": vr["warnings"], "issue_counts": vr["issue_counts"]});
     let manifest_regions = (!bare).then(|| m.echo.get("regions").and_then(Value::as_array).cloned().unwrap_or_default());
@@ -783,16 +997,29 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
             lost_since: 0,
             ended: None,
             competitors: vec![],
+            scan_t: None,
+            loss_scanned: false,
             frames: vec![],
             pairs: vec![],
             starts: vec![],
+            se2: 0.0,
         })
         .collect();
     let mut gpairs: Vec<GlobalPair> = vec![];
     let mut layers: Option<[[f64; 2]; 2]> = None;
     let started = std::time::Instant::now();
-    let mut th = Thumbs { tw: 0, th: 0, k: [1.0, 1.0], ring: VecDeque::new(), means: vec![], prev_diff: None, run: None, transitions: vec![] };
+    let mut th = Thumbs {
+        tw: 0,
+        th: 0,
+        k: [1.0, 1.0],
+        ring: VecDeque::new(),
+        means: vec![],
+        runs: [BlendRun::new(1), BlendRun::new(SLOW_LAG)],
+        cuts: vec![],
+        transitions: vec![],
+    };
     let mut prev: Option<(usize, Frame)> = None;
+    let mut scans = MAX_SCANS;
 
     v.hwaccel = crate::media::hwdec::Request::parse(Some("none"), None).expect("none is a known hwaccel");
     v.mapped_buffer = Some(regions::QUEUE_BYTES);
@@ -837,54 +1064,29 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
                 let (ca, cb) = th.compensated(&pt, &t, gsim.filter(|_| gp.status != "unknown"));
                 gp.ncc = ncc(&ca, &cb);
                 gp.cut = gp.ncc.is_none_or(|c| c < CUT_NCC) && gp.status != "measured";
-                // Parallel changes: a dissolve or a fade in progress.
+                // Parallel changes: a dissolve or a fade in progress (pairs 1 and SLOW_LAG apart).
                 let diff: Vec<f32> = t.iter().zip(&pt).map(|(x, y)| x - y).collect();
-                let rms = (diff.iter().map(|x| (x * x) as f64).sum::<f64>() / diff.len().max(1) as f64).sqrt();
-                // Parallel changes, over the pixels that change least: an object moving during a
-                // blend changes a few pixels a lot, and is left out.
-                let parallel = th.prev_diff.as_ref().is_some_and(|p| {
-                    let cut_at = |v: &[f32]| {
-                        let mut a: Vec<f32> = v.iter().map(|x| x.abs()).collect();
-                        a.sort_by(|x, y| x.total_cmp(y));
-                        a[(a.len() * 9 / 10).min(a.len() - 1)]
-                    };
-                    let (cp, cd) = (cut_at(p), cut_at(&diff));
-                    let (dot, na, nb) = p
-                        .iter()
-                        .zip(&diff)
-                        .filter(|(x, y)| x.abs() <= cp && y.abs() <= cd)
-                        .fold((0.0, 0.0, 0.0), |s, (x, y)| (s.0 + (*x * *y) as f64, s.1 + (*x * *x) as f64, s.2 + (*y * *y) as f64));
-                    na > 0.0 && nb > 0.0 && dot / (na * nb).sqrt() >= BLEND_COS
-                });
-                // A transition changes most of the picture: a moving object changes a part only.
-                let spread = diff.iter().filter(|x| x.abs() >= 1.0).count() as f64 / diff.len().max(1) as f64;
                 gp.brighter = diff.iter().filter(|&&x| x >= 4.0).count() as f64 / diff.len().max(1) as f64;
                 gp.darker = diff.iter().filter(|&&x| x <= -4.0).count() as f64 / diff.len().max(1) as f64;
-                if rms >= BLEND_RMS && spread >= 0.5 && !gp.cut {
-                    match th.run {
-                        Some((s, _)) if parallel => th.run = Some((s, d)),
-                        _ => {
-                            th.close_run();
-                            th.run = Some((d, d));
-                        }
-                    }
-                } else {
-                    th.close_run();
+                if gp.cut {
+                    th.cuts.push(d);
                 }
-                th.prev_diff = Some(diff);
+                th.step(0, d, &t);
+                th.step(1, d, &t);
                 let cut = gp.cut;
                 gpairs.push(gp);
                 for (ri, r) in regs.iter_mut().enumerate() {
                     pair_region(method, &a, &f, pd, ri, r, gsim.filter(|_| gpairs.last().unwrap().status != "unknown"), gpairs.last().unwrap(), &sc, cut);
                 }
-                frame_features(&mut regs, Some(&a), &f, d, &sc, gsim.filter(|_| gpairs.last().unwrap().status == "measured"), cut);
+                frame_features(&mut regs, Some(&a), &f, &sc, gsim.filter(|_| gpairs.last().unwrap().status == "measured"), cut, &mut scans);
             } else {
                 for r in regs.iter_mut() {
                     r.reference = Some(Reference::new(&f, &r.bx));
                     r.template = Template::new(&f, &r.bx);
-                    r.starts.push((d, "given", json!({"basis": "the box given for the first analysed frame"})));
+                    r.scan_t = Template::for_scan(&f, &r.bx);
+                    r.starts.push((0, "given", json!({"basis": "the box given for the first analysed frame"})));
                 }
-                frame_features(&mut regs, None, &f, d, &sc, None, false);
+                frame_features(&mut regs, None, &f, &sc, None, false, &mut scans);
             }
             th.ring.push_back((d, t));
             while th.ring.len() > THUMB_RING {
@@ -895,7 +1097,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
         },
     );
     decoded.with_context(|| format!("cannot decode {}", path.display()))?;
-    th.close_run();
+    th.finish();
     let elapsed = started.elapsed().as_secs_f64();
     // Inside a dissolve each picture blends two others: nothing there is an observation of a
     // region, and a track does not run through it.
@@ -915,8 +1117,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     // ---- post-pass ----
     let n = end - first;
     let pts_s = |k: usize| r6(pts[k] as f64 * tick);
-    let mut ctx =
-        Ctx { first, n, pts_s: (first..end).map(&pts_s).collect(), ticks: pts[first..end].to_vec(), events: vec![], undetermined: vec![], next_id: 1 };
+    let mut ctx = Ctx::new(first, n, (first..end).map(&pts_s).collect(), pts[first..end].to_vec());
     let alignment = Aligned::new(&m, tr.as_ref(), valid && !bare, tick, &ctx.pts_s, first);
 
     // Timing gaps, cuts, blends, global flashes and jumps.
@@ -948,7 +1149,8 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     for t in &th.transitions {
         let (a, b) = (t.a - first, t.b - first);
         let class = t.kind;
-        let ev = json!({"endpoints": [t.a, t.b], "blend_residual": r4(t.residual), "weights": t.alphas.iter().map(|x| r3(*x)).collect::<Vec<_>>(),
+        let ev = json!({"endpoints": [t.a, t.b], "blend_residual": r4(t.residual), "weights": t.alphas.iter().map(|x| r3(x.1)).collect::<Vec<_>>(),
+                        "weights_at": t.alphas.iter().map(|x| x.0).collect::<Vec<_>>(), "frames_between": t.b - t.a - 1, "compared_frames_apart": t.lag,
                         "changed_share": r3(t.changed), "changed_box": rbox(sc.to_media(&t.changed_box))});
         if class == "dissolve" {
             ctx.global("dissolve", a + 1, b, ev, vec!["each picture between the endpoints is a linear blend of them"], vec!["an intentional dissolve"]);
@@ -970,7 +1172,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     }
     let gdisp: Vec<Option<[f64; 2]>> = gpairs.iter().map(|g| g.d.filter(|_| g.status == "measured" && !g.long)).collect();
     let ivs_s: Vec<f64> = (0..gpairs.len()).map(|k| ctx.pts_s[k + 1] - ctx.pts_s[k]).collect();
-    for (k, exc, thr) in spikes(&gdisp, &ivs_s, JUMP_MIN_PX) {
+    for (k, exc, thr) in spikes(&gdisp, &ivs_s, &|_| JUMP_MIN_PX) {
         ctx.global(
             "position_jump",
             k + 1,
@@ -980,6 +1182,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
             vec!["a camera or scroll jump", "a capture fault"],
         );
     }
+    ctx.prune();
     let explained = |k: usize, bx: &[f64; 4]| -> Option<&'static str> {
         if gflash.iter().any(|f| f.0 <= k && k < f.1) {
             return Some("global_flash");
@@ -999,6 +1202,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
         let r = &regs[ri];
         let reference = regs.iter().find(|x| x.spec.role == "reference" && x.spec.id != r.spec.id);
         region_events(&mut ctx, r, reference, &gpairs, &ivs_s, &explained);
+        ctx.prune();
         tracks.insert(r.spec.id.clone(), track_json(r, &ctx, &ivs_s, &gpairs));
     }
     // Layer lags between targets.
@@ -1009,17 +1213,24 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
             }
         }
     }
-    // Trace: associations, claims, releases.
-    for e in ctx.events.iter_mut() {
-        if e["scope"] == "region" && e["class"] != "layer_lag" {
+    // The listed events, in order; then the trace: associations of the listed region
+    // candidates, claims, releases and declared positions.
+    ctx.finish();
+    let items: Vec<(usize, Option<String>, usize)> = ctx
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["scope"] == "region" && e["status"] == "candidate" && e["class"] != "layer_lag")
+        .map(|(i, e)| {
             let rid = e["region"].as_str().unwrap_or("");
             let target = regs.iter().find(|r| r.spec.id == rid).and_then(|r| r.target.clone());
-            let k = e["frames"][0].as_u64().unwrap_or(0) as usize - first;
-            e["association"] = alignment.associate(target.as_deref(), k);
-        }
-    }
-    let claims = alignment.claims(&regs, &ctx);
-    let releases = alignment.releases(&regs, tr.is_some(), bare);
+            (i, target, e["frames"][0].as_u64().unwrap_or(0) as usize - first)
+        })
+        .collect();
+    alignment.associate_all(&mut ctx.events, &items);
+    let (claims, claims_total, claims_by_status) = alignment.claims(&regs);
+    let (releases, releases_total, releases_by_status) = alignment.releases(&regs, tr.is_some(), bare);
+    let positions = checks::declared_positions(&alignment, &regs);
 
     let mut r = head(true);
     r["measured"] = json!(true);
@@ -1056,44 +1267,30 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     r["alignment"] = alignment.json.clone();
     r["tracks"] = Value::Object(tracks);
     r["layer_timing"] = Value::Array(lag_rows);
-    ctx.events.sort_by(|a, b| {
-        let fa = a["frames"][0].as_u64().unwrap_or(0);
-        let fb = b["frames"][0].as_u64().unwrap_or(0);
-        fa.cmp(&fb).then(a["region"].to_string().cmp(&b["region"].to_string())).then(a["class"].as_str().cmp(&b["class"].as_str()))
-    });
     let mut by_class = Map::new();
-    for e in ctx.events.iter() {
-        let key = match (e["class"].as_str(), e["status"].as_str()) {
-            (Some(c), Some("candidate")) => c.to_string(),
-            (Some(c), Some("undetermined")) => format!("{c} (undetermined)"),
-            (None, _) => "undetermined".to_string(),
-            (Some(c), _) => format!("{c} (informational)"),
-        };
-        let n = by_class.get(&key).and_then(Value::as_u64).unwrap_or(0);
-        by_class.insert(key, json!(n + 1));
+    let mut keys: Vec<_> = ctx.by_class.iter().collect();
+    keys.sort();
+    for (k, n) in keys {
+        by_class.insert(k.clone(), json!(n));
     }
-    let total_events = ctx.events.len();
-    for (i, e) in ctx.events.iter_mut().enumerate() {
-        e["id"] = json!(format!("e{}", i + 1));
-    }
-    ctx.events.truncate(MAX_EVENTS);
-    r["events_total"] = json!(total_events);
+    r["events_total"] = json!(ctx.total);
     r["events_listed"] = json!(ctx.events.len());
     r["events_by_class"] = Value::Object(by_class);
-    r["events"] = Value::Array(ctx.events.clone());
-    let und_total = ctx.undetermined.len();
-    ctx.undetermined.truncate(MAX_EVENTS);
-    r["undetermined_total"] = json!(und_total);
-    r["undetermined"] = Value::Array(ctx.undetermined.clone());
-    r["claims_total"] = json!(claims.len());
-    r["claims"] = Value::Array(claims.into_iter().take(MAX_ROWS).collect());
-    r["releases_total"] = json!(releases.len());
-    r["releases"] = Value::Array(releases.into_iter().take(MAX_ROWS).collect());
+    r["events"] = Value::Array(std::mem::take(&mut ctx.events));
+    r["undetermined_total"] = json!(ctx.und_total);
+    r["undetermined"] = Value::Array(std::mem::take(&mut ctx.undetermined));
+    r["claims_total"] = json!(claims_total);
+    r["claims_by_status"] = claims_by_status;
+    r["claims"] = Value::Array(claims);
+    r["releases_total"] = json!(releases_total);
+    r["releases_by_status"] = releases_by_status;
+    r["releases"] = Value::Array(releases);
+    r["declared_positions"] = Value::Array(positions);
     r["claims_made"] = json!([
         "an event is a measurement of the pixels: its interpretations are hypotheses, and no event says whether something was intended",
         "pixels give how content changed, not why: a camera move, a scroll and a moving layer give the same pictures",
         "a track is broken wherever the region is not observed, at every cut and at every timing gap; nothing is interpolated across a blind interval",
-        "a region is taken up again only where its appearance returns at its last place, or is found once, and only once, nearby; an identical object in view makes the identity ambiguous",
+        "a region is taken up again only where its appearance returns at its last place, or is found once, and only once, nearby, and a scan of the whole picture (bounded: thresholds.rival_scan) finds no other object that looks like it at the loss or at the return; such an object, or a scan that could not be made, leaves the identity ambiguous. Look-alikes are judged on luma appearance only",
         "a trace is the application's declaration: it is related to pixels only through an alignment from anchors, and is checked against them, never taken as a measurement",
         "a global change (cut, dissolve, fade, flash of the picture, jump of the picture) is never blamed on a region",
         "a fixed-step offscreen capture shows authored motion, not device fluency or capture artefacts",
@@ -1101,7 +1298,9 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     Ok((r, true))
 }
 
-/// Events and undetermined entries, with the frame timeline.
+/// Events and undetermined entries, with the frame timeline. At most 2 x MAX_EVENTS of each are
+/// held at a time: [`Ctx::prune`] keeps the first MAX_EVENTS in report order; the counts cover
+/// them all.
 struct Ctx {
     first: usize,
     n: usize,
@@ -1111,9 +1310,54 @@ struct Ctx {
     events: Vec<Value>,
     undetermined: Vec<Value>,
     next_id: usize,
+    total: u64,
+    und_total: u64,
+    by_class: HashMap<String, u64>,
+}
+
+/// Report order of events: first frame, region, class, then creation order.
+fn event_order(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let f = |e: &Value| e["frames"][0].as_u64().unwrap_or(0);
+    f(a).cmp(&f(b))
+        .then(a["region"].to_string().cmp(&b["region"].to_string()))
+        .then(a["class"].to_string().cmp(&b["class"].to_string()))
+        .then(a["seq"].as_u64().cmp(&b["seq"].as_u64()))
 }
 
 impl Ctx {
+    fn new(first: usize, n: usize, pts_s: Vec<f64>, ticks: Vec<i64>) -> Ctx {
+        Ctx { first, n, pts_s, ticks, events: vec![], undetermined: vec![], next_id: 1, total: 0, und_total: 0, by_class: HashMap::new() }
+    }
+    fn count(&mut self, e: &Value) {
+        let key = match (e["class"].as_str(), e["status"].as_str()) {
+            (Some(c), Some("candidate")) => c.to_string(),
+            (Some(c), Some("undetermined")) => format!("{c} (undetermined)"),
+            (None, _) => "undetermined".to_string(),
+            (Some(c), _) => format!("{c} (informational)"),
+        };
+        *self.by_class.entry(key).or_default() += 1;
+        self.total += 1;
+    }
+    /// Keeps the first MAX_EVENTS events and undetermined entries in report order once either
+    /// list holds twice as many (call between batches: indices into `events` change).
+    fn prune(&mut self) {
+        for list in [&mut self.events, &mut self.undetermined] {
+            if list.len() > 2 * MAX_EVENTS {
+                list.sort_by(event_order);
+                list.truncate(MAX_EVENTS);
+            }
+        }
+    }
+    /// The listed events in report order, with their ids.
+    fn finish(&mut self) {
+        for list in [&mut self.events, &mut self.undetermined] {
+            list.sort_by(event_order);
+            list.truncate(MAX_EVENTS);
+        }
+        for (i, e) in self.events.iter_mut().enumerate() {
+            e["id"] = json!(format!("e{}", i + 1));
+        }
+    }
     fn span(&self, a: usize, b: usize) -> Value {
         let b = b.min(self.n).max(a + 1);
         json!([self.first + a, self.first + b])
@@ -1134,6 +1378,7 @@ impl Ctx {
         self.stamp(&mut e);
         e["seq"] = json!(self.next_id);
         self.next_id += 1;
+        self.count(&e);
         self.events.push(e);
     }
     #[allow(clippy::too_many_arguments)]
@@ -1165,6 +1410,10 @@ impl Ctx {
                        "frames": self.span(a, b), "pts_s": self.times(a, b), "why": why, "evidence": evidence});
         let mut e = e;
         self.stamp(&mut e);
+        e["seq"] = json!(self.next_id);
+        self.next_id += 1;
+        self.count(&e);
+        self.und_total += 1;
         self.events.push(e.clone());
         self.undetermined.push(e);
     }
@@ -1273,6 +1522,8 @@ fn pair_region(
     }
     let follows = e.status == "measured" || (e.status == "ambiguous" && e.reasons == [estimate::reason::PARTLY_VISIBLE]);
     if follows {
+        // An estimate (partly visible) adds a pixel of doubt; a measurement its own error.
+        r.se2 += if e.status == "measured" { pr.t_se.unwrap_or(0.1).powi(2) } else { 1.0 };
         let m = rm.unwrap();
         let k = match (rscale, gp.scale.filter(|_| gm.is_some())) {
             (Some(s), _) => s.0,
@@ -1293,9 +1544,62 @@ fn pair_region(
     r.pairs.push(pr);
 }
 
+/// Verified matches of a region's appearance over the whole picture `f`: the coarse scan's peaks,
+/// each refined by the finer template near it and kept when the region's reference windows are
+/// found there (at least REACQUIRE of them). `None` when the scan cannot be made: no pyramid level
+/// fits SCAN_POSITIONS, the run's MAX_SCANS are spent, or the coarse scan saturates (SCAN_PEAKS
+/// peaks: it cannot single out the matches).
+fn rivals(r: &RegionState, f: &Frame, scans: &mut usize) -> Option<Vec<([f64; 2], f64, f64)>> {
+    let st = r.scan_t.as_ref()?;
+    let rf = r.reference.as_ref()?;
+    if *scans == 0 {
+        return None;
+    }
+    *scans -= 1;
+    let s0 = r.bx.w() / st.size[0];
+    let peaks = st.scan(f, s0);
+    if peaks.len() >= SCAN_PEAKS {
+        return None;
+    }
+    let k = (1 << st.level) as f64;
+    let mut out = vec![];
+    for (c, sc, _) in peaks {
+        let (mut c2, mut s2) = (c, sc);
+        if let Some(m) = r.template.as_ref().and_then(|t| t.search(f, c, 1.5 * k + 1.0).into_iter().next()) {
+            if m.2 >= SCAN_NCC {
+                (c2, s2) = (m.0, m.1);
+            }
+        }
+        let (w, h) = (st.size[0] * s2, st.size[1] * s2);
+        let b = WBox { x0: c2[0] - w / 2.0, y0: c2[1] - h / 2.0, x1: c2[0] + w / 2.0, y1: c2[1] + h / 2.0 };
+        let (inf, share) = rf.visible_share(f, &b);
+        if inf > 0.0 && share >= estimate::REACQUIRE {
+            out.push((c2, s2, share));
+        }
+    }
+    Some(out)
+}
+
+/// A box resized about its centre to the size, within 12 % either way in 4 % steps, at which the
+/// region's appearance matches best (the search's own scales are 10 % apart).
+fn refine_size(rf: &Reference, f: &Frame, b: WBox) -> WBox {
+    let c = b.centre();
+    let mut best = (rf.appearance(f, &b).unwrap_or(f64::MIN), b);
+    for k in [0.88, 0.92, 0.96, 1.04, 1.08, 1.12] {
+        let (w, h) = (b.w() * k / 2.0, b.h() * k / 2.0);
+        let nb = WBox { x0: c[0] - w, y0: c[1] - h, x1: c[0] + w, y1: c[1] + h };
+        if let Some(a) = rf.appearance(f, &nb) {
+            if a > best.0 {
+                best = (a, nb);
+            }
+        }
+    }
+    best.1
+}
+
 /// What each region shows on frame `d` (at the box the pair left it), its state, and, when it
 /// is lost, whether its appearance returns at its place or is found once nearby.
-fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, d: usize, sc: &Scale, g: Option<estimate::Sim>, cut: bool) {
+fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, sc: &Scale, g: Option<estimate::Sim>, cut: bool, scans: &mut usize) {
     for r in regs.iter_mut() {
         if r.ended.is_some() {
             r.frames.push(FrameRec {
@@ -1306,16 +1610,19 @@ fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, d: usi
                 how: if cut { "ended_at_cut" } else { "ended" },
                 box_mean: f64::NAN,
                 ring_mean: f64::NAN,
+                box_sd: f64::NAN,
+                ring_sd: f64::NAN,
                 border: f64::NAN,
                 ring_change: None,
                 redetect: None,
+                pos_se: f64::NAN,
             });
             continue;
         }
         let Some(rf) = r.reference.as_ref() else { continue };
         let textured = rf.textured() >= estimate::MIN_REGION_POINTS;
         let (mut in_frame, mut vis) = rf.visible_share(f, &r.bx);
-        let mut how = if d == 0 || r.frames.is_empty() {
+        let mut how = if r.frames.is_empty() {
             "given"
         } else if r.lost {
             "held"
@@ -1340,102 +1647,144 @@ fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, d: usi
         if textured && !r.lost && matches!(st, St::Hidden | St::Outside) {
             r.lost = true;
             r.lost_since = r.frames.len();
-            // What else looks like the region on the last frame it was seen: other objects.
-            if let (Some(a), Some(t)) = (a, r.template.as_ref()) {
-                let c = r.bx.centre();
-                let rad = REDETECT_RADIUS * r.bx.w().max(r.bx.h());
-                r.competitors = t
-                    .search(a, c, rad)
-                    .into_iter()
-                    .filter(|m| m.2 >= REDETECT_NCC && (m.0[0] - c[0]).hypot(m.0[1] - c[1]) > 0.5 * r.bx.w().min(r.bx.h()))
-                    .map(|m| m.0)
-                    .collect();
+            // What else looks like the region on the last frame it was seen, anywhere in the
+            // picture: other objects. Without that evidence, no later return is attributed.
+            r.loss_scanned = false;
+            r.competitors.clear();
+            if let Some(a) = a {
+                let own = r.bx.centre();
+                let sep = 0.5 * r.bx.w().min(r.bx.h());
+                if let Some(v) = rivals(r, a, scans) {
+                    r.competitors = v.into_iter().map(|m| m.0).filter(|c| (c[0] - own[0]).hypot(c[1] - own[1]) > sep).collect();
+                    r.loss_scanned = true;
+                }
             }
         }
         // Lost now or before: its appearance back at its place, or found once nearby (also on the
         // frame it was lost, so that a jump or a scale step the tracker cannot follow is found).
+        // Either is taken up only when a scan of the whole picture, at the loss and now, finds no
+        // other object that looks like it.
         if textured && r.lost {
+            let since = r.frames.len() - r.lost_since;
+            let attempt = since <= REDETECT_EVERY_AFTER || since % 8 == 0;
+            // A candidate: (box, how, evidence).
+            let mut cand: Option<(WBox, &'static str, Value)> = None;
+            let mut local = json!(null);
             if was_lost && vis >= estimate::REACQUIRE && in_frame > 0.0 {
-                // Its appearance is back at its place.
-                r.lost = false;
-                how = "reacquired_in_place";
-                st = if vis >= estimate::MEASURE_VISIBLE { St::Visible } else { St::Partly };
-                r.starts.push((
-                    r.frames.len(),
-                    "reacquired",
-                    json!({"basis": "the region's appearance returned at its last place", "appearance_match": r3(vis)}),
-                ));
-            } else {
-                let since = r.frames.len() - r.lost_since;
-                if since <= REDETECT_EVERY_AFTER || since % 8 == 0 {
-                    if let Some(t) = r.template.as_ref() {
-                        let c = r.bx.centre();
-                        let rad = REDETECT_RADIUS * r.bx.w().max(r.bx.h());
-                        let found = t.search(f, c, rad);
-                        let strong: Vec<&([f64; 2], f64, f64)> = found.iter().filter(|m| m.2 >= REDETECT_NCC).collect();
-                        let is_comp = |p: [f64; 2]| r.competitors.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= 0.5 * r.bx.w().min(r.bx.h()));
-                        let cands: Vec<Value> = strong
-                            .iter()
-                            .take(4)
-                            .map(|m| {
-                                let (w, h) = (t.size[0] * m.1, t.size[1] * m.1);
-                                json!({"box": rbox(sc.to_media(&WBox { x0: m.0[0] - w / 2.0, y0: m.0[1] - h / 2.0, x1: m.0[0] + w / 2.0, y1: m.0[1] + h / 2.0 })),
-                                       "correlation": r3(m.2), "scale": r3(m.1), "seen_before_the_loss": is_comp(m.0)})
-                            })
-                            .collect();
-                        if let Some(best) = strong.first() {
-                            // Another place matches when it is strong in itself and close to the best.
-                            let second = found.get(1).map_or(0.0, |x| x.2);
-                            let unique = !is_comp(best.0) && (second < REDETECT_NCC || second < best.2 - REDETECT_MARGIN);
-                            if unique {
-                                // The size: the search's scale, unless the size the region had when it
-                                // was lost matches its appearance there about as well (the search's
-                                // scales are coarse).
-                                let at = |w: f64, h: f64| WBox {
-                                    x0: best.0[0] - w / 2.0,
-                                    y0: best.0[1] - h / 2.0,
-                                    x1: best.0[0] + w / 2.0,
-                                    y1: best.0[1] + h / 2.0,
-                                };
-                                let found_box = at(t.size[0] * best.1, t.size[1] * best.1);
-                                let kept_box = at(r.bx.w(), r.bx.h());
-                                let nb = match (rf.appearance(f, &found_box), rf.appearance(f, &kept_box)) {
-                                    (Some(a1), Some(a0)) if a0 >= a1 - SIZE_KEEP => kept_box,
-                                    _ => found_box,
-                                };
-                                let (inf, v2) = rf.visible_share(f, &nb);
-                                if v2 >= estimate::REACQUIRE && inf > 0.0 {
-                                    r.bx = nb;
-                                    in_frame = inf;
-                                    vis = v2;
-                                    r.lost = false;
-                                    how = "reacquired_by_search";
-                                    st = if vis >= estimate::MEASURE_VISIBLE { St::Visible } else { St::Partly };
-                                    let ev = json!({"basis": "the region's appearance was found once, and only once, near its last place", "correlation": r3(best.2), "second_best": r3(second), "scale": r3(best.1), "appearance_match": r3(vis)});
-                                    r.starts.push((r.frames.len(), "reacquired", ev.clone()));
-                                    redetect = Some(json!({"result": "reacquired", "candidates": cands}));
-                                } else {
-                                    redetect = Some(json!({"result": "not_confirmed", "candidates": cands}));
-                                }
-                            } else {
-                                st = St::Ambiguous;
-                                redetect = Some(
-                                    json!({"result": "ambiguous", "why": if is_comp(best.0) && strong.len() == 1 { "the only match is an object that was already in view when the region was lost" } else { "more than one place matches the region's appearance" }, "candidates": cands}),
-                                );
-                                if is_comp(best.0) && strong.len() == 1 {
-                                    st = St::Hidden;
-                                }
-                            }
+                cand = Some((r.bx, "reacquired_in_place", json!({"basis": "the region's appearance returned at its last place", "appearance_match": r3(vis)})));
+            } else if attempt {
+                if let Some(t) = r.template.as_ref() {
+                    let c = r.bx.centre();
+                    let rad = REDETECT_RADIUS * r.bx.w().max(r.bx.h());
+                    // A match where an object that looked like the region already was at the
+                    // loss, and still is, is that object, not a return.
+                    let sep = 0.5 * r.bx.w().min(r.bx.h());
+                    let comp = &r.competitors;
+                    let found: Vec<_> = t.search(f, c, rad).into_iter().filter(|m| comp.iter().all(|q| (q[0] - m.0[0]).hypot(q[1] - m.0[1]) > sep)).collect();
+                    let strong: Vec<&([f64; 2], f64, f64)> = found.iter().filter(|m| m.2 >= REDETECT_NCC).collect();
+                    local = json!(strong
+                        .iter()
+                        .take(4)
+                        .map(|m| {
+                            let (w, h) = (t.size[0] * m.1, t.size[1] * m.1);
+                            json!({"box": rbox(sc.to_media(&WBox { x0: m.0[0] - w / 2.0, y0: m.0[1] - h / 2.0, x1: m.0[0] + w / 2.0, y1: m.0[1] + h / 2.0 })),
+                                   "correlation": r3(m.2), "scale": r3(m.1)})
+                        })
+                        .collect::<Vec<_>>());
+                    if let Some(best) = strong.first() {
+                        // Another nearby place matches when it is strong in itself and close to the best.
+                        let second = found.get(1).map_or(0.0, |x| x.2);
+                        if second >= REDETECT_NCC && second >= best.2 - REDETECT_MARGIN {
+                            st = St::Ambiguous;
+                            redetect =
+                                Some(json!({"result": "ambiguous", "why": "more than one nearby place matches the region's appearance", "candidates": local}));
+                        } else {
+                            // The size: the search's scale refined by the region's appearance (the
+                            // search's scales are 10 % apart), unless the size it had when it was
+                            // lost matches about as well.
+                            let at =
+                                |w: f64, h: f64| WBox { x0: best.0[0] - w / 2.0, y0: best.0[1] - h / 2.0, x1: best.0[0] + w / 2.0, y1: best.0[1] + h / 2.0 };
+                            let found_box = refine_size(rf, f, at(t.size[0] * best.1, t.size[1] * best.1));
+                            let kept_box = at(r.bx.w(), r.bx.h());
+                            let nb = match (rf.appearance(f, &found_box), rf.appearance(f, &kept_box)) {
+                                (Some(a1), Some(a0)) if a0 >= a1 - SIZE_KEEP => kept_box,
+                                _ => found_box,
+                            };
+                            cand = Some((
+                                nb,
+                                "reacquired_by_search",
+                                json!({"basis": "the region's appearance was found once near its last place", "correlation": r3(best.2), "second_best": r3(second), "scale": r3(best.1)}),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some((nb, kind, mut ev)) = cand {
+                let (inf, v2) = rf.visible_share(f, &nb);
+                if v2 < estimate::REACQUIRE || inf == 0.0 {
+                    redetect = Some(json!({"result": "not_confirmed", "candidates": local}));
+                } else {
+                    // Rivals now, anywhere in the picture, other than the candidate itself.
+                    let c = nb.centre();
+                    let sep = 0.5 * nb.w().min(nb.h());
+                    // (Not scanned again when rivals at the loss already decide it.)
+                    let decided = r.loss_scanned && !r.competitors.is_empty();
+                    let now = if r.loss_scanned && !decided { rivals(r, f, scans) } else { None };
+                    let others: Option<Vec<[f64; 2]>> = now.map(|v| v.into_iter().map(|m| m.0).filter(|q| (q[0] - c[0]).hypot(q[1] - c[1]) > sep).collect());
+                    let why = if decided {
+                        Some("another object that looked like the region was in view when it was lost: what returns may be that object")
+                    } else {
+                        match &others {
+                            None => Some("the whole picture could not be searched for other objects that look like the region (at the loss or now): its identity is not established"),
+                            Some(o) if !o.is_empty() => Some("another object that looks like the region is in view: its identity is not observable"),
+                            _ => None,
+                        }
+                    };
+                    let scan = json!({"rivals_at_loss": r.competitors.len(), "rivals_now": others.as_ref().map(Vec::len), "searched_at_loss": r.loss_scanned, "searched_now": others.is_some()});
+                    ev["rival_scan"] = scan.clone();
+                    match why {
+                        Some(w) => {
+                            st = St::Ambiguous;
+                            redetect = Some(json!({"result": "ambiguous", "why": w, "candidates": local, "rival_scan": scan}));
+                        }
+                        None => {
+                            r.bx = nb;
+                            in_frame = inf;
+                            vis = v2;
+                            r.lost = false;
+                            how = kind;
+                            st = if vis >= estimate::MEASURE_VISIBLE { St::Visible } else { St::Partly };
+                            ev["appearance_match"] = json!(r3(vis));
+                            r.starts.push((r.frames.len(), "reacquired", ev));
+                            redetect = Some(json!({"result": "reacquired", "how": kind, "candidates": local, "rival_scan": scan}));
                         }
                     }
                 }
             }
         }
         let p = &f.levels[0];
-        let (bm, rm) = box_and_ring(p, &r.bx);
+        let (bm, rm, bsd, rsd) = box_and_ring(p, &r.bx);
         let border = border_contrast(p, &r.bx);
         let rc = a.and_then(|a| ring_change(&a.levels[0], p, &r.bx, g));
-        r.frames.push(FrameRec { st, vis, in_frame, bx: sc.to_media(&r.bx), how, box_mean: bm, ring_mean: rm, border, ring_change: rc, redetect });
+        if how.starts_with("reacquired") || how == "given" {
+            r.se2 = if how == "reacquired_by_search" { 0.25 } else { 0.0 };
+        }
+        let pos_se = r.se2.sqrt() + 0.5;
+        r.frames.push(FrameRec {
+            st,
+            vis,
+            in_frame,
+            bx: sc.to_media(&r.bx),
+            how,
+            box_mean: bm,
+            ring_mean: rm,
+            box_sd: bsd,
+            ring_sd: rsd,
+            border,
+            ring_change: rc,
+            redetect,
+            pos_se,
+        });
     }
 }
 
@@ -1479,7 +1828,7 @@ fn global_flashes(means: &[f64], g: &[GlobalPair]) -> Vec<(usize, usize, &'stati
 
 /// Pairs whose displacement leaves the motion predicted from the pairs on either side:
 /// (pair, excess, threshold). `None` entries break the series.
-fn spikes(d: &[Option<[f64; 2]>], iv: &[f64], floor: f64) -> Vec<(usize, f64, f64)> {
+fn spikes(d: &[Option<[f64; 2]>], iv: &[f64], floor: &dyn Fn(usize) -> f64) -> Vec<(usize, f64, f64)> {
     let mut out = vec![];
     let speed = |k: usize| d[k].map(|x| [x[0] / iv[k], x[1] / iv[k]]);
     for k in 0..d.len() {
@@ -1493,7 +1842,7 @@ fn spikes(d: &[Option<[f64; 2]>], iv: &[f64], floor: f64) -> Vec<(usize, f64, f6
         };
         let p = [pred[0] * iv[k], pred[1] * iv[k]];
         let exc = (dk[0] - p[0]).hypot(dk[1] - p[1]);
-        let thr = floor.max(factor * mag * iv[k]);
+        let thr = floor(k).max(factor * mag * iv[k]);
         if exc > thr {
             out.push((k, exc, thr));
         }
@@ -1531,8 +1880,9 @@ fn region_events(
         })
         .collect();
     let gknown: Vec<bool> = r.pairs.iter().map(|p| p.g.is_some()).collect();
-    let size = r.frames.first().map_or(40.0, |f| f.bx[2].min(f.bx[3]));
-    for (k, exc, thr) in spikes(&series, iv, JUMP_MIN_PX.max(JUMP_REL_SIZE * size)) {
+    // The relative floor uses the region's size where the pair starts (its current size).
+    let size_at = |k: usize| r.frames.get(k).map_or(40.0, |f| f.bx[2].min(f.bx[3]));
+    for (k, exc, thr) in spikes(&series, iv, &|k| JUMP_MIN_PX.max(JUMP_REL_SIZE * size_at(k))) {
         let mixed =
             (k > 0 && series[k - 1].is_some() && gknown[k - 1] != gknown[k]) || (k + 1 < series.len() && series[k + 1].is_some() && gknown[k + 1] != gknown[k]);
         if let Some(why) = explained(k + 1, &r.frames[k + 1].bx) {
@@ -1608,7 +1958,7 @@ fn region_events(
             Some([s.ln(), 0.0])
         })
         .collect();
-    for (k, exc, thr) in spikes(&ls, iv, SCALE_JUMP_MIN) {
+    for (k, exc, thr) in spikes(&ls, iv, &|_| SCALE_JUMP_MIN) {
         if let Some(why) = explained(k + 1, &r.frames[k + 1].bx) {
             ctx.undetermined(
                 Some("scale_jump"),
@@ -1644,7 +1994,7 @@ fn region_events(
         let v = if *s >= 2 { r.pairs[*s - 2].d.map(|d| [d[0] / iv[*s - 2], d[1] / iv[*s - 2]]) } else { None };
         let pred = v.map_or([0.0, 0.0], |v| [v[0] * iv[*s - 1], v[1] * iv[*s - 1]]);
         let exc = (cb[0] - ca[0] - pred[0]).hypot(cb[1] - ca[1] - pred[1]);
-        let thr = JUMP_MIN_PX.max(JUMP_REL_SIZE * size).max(JUMP_ONE_SIDE * v.map_or(0.0, |v| v[0].hypot(v[1])) * iv[*s - 1]);
+        let thr = JUMP_MIN_PX.max(JUMP_REL_SIZE * size_at(*s - 1)).max(JUMP_ONE_SIDE * v.map_or(0.0, |v| v[0].hypot(v[1])) * iv[*s - 1]);
         if explained(*s, &r.frames[*s].bx).is_none() && exc > thr {
             ctx.region(
                 "position_jump",
@@ -1770,10 +2120,17 @@ fn region_events(
         let recent: Vec<f64> = (h.saturating_sub(8)..h).filter(|&j| r.frames[j].st.observed()).map(|j| r.frames[j].border).filter(|x| x.is_finite()).collect();
         let ref_border = median(&recent);
         let border_gone = ref_border.is_some_and(|b| r.frames[h].border < BORDER_DROP * b);
+        // A layer that went leaves its surroundings showing in its box; new content in its place
+        // (a changed title on the same panel) keeps a box unlike its ring.
+        let fh = &r.frames[h];
+        let (bsd, rsd) = (fh.box_sd.max(REVEAL_SD_FLOOR), fh.ring_sd.max(REVEAL_SD_FLOOR));
+        let mean_gap = (fh.box_mean - fh.ring_mean).abs();
+        let revealed = bsd / rsd <= REVEAL_SD_RATIO && rsd / bsd <= REVEAL_SD_RATIO && mean_gap <= (REVEAL_MEAN_SD * rsd).max(REVEAL_MEAN_FLOOR);
         let covered = gradual || rc.is_some_and(|x| x >= RING_CHANGED);
         let back = (h..e).find(|&j| r.frames[j].st.observed()).or(returned.then_some(e));
         let ev = json!({"appearance_match": r3(r.frames[h].vis), "ring_changed_share": rc.map(r3), "border_contrast": r3(r.frames[h].border),
-                        "border_contrast_before": ref_border.map(r3), "gradual_onset": gradual});
+                        "border_contrast_before": ref_border.map(r3), "gradual_onset": gradual,
+                        "box_vs_ring": {"mean_difference": r3(mean_gap), "box_sd": r3(fh.box_sd), "ring_sd": r3(fh.ring_sd), "surroundings_shown": revealed}});
         let len = back.unwrap_or(n) - h;
         if covered {
             ctx.region(
@@ -1797,7 +2154,7 @@ fn region_events(
                 vec!["the region's appearance was missing, its surroundings unchanged, and it came back within a few frames"],
                 vec!["a layer not drawn for a frame or two", "a capture or composition fault", "an intended blink"],
             );
-        } else if border_gone {
+        } else if border_gone && revealed {
             ctx.region(
                 "disappearance",
                 rid,
@@ -1805,7 +2162,7 @@ fn region_events(
                 back.unwrap_or(n),
                 r.frames[h].bx,
                 ev,
-                vec!["the region's layer and its edges went, its surroundings unchanged"],
+                vec!["the region's layer and its edges went, its surroundings unchanged, and its box now shows what surrounds it"],
                 vec!["the object was removed or hidden", "an intended despawn"],
             );
         } else {
@@ -1816,13 +2173,17 @@ fn region_events(
                 h + 1,
                 r.frames[h].bx,
                 ev,
-                vec!["the region's appearance went while its edges and surroundings stayed: new content in the same place"],
+                vec![if border_gone {
+                    "the region's appearance and edge contrast went while its surroundings stayed, and its box does not show what surrounds it: new content in the same place"
+                } else {
+                    "the region's appearance went while its edges and surroundings stayed: new content in the same place"
+                }],
                 vec!["a title or label changed", "a texture or state change"],
             );
         }
         // How it came back.
         if let Some(b) = back {
-            if !covered && border_gone && len > GAP_MAX_FRAMES {
+            if !covered && border_gone && revealed && len > GAP_MAX_FRAMES {
                 let start = r.starts.iter().find(|x| x.0 == b);
                 ctx.region(
                     "reappearance",
@@ -1900,6 +2261,7 @@ fn track_json(r: &RegionState, ctx: &Ctx, iv: &[f64], g: &[GlobalPair]) -> Value
                 St::Outside => "left_the_picture",
                 St::Ambiguous => "identity_ambiguous",
                 St::Unknown => "unknown",
+                St::InTransition => "transition",
                 _ => {
                     if r.starts.iter().any(|x| x.0 == e + 1) {
                         "relocated"
@@ -2023,7 +2385,8 @@ fn layer_lag(ctx: &mut Ctx, a: &RegionState, b: &RegionState, iv: &[f64]) -> Opt
         }
     }
     let rms = |vs: &[Option<[f64; 2]>]| {
-        let s: Vec<f64> = vs.iter().flatten().zip(iv).map(|(x, d)| x[0].hypot(x[1]) * d).collect();
+        // Per pair: the speed of that pair times that pair's own interval.
+        let s: Vec<f64> = vs.iter().enumerate().filter_map(|(k, x)| x.map(|x| x[0].hypot(x[1]) * iv[k])).collect();
         (s.iter().map(|x| x * x).sum::<f64>() / s.len().max(1) as f64).sqrt()
     };
     let (ra, rb) = (rms(&va), rms(&vb));
@@ -2105,400 +2468,40 @@ fn layer_lag(ctx: &mut Ctx, a: &RegionState, b: &RegionState, iv: &[f64]) -> Opt
     Some(row)
 }
 
-/// Engine time on the media timeline, from the manifest's anchors (RM-02's alignment).
-struct Aligned<'a> {
-    fit: Option<Fit>,
-    json: Value,
-    trace: Option<&'a trace::Trace>,
-    step_s: Option<f64>,
-    /// Presentation times of the analysed frames, the first one's index, and the median interval.
-    pts: Vec<f64>,
-    first: usize,
-    period: f64,
-}
-
-impl<'a> Aligned<'a> {
-    fn new(m: &super::session::Manifest, tr: Option<&'a trace::Trace>, usable: bool, tick: f64, pts_s: &[f64], first: usize) -> Aligned<'a> {
-        let anchors: Vec<Anchor> = m
-            .anchors
-            .iter()
-            .enumerate()
-            .map(|(i, a)| Anchor { engine_s: a.engine_s, media_s: a.media_pts_s, bound_s: a.uncertainty_s + tick / 2.0, index: i })
-            .collect();
-        let al = if usable { align::align(&anchors) } else { Alignment::None };
-        let (fit, status, why) = match al {
-            Alignment::Fitted { fit, .. } => (Some(fit), "aligned", None),
-            Alignment::OffsetOnly { .. } => (None, "offset_only", Some("one anchor gives an offset at one moment only: engine times elsewhere are not placed")),
-            Alignment::None => (
-                None,
-                "unknown",
-                Some(if usable { "no anchors: engine time is not placed on the media" } else { "a video alone, or an invalid session: nothing is aligned" }),
-            ),
-            Alignment::Contradictory { .. } => (None, "contradictory", Some("the anchors contradict each other: nothing is aligned")),
-        };
-        let mut json = json!({"status": status, "anchors": anchors.len(), "trace": tr.is_some()});
-        if let Some(w) = why {
-            json["why"] = json!(w);
-        }
-        if let Some(f) = &fit {
-            json["rate"] = json!(r6(f.b));
-            json["rate_bounds"] = json!([r6(f.b_lo), r6(f.b_hi)]);
-        }
-        let ivs: Vec<f64> = pts_s.windows(2).map(|w| w[1] - w[0]).collect();
-        Aligned { fit, json, trace: tr, step_s: m.step_s(), pts: pts_s.to_vec(), first, period: median(&ivs).unwrap_or(0.0) }
-    }
-
-    fn engine_s(&self, st: &trace::Stamp) -> Option<f64> {
-        st.t.or_else(|| Some(st.f? as f64 * self.step_s?))
-    }
-
-    /// Media seconds (estimate, low, high) of an engine stamp, within the anchors' span.
-    fn map(&self, st: &trace::Stamp) -> Option<(f64, f64, f64)> {
-        let fit = self.fit.as_ref()?;
-        let e = self.engine_s(st)?;
-        let (lo, hi) = fit.span();
-        let slack = 0.5;
-        if e < lo - slack || e > hi + slack {
-            return None;
-        }
-        Some(fit.map(e))
-    }
-
-    fn run_name(&self, r: &trace::Run) -> String {
-        let tr = self.trace.unwrap();
-        let id = tr.names.get(r.id);
-        match r.run {
-            Some(trace::Ident::Int(i)) => format!("{id}#{i}"),
-            Some(trace::Ident::Str(s)) => format!("{id}#{}", tr.names.get(s)),
-            None => format!("{id}#?"),
-        }
-    }
-
-    /// Runs whose certain interval overlaps the change into frame `k` (from frame k - 1), on the
-    /// object the region declares.
-    fn associate(&self, target: Option<&str>, k: usize) -> Value {
-        let Some(tr) = self.trace else { return json!({"status": "unknown", "why": "no trace"}) };
-        let Some(t) = target else { return json!({"status": "unknown", "why": "the region declares no trace object"}) };
-        if self.fit.is_none() {
-            return json!({"status": "unknown", "why": "engine time is not aligned to the media (two consistent anchors are needed)"});
-        }
-        if k == 0 {
-            return json!({"status": "unknown", "why": "the change is at the first analysed frame"});
-        }
-        let ev = (self.pts_s_of(k - 1), self.pts_s_of(k));
-        let (mut core, mut boundary) = (vec![], vec![]);
-        for r in &tr.runs {
-            if r.target.map(|s| tr.names.get(s)) != Some(t) {
-                continue;
-            }
-            let (Some(s), Some(e)) = (
-                r.start.as_ref().and_then(|x| self.map(x)),
-                r.end.as_ref().map(|x| self.map(x)).unwrap_or(Some((f64::INFINITY, f64::INFINITY, f64::INFINITY))),
-            ) else {
-                continue;
-            };
-            let (core_lo, core_hi) = (s.2, e.1);
-            let (out_lo, out_hi) = (s.1, e.2);
-            if core_lo.max(ev.0) < core_hi.min(ev.1) {
-                core.push(self.run_name(r));
-            } else if out_lo.max(ev.0) <= out_hi.min(ev.1) {
-                boundary.push(self.run_name(r));
-            }
-        }
-        let mut v = match core.len() {
-            0 => json!({"status": "none", "why": "no run of the region's object overlaps the change with certainty"}),
-            1 => json!({"status": "run", "run": core[0], "basis": "the only run of the region's object whose certain interval overlaps the change"}),
-            _ => json!({"status": "ambiguous", "candidates": core, "why": "several runs of the region's object overlap the change"}),
-        };
-        if !boundary.is_empty() {
-            v["boundary"] = json!(boundary);
-        }
-        v
-    }
-
-    /// A declared linear ease against the visible progress: the largest gap between the share of
-    /// the distance covered and the share of the time elapsed. Other eases have no definition
-    /// here, and the positions of the trace are not compared (engine coordinates are never mapped).
-    fn curve(&self, run: &trace::Run, r: &RegionState, f0: usize, f1: usize) -> Value {
-        let tr = self.trace.unwrap();
-        let ease = run.ease.map(|e| tr.names.get(e).to_string());
-        if ease.as_deref() != Some("linear") {
-            return json!({"status": "not_compared", "ease": ease, "why": "only a linear ease has a definition this version can compare"});
-        }
-        let mut dist = vec![0.0];
-        for q in f0..=f1 {
-            let Some(d) = r.pairs[q].d else { return json!({"status": "not_compared", "ease": ease, "why": "a pair is not measured"}) };
-            let d = match r.pairs[q].g {
-                Some(g) => [d[0] - g[0], d[1] - g[1]],
-                None => d,
-            };
-            dist.push(dist.last().unwrap() + d[0].hypot(d[1]));
-        }
-        let total = *dist.last().unwrap();
-        let span = self.pts[f1 + 1] - self.pts[f0];
-        if total <= 0.0 || span <= 0.0 {
-            return json!({"status": "not_compared", "ease": ease, "why": "no visible displacement"});
-        }
-        let worst = (0..dist.len()).map(|i| (dist[i] / total - (self.pts[f0 + i] - self.pts[f0]) / span).abs()).fold(0.0, f64::max);
-        json!({"status": if worst <= CURVE_TOLERANCE { "consistent" } else { "differs" }, "ease": ease, "max_progress_gap": r4(worst), "tolerance": CURVE_TOLERANCE,
-               "note": "the path length of the region's box centre against time; positions in the trace are not compared"})
-    }
-
-    fn pts_s_of(&self, k: usize) -> f64 {
-        self.pts[k.min(self.pts.len() - 1)]
-    }
-
-    /// The pairs `q` (frames q, q + 1) whose frames both lie in the media interval [lo, hi].
-    fn frames_in(&self, lo: f64, hi: f64) -> Option<(usize, usize)> {
-        let a = self.pts.iter().position(|&t| t >= lo - 1e-9)?;
-        let b = self.pts.iter().rposition(|&t| t <= hi + 1e-9)?;
-        (b > a).then_some((a, b))
-    }
-
-    /// Declared animation runs checked against the pixels: does the region the run's object names
-    /// move while the run is declared?
-    fn claims(&self, regs: &[RegionState], _ctx: &Ctx) -> Vec<Value> {
-        let Some(tr) = self.trace else { return vec![] };
-        let mut out = vec![];
-        for run in &tr.runs {
-            let Some(t) = run.target.map(|s| tr.names.get(s).to_string()) else { continue };
-            let owners: Vec<&RegionState> = regs.iter().filter(|r| r.target.as_deref() == Some(t.as_str())).collect();
-            let mut row = json!({"run": self.run_name(run), "target": t, "run_status": run.status(), "declared_s": run.dur_s, "region": null});
-            if owners.len() != 1 {
-                row["status"] = json!(if owners.is_empty() { "no_region" } else { "ambiguous_owner" });
-                out.push(row);
-                continue;
-            }
-            let r = owners[0];
-            row["region"] = json!(r.spec.id);
-            let unknown = |mut row: Value, why: &str| {
-                row["status"] = json!("unknown");
-                row["why"] = json!(why);
-                row
-            };
-            if self.fit.is_none() {
-                out.push(unknown(row, "engine time is not aligned to the media"));
-                continue;
-            }
-            let (Some(s), Some(e)) = (run.start.as_ref().and_then(|x| self.map(x)), run.end.as_ref().and_then(|x| self.map(x))) else {
-                out.push(unknown(row, "the run's start or end is missing, or lies beyond the anchors"));
-                continue;
-            };
-            row["media_s"] = json!({"start": [r6(s.1), r6(s.2)], "end": [r6(e.1), r6(e.2)]});
-            let Some((a, b)) = self.frames_in(s.1, e.2) else {
-                out.push(unknown(row, "the run spans fewer than two analysed frames"));
-                continue;
-            };
-            if (a..=b).any(|k| r.frames[k].st != St::Visible) {
-                out.push(unknown(row, "the region is not fully observed during part of the run"));
-                continue;
-            }
-            let mv: Vec<Option<bool>> = (a..b).map(|q| moving(&r.pairs[q])).collect();
-            if mv.iter().any(Option::is_none) {
-                out.push(unknown(row, "the region's motion is not measured on every pair of the run"));
-                continue;
-            }
-            let moved: Vec<usize> = (a..b).filter(|&q| mv[q - a] == Some(true)).collect();
-            match (moved.first(), moved.last()) {
-                (Some(&f0), Some(&f1)) => {
-                    let vs = self.pts[f1 + 1] - self.pts[f0];
-                    row["status"] = json!("visible");
-                    row["visible_s"] = json!(r6(vs));
-                    row["visible_frames"] = json!([self.first + f0, self.first + f1 + 1]);
-                    if let Some(d) = run.dur_s {
-                        let tol = 2.0 * self.period + (s.2 - s.1) + (e.2 - e.1);
-                        row["duration_check"] =
-                            json!({"difference_s": r6(vs - d), "tolerance_s": r6(tol), "status": if (vs - d).abs() <= tol { "consistent" } else { "differs" }});
-                    }
-                    row["curve_check"] = self.curve(run, r, f0, f1);
-                }
-                _ => {
-                    row["status"] = json!("not_visible");
-                    row["why"] = json!("the region is visible and still throughout the declared run");
-                }
-            }
-            out.push(row);
-        }
-        out
-    }
-
-    /// The response of each released control: the first frame showing it change after the
-    /// release, and the frame from which it stays still. Only presses and releases on the same
-    /// object bound the window: another control's touch does not reset it.
-    fn releases(&self, regs: &[RegionState], has_trace: bool, bare: bool) -> Vec<Value> {
-        let Some(tr) = self.trace.filter(|_| has_trace) else {
-            if bare {
-                return vec![];
-            }
-            return regs
-                .iter()
-                .filter(|r| r.target.is_some())
-                .map(|r| json!({"region": r.spec.id, "pointer": null, "target": r.target, "status": "no_trace", "why": "the session has no trace: no release is known"}))
-                .collect();
-        };
-        let name = |s: Option<trace::Sym>| s.map(|x| tr.names.get(x).to_string());
-        let mut out = vec![];
-        for (gi, gs) in tr.gestures.iter().enumerate() {
-            let Some(rel) = gs.release.as_ref() else { continue };
-            let target = name(gs.target).or_else(|| name(gs.consumer));
-            let pointer = match gs.pointer {
-                trace::Ident::Int(i) => json!(i as i64),
-                trace::Ident::Str(s) => json!(tr.names.get(s)),
-            };
-            let mut row = json!({"gesture": gi, "pointer": pointer, "target": target, "release_kind": gs.release_kind, "region": null});
-            let owners: Vec<&RegionState> = regs.iter().filter(|r| r.target.is_some() && r.target == target).collect();
-            if owners.len() != 1 {
-                row["status"] = json!(if owners.is_empty() { "no_region" } else { "ambiguous_owner" });
-                row["why"] =
-                    json!(if owners.is_empty() { "no region declares the gesture's target" } else { "more than one region declares the gesture's target" });
-                if owners.len() > 1 {
-                    row["candidates"] = json!(owners.iter().map(|r| r.spec.id.clone()).collect::<Vec<_>>());
-                }
-                out.push(row);
-                continue;
-            }
-            let r = owners[0];
-            row["region"] = json!(r.spec.id);
-            let Some((est, lo, hi)) = self.map(rel) else {
-                row["status"] = json!("unaligned");
-                row["why"] = json!(if self.fit.is_none() {
-                    "engine time is not aligned to the media (two consistent anchors are needed)"
-                } else {
-                    "the release lies beyond the anchors"
-                });
-                out.push(row);
-                continue;
-            };
-            row["release_media_s"] = json!([r6(est), r6(lo), r6(hi)]);
-            if let Some(c) = gs.consumed.as_ref().and_then(|c| self.map(c)) {
-                row["consumed_media_s"] = json!([r6(c.0), r6(c.1), r6(c.2)]);
-            }
-            let Some(j0) = self.pts.iter().position(|&t| t > hi) else {
-                row["status"] = json!("unknown");
-                row["why"] = json!("the release is after the analysed frames");
-                out.push(row);
-                continue;
-            };
-            if j0 == 0 {
-                row["status"] = json!("unknown");
-                row["why"] = json!("the release is before the analysed frames");
-                out.push(row);
-                continue;
-            }
-            // The window ends at the next press on the same object, or after RESPONSE_WINDOW_S.
-            let next_press = tr
-                .gestures
-                .iter()
-                .filter(|o| name(o.target).or_else(|| name(o.consumer)) == target)
-                .filter_map(|o| o.press.as_ref().and_then(|p| self.map(p)))
-                .map(|p| p.1)
-                .filter(|&t| t > hi)
-                .fold(f64::INFINITY, f64::min);
-            let limit = next_press.min(est + RESPONSE_WINDOW_S);
-            let wend = self.pts.iter().position(|&t| t >= limit).unwrap_or(self.pts.len());
-            row["window"] = json!({"frames": [self.first + j0 - 1, self.first + wend], "ended_by": if next_press.is_finite() && next_press <= est + RESPONSE_WINDOW_S && wend < self.pts.len() { "next_press_on_the_same_object" } else if wend < self.pts.len() { "response_window" } else { "end_of_analysis" }});
-            // Frames observed from the one before the response on.
-            let seen_end = (j0 - 1..wend).find(|&k| r.frames[k].st != St::Visible).unwrap_or(wend);
-            let mut first_return = None;
-            let mut unmeasured = false;
-            for q in j0 - 1..seen_end.saturating_sub(1) {
-                match moving(&r.pairs[q]) {
-                    Some(true) => {
-                        first_return = Some(q + 1);
-                        break;
-                    }
-                    Some(false) => {}
-                    None => {
-                        unmeasured = true;
-                        break;
-                    }
-                }
-            }
-            let settle = first_return.and_then(|f0| {
-                (f0..seen_end).find(|&m| {
-                    m + 1 < seen_end && self.pts[seen_end - 1] - self.pts[m] >= SETTLE_MIN_S && (m..seen_end - 1).all(|q| moving(&r.pairs[q]) == Some(false))
-                })
-            });
-            // The next consuming update after the release, when the trace has one.
-            let consumed_after = gs.consumed.as_ref().and_then(|c| self.map(c)).filter(|c| c.0 >= lo);
-            let latency = |k: usize| {
-                let mut v = json!({"frame": self.first + k, "pts_s": r6(self.pts[k]), "after_release_s": [r6(self.pts[k] - hi), r6(self.pts[k] - lo)]});
-                if let Some(c) = consumed_after {
-                    v["after_consume_s"] = json!([r6(self.pts[k] - c.2), r6(self.pts[k] - c.1)]);
-                }
-                v
-            };
-            match (first_return, settle) {
-                (Some(f0), Some(m)) => {
-                    row["status"] = json!("returned");
-                    row["first_return"] = latency(f0);
-                    row["settle"] = latency(m);
-                }
-                (Some(f0), None) => {
-                    row["status"] = json!(if seen_end < wend { "not_visible" } else { "not_settled" });
-                    row["first_return"] = latency(f0);
-                    row["settle"] = Value::Null;
-                }
-                (None, _) if seen_end <= j0 || (seen_end < wend && !unmeasured) => {
-                    row["status"] = json!("not_visible");
-                    row["why"] = json!("the region is not fully observed after the release");
-                }
-                (None, _) if unmeasured => {
-                    row["status"] = json!("unknown");
-                    row["why"] = json!("the region's motion is not measured after the release");
-                }
-                (None, _) => {
-                    let still_s = self.pts[seen_end - 1] - self.pts[j0 - 1];
-                    row["status"] = json!(if still_s >= SETTLE_MIN_S { "no_return" } else { "unknown" });
-                    row["why"] = json!(if still_s >= SETTLE_MIN_S {
-                        "the region stays visible and still after the release"
-                    } else {
-                        "too short a window after the release"
-                    });
-                }
-            }
-            out.push(row);
-        }
-        out
-    }
-}
-
-/// Whether a region moved over a pair (its own displacement after the picture's when that is
-/// measured, or its scale), or None when the pair is not measured.
-fn moving(p: &PairRec) -> Option<bool> {
-    let d = p.d?;
-    let d = match p.g {
-        Some(g) => [d[0] - g[0], d[1] - g[1]],
-        None => d,
-    };
-    let scale = p.scale.map(|s| (s.0 / p.gscale.unwrap_or(1.0)).ln().abs()).unwrap_or(0.0);
-    Some(d[0].hypot(d[1]) > STILL_PX || scale > STILL_LOG_SCALE)
-}
-
 fn conventions() -> Value {
     json!({
         "space": "media pixels: the decoded picture as displayed, as `retina inspect --crop` counts them; origin at the top-left corner, x right, y down; never engine or manifest coordinates",
         "positions": "pos is the absolute presentation index (`retina inspect --frame`), pts its stored timestamp in the media's time base and pts_s in seconds; an event's frames are [first, end): first is the first frame that shows it, and its pts and pts_s are those of its first and last frames",
         "velocity": "displacement of the box centre over the pair's own interval between stored timestamps, media pixels per second; acceleration is the change of velocity over the mean of the two intervals; both only inside one track piece",
-        "observations": "visible: the region's appearance is found in its box (appearance_match at least 0.75): its centre and box are a pixel observation; partly_visible: 0.25 to 0.75, the box is an estimate; hidden, outside, ambiguous_identity, unknown, ended: no observation, the box is where it was held",
+        "observations": "visible: the region's appearance is found in its box (appearance_match at least 0.75): its centre and box are a pixel observation; partly_visible: 0.25 to 0.75, the box is an estimate; hidden, outside, ambiguous_identity, in_transition (inside a blend: each picture mixes two), unknown, ended: no observation, the box is where it was held",
         "scale_in_piece": "the product of the measured scales since the piece started, only while every pair has one; null otherwise (a missing scale is never 1)",
-        "identity": "a piece starts where the region was given or where it was taken up again: its appearance at its last place, or found once, and only once, nearby; never across a cut",
+        "identity": "a piece starts where the region was given or where it was taken up again: its appearance at its last place, or found once, and only once, nearby, with no look-alike anywhere in the picture at the loss or at the return; never across a cut",
     })
 }
 
 fn thresholds() -> Value {
     let mut t = json!({
         "cut_thumbnail_correlation": CUT_NCC, "blend_rms_luma": BLEND_RMS, "blend_cosine": BLEND_COS, "blend_residual": BLEND_RESIDUAL,
-        "blend_spread": BLEND_SPREAD, "fade_endpoint_correlation": FADE_NCC, "dissolve_share": DISSOLVE_SHARE, "flash_global_luma": FLASH_GLOBAL_LUMA,
+        "blend_spread": BLEND_SPREAD, "fade_endpoint_correlation": FADE_NCC, "dissolve_share": DISSOLVE_SHARE,
+        "flash_global_luma": FLASH_GLOBAL_LUMA,
         "flash_region_luma": FLASH_REGION_LUMA, "flash_return_share": FLASH_RETURN, "flash_spread": FLASH_SPREAD, "flash_max_frames": FLASH_MAX_FRAMES,
         "jump_min_px": JUMP_MIN_PX, "jump_rel_size": JUMP_REL_SIZE, "jump_rel_speed": JUMP_REL_SPEED, "jump_one_side": JUMP_ONE_SIDE,
         "scale_jump_min_log": SCALE_JUMP_MIN, "ring_changed_share": RING_CHANGED, "ring_pixel_luma": RING_PIXEL, "border_drop": BORDER_DROP,
         "gap_max_frames": GAP_MAX_FRAMES, "redetect_correlation": REDETECT_NCC, "redetect_margin": REDETECT_MARGIN, "redetect_radius_sides": REDETECT_RADIUS,
         "redetect_scales": REDETECT_SCALES, "lag_max_frames": LAG_MAX, "lag_min_pairs": LAG_MIN_PAIRS, "lag_correlation": LAG_CORR, "lag_mismatch": LAG_MISMATCH, "lag_explained": LAG_EXPLAINED,
         "size_keep": SIZE_KEEP, "search_scale_jump_log": SEARCH_SCALE_JUMP,
-        "still_px": STILL_PX, "still_log_scale": STILL_LOG_SCALE, "curve_tolerance": CURVE_TOLERANCE, "settle_min_s": SETTLE_MIN_S, "response_window_s": RESPONSE_WINDOW_S,
+        "still_px": checks::STILL_PX, "still_log_scale": checks::STILL_LOG_SCALE, "settle_min_s": checks::SETTLE_MIN_S, "response_window_s": checks::RESPONSE_WINDOW_S,
         "appearance_visible": estimate::MEASURE_VISIBLE, "appearance_min": estimate::VIS_MIN, "reacquire_appearance": estimate::REACQUIRE,
     });
+    t["release"] = json!({"displaced_px": checks::DISPLACED_PX, "displaced_log_scale": checks::DISPLACED_LOG_SCALE, "away_px": checks::AWAY_PX, "away_log_scale": checks::AWAY_LOG_SCALE});
+    t["declared_positions"] = json!({"min_samples": checks::POSITION_MIN_SAMPLES, "tolerance_px": checks::POSITION_TOL_PX, "path_min_px": checks::PATH_MIN_PX,
+        "path_angle_deg": checks::PATH_ANGLE_DEG, "path_length_ratio": checks::PATH_RATIO, "samples_per_check": checks::POSITION_SAMPLES});
+    t["slow_blend"] = json!({"frames_apart": SLOW_LAG, "kept_thumbnails": RUN_STORE, "edge_weight": BLEND_EDGE, "step_max": BLEND_STEP_MAX});
+    t["surroundings_shown"] =
+        json!({"sd_ratio": REVEAL_SD_RATIO, "sd_floor_luma": REVEAL_SD_FLOOR, "mean_sds": REVEAL_MEAN_SD, "mean_floor_luma": REVEAL_MEAN_FLOOR});
+    t["rival_scan"] = json!({"positions": SCAN_POSITIONS, "correlation": SCAN_NCC, "max_peaks": SCAN_PEAKS, "max_scans": MAX_SCANS});
+    t["curve_floor"] = json!(checks::CURVE_FLOOR);
+    t["list_sample"] = json!(checks::SAMPLE_LIST);
     t["redetect_template_side"] = json!(TEMPLATE_SIDE);
     t["redetect_positions"] = json!(SEARCH_POSITIONS);
     t
