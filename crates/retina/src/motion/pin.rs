@@ -2,12 +2,16 @@
 //! the manifest, the trace and the media through the descriptors opened at the start, so that a
 //! file renamed over a source while the run reads it cannot mix two sources in one result.
 //!
-//! On Linux and Android a descriptor is reopened as `/proc/self/fd/N`, and on macOS as
-//! `/dev/fd/N`: both name the open file itself, whatever happens to its path. A change made to
-//! the same file in place moves its change time (`ctime`), which nobody can set back, and the run
-//! compares it with the time it saw at the start. Elsewhere (Windows) the run reads the paths
-//! again and can only check, at the end, that each path still names a file with the same length
-//! and modification time: a weaker guarantee, documented as such.
+//! The manifest and the trace are read from the held files themselves, from their start, by
+//! positional reads: no reader depends on the open file's offset, which handles duplicated from
+//! one share. The media is opened by its readers through the descriptor's own name,
+//! `/proc/self/fd/N` on Linux and Android, `/dev/fd/N` on macOS: both name the open file itself,
+//! whatever happens to its path. On macOS such an open shares the held file's offset, and every
+//! media reader uses positional reads only, so that offset is never used. A change made to the
+//! same file in place moves its change time (`ctime`), which nobody can set back, and the run
+//! compares it with the time it saw at the start. Elsewhere (Windows) the media is read through
+//! its path again, and the run can only check, at the end, that each path still names a file
+//! with the same length and modification time: a weaker guarantee, documented as such.
 
 use super::index::{FileFp, Source, Sources};
 use anyhow::{anyhow, bail, Context, Result};
@@ -51,7 +55,7 @@ impl FileId {
 pub struct Pin {
     /// The path the session names (resolved).
     pub path: PathBuf,
-    pub file: File,
+    pub file: std::sync::Arc<File>,
     pub id: FileId,
     /// The path every stage reads through: the descriptor's own name where the system has one,
     /// else `path`.
@@ -92,7 +96,7 @@ impl Pin {
             bail!("{} is not a regular file", path.display());
         }
         let read_path = fd_path(&file).unwrap_or_else(|| path.to_path_buf());
-        Ok(Pin { path: path.to_path_buf(), id: FileId::of(&m), file, read_path })
+        Ok(Pin { path: path.to_path_buf(), id: FileId::of(&m), file: std::sync::Arc::new(file), read_path })
     }
 
     /// SHA-256 and length of the held file, read from its start through the descriptor.
@@ -181,12 +185,13 @@ impl Pins {
         })
     }
 
-    /// The read paths for `motion validate`'s reader.
+    /// What `motion validate`'s reader reads from: the held manifest and trace, and the media
+    /// through its read path.
     pub fn reads(&self) -> super::validate::Pinned {
         super::validate::Pinned {
-            manifest: self.manifest.as_ref().map(|p| p.read_path.clone()),
+            manifest: self.manifest.as_ref().map(|p| p.file.clone()),
             media: Some(self.media.read_path.clone()),
-            trace: self.trace.as_ref().map(|p| p.read_path.clone()),
+            trace: self.trace.as_ref().map(|p| p.file.clone()),
         }
     }
 

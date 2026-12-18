@@ -31,18 +31,20 @@ pub struct Opts {
     pub media: Option<PathBuf>,
     /// List every frame's timestamps.
     pub timeline: bool,
-    /// Read the manifest, the media and the trace through these paths instead (RM-05: the
-    /// descriptors a run holds open, see `motion::pin`). Paths are still resolved, checked and
-    /// reported from the session as written; only the bytes come from here.
+    /// Read the manifest, the media and the trace from these instead (RM-05: the files a run
+    /// holds open, see `motion::pin`). Paths are still resolved, checked and reported from the
+    /// session as written; only the bytes come from here.
     pub pinned: Option<Pinned>,
 }
 
-/// Where to read a session's files from, when not from their paths.
+/// Where to read a session's files from, when not from their paths: the manifest and the trace
+/// as held files, each read from its start by positional reads (never through a shared offset),
+/// the media through a path to the held file (its readers use positional reads only).
 #[derive(Clone, Debug, Default)]
 pub struct Pinned {
-    pub manifest: Option<PathBuf>,
+    pub manifest: Option<std::sync::Arc<std::fs::File>>,
     pub media: Option<PathBuf>,
-    pub trace: Option<PathBuf>,
+    pub trace: Option<std::sync::Arc<std::fs::File>>,
 }
 
 /// The name of the manifest in a session directory.
@@ -115,9 +117,18 @@ pub fn load_full(o: &Opts, keep_telemetry: bool, keep_boxes: bool) -> Result<Loa
             let base = p.parent().filter(|b| !b.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or(MANIFEST).to_string();
             let at = At::file(&name);
-            let read_p = o.pinned.as_ref().and_then(|x| x.manifest.clone()).unwrap_or_else(|| p.clone());
-            let len = std::fs::metadata(&read_p).with_context(|| format!("cannot read {}", p.display()))?.len();
-            let m = match crate::media::read_limited(&read_p, session::MAX_MANIFEST_BYTES) {
+            let held = o.pinned.as_ref().and_then(|x| x.manifest.clone());
+            let len = match &held {
+                Some(f) => f.metadata(),
+                None => std::fs::metadata(p),
+            }
+            .with_context(|| format!("cannot read {}", p.display()))?
+            .len();
+            let read = match held {
+                Some(f) => crate::media::read_limited_from(crate::media::ReadAt::new(f), session::MAX_MANIFEST_BYTES),
+                None => crate::media::read_limited(p, session::MAX_MANIFEST_BYTES),
+            };
+            let m = match read {
                 _ if len > session::MAX_MANIFEST_BYTES => {
                     issues.error("manifest_too_large", format!("the manifest is larger than {} KiB", session::MAX_MANIFEST_BYTES >> 10), &at);
                     Manifest::bare()
@@ -251,11 +262,16 @@ pub fn load_full(o: &Opts, keep_telemetry: bool, keep_boxes: bool) -> Result<Loa
         let at = At::file(&manifest_file).field("events");
         match paths::resolve_file(base, raw) {
             Err(e) => issues.error(e.code, e.message, &at),
-            Ok(p) => match noted(&mut trace_path, p.clone(), std::fs::File::open(o.pinned.as_ref().and_then(|x| x.trace.clone()).unwrap_or_else(|| p.clone())))
-            {
-                Err(e) => issues.error("path_unreadable", format!("`{raw}` cannot be opened: {e}"), &at),
-                Ok(f) => tr = Some(trace::read_full(std::io::BufReader::new(f), &m, raw, &mut issues, keep_telemetry, keep_boxes)),
-            },
+            Ok(p) => {
+                let opened: std::io::Result<Box<dyn std::io::Read>> = match o.pinned.as_ref().and_then(|x| x.trace.clone()) {
+                    Some(f) => Ok(Box::new(crate::media::ReadAt::new(f))),
+                    None => std::fs::File::open(&p).map(|f| Box::new(f) as Box<dyn std::io::Read>),
+                };
+                match noted(&mut trace_path, p.clone(), opened) {
+                    Err(e) => issues.error("path_unreadable", format!("`{raw}` cannot be opened: {e}"), &at),
+                    Ok(f) => tr = Some(trace::read_full(std::io::BufReader::new(f), &m, raw, &mut issues, keep_telemetry, keep_boxes)),
+                }
+            }
         }
     }
     let trace_report = tr.as_ref().map(|t| trace::report(t, &m));

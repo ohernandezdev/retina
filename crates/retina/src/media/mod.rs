@@ -54,13 +54,41 @@ pub fn address_space_left() -> Option<u64> {
 /// The whole of a file that is read into memory (subtitles, scripts, lists, images), up to `max`
 /// bytes: an endless or huge one is refused before it fills the memory.
 pub fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    read_limited_from(File::open(path)?, max)
+}
+
+/// [`read_limited`] from a reader.
+pub fn read_limited_from(r: impl io::Read, max: u64) -> io::Result<Vec<u8>> {
     use io::Read;
     let mut v = vec![];
-    File::open(path)?.take(max + 1).read_to_end(&mut v)?;
+    r.take(max + 1).read_to_end(&mut v)?;
     if v.len() as u64 > max {
         return Err(io::Error::other(format!("larger than the {} MiB read of such a file", max >> 20)));
     }
     Ok(v)
+}
+
+/// A file read from its start by positional reads only: it neither uses nor moves the open
+/// file's own offset, which every handle duplicated from it shares (`dup`, `try_clone`, and on
+/// macOS an open of `/dev/fd/N`). Each reader keeps its own position.
+#[derive(Debug)]
+pub struct ReadAt {
+    file: std::sync::Arc<File>,
+    pos: u64,
+}
+
+impl ReadAt {
+    pub fn new(file: std::sync::Arc<File>) -> ReadAt {
+        ReadAt { file, pos: 0 }
+    }
+}
+
+impl io::Read for ReadAt {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = read_at(&self.file, buf, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
 }
 
 /// [`read_limited`] as UTF-8 text.
