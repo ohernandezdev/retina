@@ -18,6 +18,7 @@ pub mod fixtures;
 pub mod index;
 pub mod overhead;
 pub mod paths;
+pub mod pin;
 pub mod query;
 pub mod regions;
 pub mod rm02;

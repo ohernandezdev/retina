@@ -476,11 +476,17 @@ is written to a temporary file beside it and renamed over the old one under an e
 (INDEX.lock, kept): readers see the old index or the new one, never a part, and a second writer
 fails instead of interleaving. It records the SHA-256 of the media, the manifest and the trace,
 the analysis settings (--method, --max-side, --target) and the format and algorithm versions;
-any change makes it stale. A fresh index is reused unless --force is given. An --index that is
-a symbolic link, a directory or one of the inputs is refused. An invalid session is not indexed.
+any change makes it stale. A fresh index is reused unless --force is given. An existing file is
+replaced only when it starts like a Retina index; anything else (and an --index that is a symbolic
+link, a directory, an input, or inside an evidence directory) is refused with exit status 2 before
+any lock or file is created. An existing index is replaced by an atomic swap that is undone if the
+file swapped out is not the one checked; without such a swap, it is never replaced. Every stage
+reads the sources through descriptors held open (Linux, macOS), and a source changed or replaced
+while it was read fails the run. An invalid session is not indexed.
 
-Exit status: 0 indexed (or reused), 3 invalid session, 1 unreadable input or a failed write,
-2 bad arguments. docs/motion-session.md (RM-05).
+Exit status: 0 indexed (or reused), 3 invalid session, 1 unreadable input, a source changed while
+read, a held lock or a failed write, 2 bad arguments or a path that may not be replaced.
+docs/motion-session.md (RM-05).
 
 Examples:
   retina gen --scenario motion-rm05 --seed 1 --out rm05
@@ -522,12 +528,15 @@ and the bytes left of --max-bytes (default 2000000), measured on the encoded PNG
 Everything not written is listed (`omitted`, with the reason), and `next_window` names the window
 to inspect next. Coverage per moment counts the frames shown against the frames in the window,
 and the transitions and alerts shown against those in it, and says whether the alert lists are
-complete there. evidence.json is metadata, not counted in --max-bytes. Model tokens are never
-estimated: `tokens.measured` is false.
+complete there. Candidates are counted exactly (candidates_total), the first 280 ranked and
+listed. Each PNG is encoded only until it passes --max-bytes. evidence.json is metadata, not
+counted in --max-bytes. Model tokens are never estimated: `tokens.measured` is false.
 
 The index must be fresh: a missing, stale (another media, manifest, trace, setting or version),
 partial, corrupt or incompatible index is refused with exit status 4 and the reasons, unless
---reindex rebuilds it first (the build cost is reported). --method, --max-side and --target are
+--reindex rebuilds it first (the build cost is reported; only a file that starts like a Retina
+index is replaced). The media is read through the descriptor that was hashed, and its picture
+size, frame count and timestamps must equal the index's (exit status 1 otherwise). --method, --max-side and --target are
 analysis settings: given here, they must equal the index's. A request file (--request) holds the
 same choices as JSON: session (a path relative to the request file, kept inside its directory),
 action, occurrence, animation, instance, object, region, window_s, frames,
@@ -1512,8 +1521,16 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Motion { cmd: MotionCmd::Index { input, media, index, target, method, max_side, force, json } } => {
-            let (r, code) =
-                retina::motion::index::index_cmd(&retina::motion::index::BuildOpts { input, media, index, targets: target, method, max_side, force })?;
+            let (r, code) = retina::motion::index::index_cmd(&retina::motion::index::BuildOpts {
+                input,
+                media,
+                index,
+                targets: target,
+                method,
+                max_side,
+                force,
+                protect: Default::default(),
+            })?;
             if json {
                 println!("{r}")
             } else {

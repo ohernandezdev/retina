@@ -1549,7 +1549,7 @@ fn publish(stage: &Path, to: &Path, mode_from: &str, rename: fn(&Path, &Path) ->
 /// (the file system checks that as part of the move); `Unsupported` where the system or the file
 /// system has no such move.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     let (a, b) = (c_path(from)?, c_path(to)?);
     // SAFETY: two valid C strings and the current-directory descriptor.
     let r = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_NOREPLACE) };
@@ -1564,7 +1564,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     let (a, b) = (c_path(from)?, c_path(to)?);
     // SAFETY: two valid C strings.
     let r = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
@@ -1582,7 +1582,7 @@ fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 /// at `to` (a directory is never replaced in any case), and without MOVEFILE_COPY_ALLOWED it never
 /// copies: it renames within the volume, or fails.
 #[cfg(windows)]
-fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -1609,7 +1609,45 @@ fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows)))]
-fn rename_exclusive(_from: &Path, _to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(_from: &Path, _to: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Swaps the entries `a` and `b` in one step, atomically: `renameat2` with `RENAME_EXCHANGE` on
+/// Linux, `renamex_np` with `RENAME_SWAP` on macOS. `Unsupported` elsewhere, or where the file
+/// system has no such swap. Nothing is replaced: both entries still exist afterwards.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn rename_exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    let (x, y) = (c_path(a)?, c_path(b)?);
+    // SAFETY: two valid C strings and the current-directory descriptor.
+    let r = unsafe { libc::renameat2(libc::AT_FDCWD, x.as_ptr(), libc::AT_FDCWD, y.as_ptr(), libc::RENAME_EXCHANGE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) => Err(std::io::ErrorKind::Unsupported.into()),
+        _ => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn rename_exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    let (x, y) = (c_path(a)?, c_path(b)?);
+    // SAFETY: two valid C strings.
+    let r = unsafe { libc::renamex_np(x.as_ptr(), y.as_ptr(), libc::RENAME_SWAP) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOTSUP) => Err(std::io::ErrorKind::Unsupported.into()),
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+pub(crate) fn rename_exchange(_a: &Path, _b: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

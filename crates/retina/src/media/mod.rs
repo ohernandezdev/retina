@@ -149,6 +149,21 @@ impl TempFile {
         self.file.as_mut().expect("open until persisted")
     }
 
+    /// Close the file and move it to `dest` with `rename` (an exclusive move, for example); on
+    /// failure the temporary file is removed.
+    pub fn persist_with(mut self, dest: &Path, rename: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+        self.file.take();
+        rename(&self.path, dest)?;
+        self.kept = true;
+        Ok(())
+    }
+
+    /// Never remove what is at the temporary path (it may no longer be this file).
+    pub fn keep(mut self) {
+        self.file.take();
+        self.kept = true;
+    }
+
     /// Close the file and rename it over `dest`.
     pub fn persist(mut self, dest: &Path) -> io::Result<()> {
         self.file.take();

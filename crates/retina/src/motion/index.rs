@@ -42,7 +42,7 @@ use std::time::Instant;
 /// The file format this build writes and reads.
 pub const FORMAT: &str = "retina-motion-index/1";
 /// The analysis this build runs: its activity measure, and the versions of the stages it reads.
-pub const ALGORITHM: &str = "rm05-activity-1;track-1;cadence-1;align-1";
+pub const ALGORITHM: &str = "rm05-activity-2;track-1;cadence-1;align-1";
 /// Largest index read, bytes.
 pub const MAX_INDEX_BYTES: u64 = 256 << 20;
 /// Longest header line, bytes.
@@ -426,7 +426,7 @@ pub fn fingerprint(p: &Path) -> Result<FileFp> {
     Ok(FileFp { bytes: n, sha256: hex(&h.finalize()) })
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -442,29 +442,114 @@ pub fn source_of(s: &Sources) -> Result<Source> {
     })
 }
 
-/// Refuses an index path that is a symbolic link, a directory, or one of the inputs (or its lock
-/// file would be).
-pub fn check_index_path(p: &Path, s: &Sources) -> Result<()> {
+/// The first bytes of every index this build (and any `retina-motion-index/` format) writes.
+pub const INDEX_PREFIX: &[u8] = b"{\"format\":\"retina-motion-index/";
+
+/// Paths an index (and its lock) must never be, besides the session's own files: a query's
+/// request file and output directory.
+#[derive(Default, Clone, Debug)]
+pub struct Protect {
+    pub request: Option<PathBuf>,
+    pub out: Option<PathBuf>,
+}
+
+fn refuse(p: &Path, why: impl std::fmt::Display) -> anyhow::Error {
+    UsageError(format!("--index {}: {why}", file_label(p))).into()
+}
+
+/// A path's last component, for messages and reports: never the directories a user's files are in.
+pub fn file_label(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// Refuses an index path that is a symbolic link, a directory, one of the inputs, the request,
+/// inside the output, or inside a published evidence directory (or whose lock file would be one
+/// of those). Reads nothing and creates nothing.
+pub fn check_index_path(p: &Path, s: &Sources, g: &Protect) -> Result<()> {
     let name = p.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty() && *n != "." && *n != "..");
     if name.is_none() {
-        return Err(UsageError(format!("--index {}: give a file name", p.display())).into());
+        return Err(refuse(p, "give a file name"));
     }
     if let Ok(m) = std::fs::symlink_metadata(p) {
         if m.file_type().is_symlink() {
-            return Err(UsageError(format!("--index {} is a symbolic link: give the index's own path", p.display())).into());
+            return Err(refuse(p, "is a symbolic link: give the index's own path"));
         }
         if !m.is_file() {
-            return Err(UsageError(format!("--index {} is not a regular file", p.display())).into());
+            return Err(refuse(p, "is not a regular file"));
         }
     }
     let lock = lock_path(p);
-    for (what, q) in [("the manifest", s.manifest.as_deref()), ("the media", Some(s.media.as_path())), ("the trace", s.trace.as_deref())] {
+    let inputs = [
+        ("the manifest", s.manifest.as_deref()),
+        ("the media", Some(s.media.as_path())),
+        ("the trace", s.trace.as_deref()),
+        ("the request", g.request.as_deref()),
+    ];
+    for (what, q) in inputs {
         let Some(q) = q else { continue };
         if same_file(p, q) || same_file(&lock, q) {
-            return Err(UsageError(format!("--index {} would replace {what}: give another path", p.display())).into());
+            return Err(refuse(p, format!("would replace {what}: give another path")));
         }
     }
+    if let Some(out) = &g.out {
+        let (a, o) = (std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()), std::path::absolute(out).unwrap_or_else(|_| out.clone()));
+        if a.starts_with(&o) || same_file(p, out) {
+            return Err(refuse(p, "is inside --out: give another path"));
+        }
+    }
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if parent.join("evidence.json").is_file() && parent.join("images").is_dir() {
+        return Err(refuse(p, "is inside a published evidence directory: give another path"));
+    }
     Ok(())
+}
+
+/// What an index path held when a writer checked it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dest {
+    Absent,
+    /// A Retina index (by its first bytes), with the identity it had.
+    Index(super::pin::FileId),
+}
+
+/// The checks of [`check_index_path`], then what a writer may do: an absent path may be created,
+/// an existing file only replaced when it starts like a Retina index; anything else is refused
+/// (a usage error, exit status 2), and so is a lock path that is a link, not a regular file, or
+/// holds data. Reads at most the first bytes of the index; creates nothing.
+pub fn preflight(p: &Path, s: &Sources, g: &Protect) -> Result<Dest> {
+    check_index_path(p, s, g)?;
+    let lp = lock_path(p);
+    if let Ok(m) = std::fs::symlink_metadata(&lp) {
+        if m.file_type().is_symlink() || !m.is_file() {
+            return Err(refuse(p, format!("its lock {} is not a regular file", file_label(&lp))));
+        }
+        if m.len() > 0 {
+            return Err(refuse(p, format!("{} holds data: it is not a lock this command made", file_label(&lp))));
+        }
+    }
+    let m = match std::fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Dest::Absent),
+        Err(e) => return Err(anyhow!("{}: {e}", file_label(p))),
+        Ok(m) => m,
+    };
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = o.open(p).with_context(|| format!("cannot read {}", file_label(p)))?;
+    let mut head = [0u8; 64];
+    let n = crate::media::read_at(&f, &mut head, 0).unwrap_or(0);
+    if n < INDEX_PREFIX.len() || &head[..INDEX_PREFIX.len()] != INDEX_PREFIX {
+        return Err(refuse(p, "exists and is not a Retina motion index: it is never replaced (remove it, or give another --index)"));
+    }
+    let now = f.metadata()?;
+    if super::pin::FileId::of(&now) != super::pin::FileId::of(&m) {
+        return Err(anyhow!("{} changed while it was checked: run it again", file_label(p)));
+    }
+    Ok(Dest::Index(super::pin::FileId::of(&m)))
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -498,13 +583,100 @@ fn lock(p: &Path) -> Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let f = o.open(&lp).with_context(|| format!("cannot open the lock {}", lp.display()))?;
+    let f = o.open(&lp).with_context(|| format!("cannot open the lock {}", file_label(&lp)))?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.len() > 0 {
+        bail!("{} is not an empty regular file: not a lock this command made", file_label(&lp));
+    }
     match f.try_lock() {
         Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => bail!("another `motion index` is writing {} (its lock is held): try again when it has finished", p.display()),
-        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("cannot lock {}: {e}", lp.display())),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("another `motion index` is writing {} (its lock is held): try again when it has finished", file_label(p))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("cannot lock {}: {e}", file_label(&lp))),
+    }
+}
+
+/// Stages of a run, for an observer (tests): after the sources are held open, after they are
+/// hashed, after the analysis (index) or the decoding (query), and just before publishing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Held,
+    Hashed,
+    Analysed,
+    Decoded,
+    BeforePublish,
+}
+
+/// A callback told each [`Stage`] as the run reaches it; `None` in the command line.
+pub type Observer<'a> = Option<&'a dyn Fn(Stage)>;
+
+pub(crate) fn tell(obs: Observer, s: Stage) {
+    if let Some(f) = obs {
+        f(s)
+    }
+}
+
+/// Publishes `bytes` at `path` as the writer found it (`dest`), holding the lock:
+///
+/// - absent: a new temporary file beside it, flushed to disk, moved there by a rename that fails
+///   if anything appeared meanwhile (the temporary file is then removed);
+/// - a Retina index: the same, but the move swaps the two entries in one step, and the entry
+///   swapped out must be the very file that was checked (device, inode, length, times); if it
+///   is not, the swap is undone, nothing is lost and the run fails. Only that checked index is
+///   then removed. Where the system has no such swap, nothing is replaced and the run fails.
+pub fn publish_index(path: &Path, bytes: &[u8], dest: Dest) -> Result<()> {
+    use std::io::Write;
+    let mut t = crate::media::TempFile::new(path).with_context(|| format!("cannot write beside {}", file_label(path)))?;
+    t.file().write_all(bytes)?;
+    t.file().sync_all()?;
+    match dest {
+        Dest::Absent => t.persist_with(path, super::rm03::rename_exclusive).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => anyhow!("{} appeared during the run: nothing was replaced; run it again", file_label(path)),
+            std::io::ErrorKind::Unsupported => {
+                anyhow!("this file system cannot create {} without the risk of replacing what is there: nothing was written", file_label(path))
+            }
+            _ => anyhow!("cannot publish {}: {e}", file_label(path)),
+        }),
+        Dest::Index(id) => {
+            let same = |q: &Path| std::fs::symlink_metadata(q).is_ok_and(|m| m.is_file() && super::pin::FileId::of(&m) == id);
+            if !same(path) {
+                bail!("{} changed since it was checked: nothing was replaced; run it again", file_label(path));
+            }
+            match super::rm03::rename_exchange(t.path(), path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                    bail!(
+                        "this system or file system cannot swap {} in one step, so the old index is never replaced: remove it and run again",
+                        file_label(path)
+                    )
+                }
+                Err(e) => bail!("cannot publish {}: {e}", file_label(path)),
+            }
+            // A rename moves the change time of the file it moves: after the swap, the device,
+            // inode, length and modification time say whether it is the checked index.
+            let moved = |q: &Path| {
+                std::fs::symlink_metadata(q).is_ok_and(|m| {
+                    let x = super::pin::FileId::of(&m);
+                    m.is_file() && (x.dev, x.ino, x.len, x.mtime_ns) == (id.dev, id.ino, id.len, id.mtime_ns)
+                })
+            };
+            if !moved(t.path()) {
+                // Something else was swapped out: put it back where it was. If that fails, the
+                // other file stays at the temporary name and is never removed.
+                let back = super::rm03::rename_exchange(t.path(), path);
+                if back.is_err() {
+                    t.keep();
+                    bail!("{} changed during the swap and could not be put back: it is beside it under a .part name; nothing was removed", file_label(path));
+                }
+                bail!("{} changed during the swap: it was put back; nothing was replaced", file_label(path));
+            }
+            // The checked index is now at the temporary name: dropping `t` removes it.
+            drop(t);
+            Ok(())
+        }
     }
 }
 
@@ -628,6 +800,21 @@ pub fn check(ix: &Index) -> Result<(), String> {
     if !name_ok(&ix.media.container) || !name_ok(&ix.media.codec) || !name_ok(&ix.source.media_name) || !name_ok(&ix.retina) || !name_ok(&ix.algorithm) {
         return e("a name is too long or holds control characters");
     }
+    let st = &ix.settings;
+    if !name_ok(&ix.mode)
+        || !name_ok(&ix.source.kind)
+        || !name_ok(&ix.source.media_origin)
+        || !name_ok(&st.method)
+        || st.targets.len() > regions::MAX_TARGETS
+        || !st.targets.iter().all(|t| name_ok(t))
+        || st.max_side > regions::MAX_SIDE_RANGE.1
+        || st.activity_side > 4096
+    {
+        return e("a setting is too long or out of range");
+    }
+    if ix.media.last_dur < 0 || ix.media.pts.iter().any(|&p| p.unsigned_abs() > 1 << 62) {
+        return e("a timestamp or duration is out of range");
+    }
     for f in [Some(&ix.source.media), ix.source.manifest.as_ref(), ix.source.trace.as_ref()].into_iter().flatten() {
         if f.sha256.len() != 64 || !f.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
             return e("a fingerprint is not a SHA-256");
@@ -688,7 +875,13 @@ pub fn check(ix: &Index) -> Result<(), String> {
         if !regions::valid_name(&r.id) || region_ids[..i].contains(&r.id.as_str()) {
             return e("a region id is invalid or repeated");
         }
-        if !finite_box(&r.bbox) || r.obs.len() > MAX_LIST || r.obs_until > n || r.target.as_deref().is_some_and(|t| !name_ok(t)) {
+        if !finite_box(&r.bbox)
+            || r.obs.len() > MAX_LIST
+            || r.obs_until > n
+            || r.target.as_deref().is_some_and(|t| !name_ok(t))
+            || !name_ok(&r.source)
+            || r.why_not_tracked.as_deref().is_some_and(|w| w.len() > 1024)
+        {
             return e("a region is out of range");
         }
         let mut prev: Option<usize> = None;
@@ -708,8 +901,17 @@ pub fn check(ix: &Index) -> Result<(), String> {
                 && p.media_s.is_none_or(|m| m.iter().all(|v| v.is_finite()) && m[1] <= m[0] + 1e-9 && m[0] <= m[2] + 1e-9)
                 && p.why.as_deref().is_none_or(|s| s.len() <= 1024)
         };
+        if !name_ok(&t.alignment) || t.alignment_why.as_deref().is_some_and(|w| w.len() > 1024) {
+            return e("the alignment is too long");
+        }
         for a in &t.actions {
-            if a.occurrence == 0 || !place_ok(&a.at) || a.release.as_ref().is_some_and(|p| !place_ok(p)) || a.name.as_deref().is_some_and(|s| !name_ok(s)) {
+            if a.occurrence == 0
+                || !place_ok(&a.at)
+                || a.release.as_ref().is_some_and(|p| !place_ok(p))
+                || a.name.as_deref().is_some_and(|s| !name_ok(s))
+                || !name_ok(&a.kind)
+                || a.release_kind.as_deref().is_some_and(|s| !name_ok(s))
+            {
                 return e("an action is out of range");
             }
         }
@@ -720,6 +922,7 @@ pub fn check(ix: &Index) -> Result<(), String> {
             if r.start.as_ref().is_some_and(|p| !place_ok(p))
                 || r.end.as_ref().is_some_and(|p| !place_ok(p))
                 || r.target.as_deref().is_some_and(|s| !name_ok(s))
+                || !name_ok(&r.status)
             {
                 return e("a run is out of range");
             }
@@ -818,6 +1021,8 @@ pub struct BuildOpts {
     pub max_side: Option<usize>,
     /// Rebuild even when the index is fresh.
     pub force: bool,
+    /// Paths the index must not be (a query's request and output).
+    pub protect: Protect,
 }
 
 /// CPU seconds (user + system) and peak resident memory (KiB) of this process so far.
@@ -844,51 +1049,72 @@ fn r6(x: f64) -> f64 {
 
 /// `retina motion index`: (report, exit status).
 pub fn index_cmd(o: &BuildOpts) -> Result<(Value, i32)> {
+    index_cmd_with(o, None, None)
+}
+
+/// [`index_cmd`] reading the sources through `held` when given (a query's own, so that the
+/// index and the pixels come from the same files), and telling `obs` each stage.
+pub fn index_cmd_with(o: &BuildOpts, held: Option<&super::pin::Pins>, obs: Observer) -> Result<(Value, i32)> {
     let want = settings(o.method.as_deref(), o.max_side, &o.targets)?;
     let t0 = Instant::now();
     let src = resolve(&o.input, o.media.as_deref())?;
     let path = o.index.clone().unwrap_or_else(|| src.default_index.clone());
-    check_index_path(&path, &src)?;
+    // Refused before anything is created: no lock beside a file that is not an index.
+    preflight(&path, &src, &o.protect)?;
     let _lock = lock(&path)?;
+    // Checked again under the lock: what is there now is what may be replaced.
+    let dest = preflight(&path, &src, &o.protect)?;
+    let own;
+    let pins = match held {
+        Some(p) => p,
+        None => {
+            own = super::pin::Pins::open(&src)?;
+            &own
+        }
+    };
+    tell(obs, Stage::Held);
     let t_resolve = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
-    let before = source_of(&src)?;
+    let before = pins.source(&src)?;
+    tell(obs, Stage::Hashed);
     let t_hash = t1.elapsed().as_secs_f64();
-    if !o.force {
+    if !o.force && dest != Dest::Absent {
         if let Ok((ix, bytes)) = read(&path) {
             if stale_reasons(&ix, &before, Some(&want)).is_empty() {
                 let (cpu, rss) = usage();
                 let r = json!({
                     "retina_motion": SCHEMA, "preview": PREVIEW, "command": "motion index", "report_version": REPORT_VERSION,
-                    "index": {"path": path.display().to_string(), "status": "fresh", "action": "reused: the sources, settings and versions are unchanged (--force rebuilds)", "bytes": bytes, "format": FORMAT, "algorithm": ALGORITHM},
+                    "index": {"file": file_label(&path), "status": "fresh", "action": "reused: the sources, settings and versions are unchanged (--force rebuilds)", "bytes": bytes, "format": FORMAT, "algorithm": ALGORITHM},
                     "cost": {"stages_s": {"input_validation": r6(t_resolve), "hashing": r6(t_hash)}, "decoded_frames": 0, "cpu_s": cpu.map(r6), "max_rss_kib": rss},
                 });
                 return Ok((r, 0));
             }
         }
     }
-    let (ix, cost) = match analyse(o, &src, &want, &before)? {
+    let (ix, cost) = match analyse(o, &src, &want, &before, pins)? {
         Ok(v) => v,
         Err(report) => return Ok((report, 3)),
     };
+    tell(obs, Stage::Analysed);
     let t2 = Instant::now();
-    let after = source_of(&src)?;
-    if after != before {
-        bail!("a source file changed while it was being indexed: nothing was written; index it again");
-    }
+    // Every stage read the held files; a change made to them in place, or a rename over a
+    // session path, fails the run before anything is written.
+    pins.check()?;
+    pins.check_paths()?;
     let bytes = encode(&ix)?;
-    write_index(&path, &bytes)?;
+    tell(obs, Stage::BeforePublish);
+    publish_index(&path, &bytes, dest)?;
     let t_write = t2.elapsed().as_secs_f64();
     let (cpu, rss) = usage();
     let mut stages = cost.stages;
     stages.insert("input_validation".into(), json!(r6(t_resolve)));
     stages.insert("hashing".into(), json!(r6(t_hash)));
-    stages.insert("rehash_and_write".into(), json!(r6(t_write)));
+    stages.insert("check_and_write".into(), json!(r6(t_write)));
     let r = json!({
         "retina_motion": SCHEMA, "preview": PREVIEW, "command": "motion index", "report_version": REPORT_VERSION,
-        "index": {"path": path.display().to_string(), "status": "built", "bytes": bytes.len(), "format": FORMAT, "algorithm": ALGORITHM},
+        "index": {"file": file_label(&path), "status": "built", "replaced": matches!(dest, Dest::Index(_)), "bytes": bytes.len(), "format": FORMAT, "algorithm": ALGORITHM},
         "source": {"kind": ix.source.kind, "media_origin": ix.source.media_origin, "media_name": ix.source.media_name, "media_bytes": ix.source.media.bytes,
-                   "manifest": ix.source.manifest.is_some(), "trace": ix.source.trace.is_some()},
+                   "manifest": ix.source.manifest.is_some(), "trace": ix.source.trace.is_some(), "read_through_descriptors": super::pin::by_descriptor()},
         "settings": ix.settings,
         "summary": summary(&ix),
         "coverage": ix.coverage,
@@ -904,17 +1130,6 @@ pub fn index_cmd(o: &BuildOpts) -> Result<(Value, i32)> {
 
 pub const REPORT_VERSION: u32 = 1;
 pub const PREVIEW: &str = "development preview of Retina Motion RM-05; not part of a release";
-
-/// Writes `bytes` to a new temporary file beside `path`, flushes it to disk and renames it over
-/// `path` (the caller holds the lock).
-fn write_index(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut t = crate::media::TempFile::new(path).with_context(|| format!("cannot write beside {}", path.display()))?;
-    t.file().write_all(bytes)?;
-    t.file().sync_all()?;
-    t.persist(path).with_context(|| format!("cannot publish {}", path.display()))?;
-    Ok(())
-}
 
 pub fn summary(ix: &Index) -> Value {
     let mut by_class = std::collections::BTreeMap::<String, usize>::new();
@@ -944,11 +1159,13 @@ struct Cost {
 }
 
 /// Runs the analysis. `Err(report)` when the session is invalid.
-fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result<std::result::Result<(Index, Cost), Value>> {
+fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source, pins: &super::pin::Pins) -> Result<std::result::Result<(Index, Cost), Value>> {
     let mut stages = serde_json::Map::new();
     let mut decoded = std::collections::BTreeMap::new();
     let t = Instant::now();
-    let l = validate::load_full(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false, pinned: None }, false, false)?;
+    let reads = pins.reads();
+    let l =
+        validate::load_full(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false, pinned: Some(reads.clone()) }, false, false)?;
     stages.insert("session_read".into(), json!(r6(t.elapsed().as_secs_f64())));
     if !l.valid {
         return Ok(Err(json!({
@@ -973,7 +1190,7 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
     if pts.windows(2).any(|w| w[1] <= w[0]) {
         bail!("presentation times do not rise: the timeline cannot be indexed");
     }
-    let media = Media {
+    let mut media = Media {
         container: tv.container.clone(),
         codec: tv.codec.clone(),
         width: tv.width,
@@ -986,7 +1203,7 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
 
     // Activity: one decode on the CPU, a small luma picture per frame.
     let t = Instant::now();
-    let (activity, transitions, n_act) = activity(&src.media, &media)?;
+    let (activity, transitions, n_act) = activity(&pins.media.read_path, &mut media)?;
     stages.insert("activity".into(), json!(r6(t.elapsed().as_secs_f64())));
     decoded.insert("activity".into(), n_act);
 
@@ -998,7 +1215,7 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
         timing_only: false,
         search_window: None,
         events: None,
-        pinned: None,
+        pinned: Some(reads.clone()),
     })?;
     stages.insert("cadence".into(), json!(r6(t.elapsed().as_secs_f64())));
     decoded.insert("cadence".into(), n);
@@ -1078,7 +1295,7 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
             frames: (track_end < n).then(|| format!("0..{track_end}")),
             method: Some(want.method.clone()),
             max_side: Some(want.max_side),
-            pinned: None,
+            pinned: Some(reads.clone()),
         }) {
             Ok(r) => Ok(r),
             // A region given on the command line that the tracker refuses is the caller's mistake.
@@ -1178,6 +1395,21 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
         why: (cad_listed < cad_total).then(|| format!("motion cadence listed {cad_listed} of {cad_total} gaps and holds")),
     };
     alerts.sort_by(|a, b| a.first.cmp(&b.first).then(a.end.cmp(&b.end)).then(a.source.cmp(&b.source)).then(a.class.cmp(&b.class)));
+    // More alerts than an index holds: the later ones are dropped, and both lists are partial
+    // from the first dropped alert on.
+    let (mut track_cov, mut cad_cov) = (track_cov, cad_cov);
+    if alerts.len() > MAX_LIST {
+        let from = alerts[MAX_LIST].first;
+        for c in [&mut track_cov, &mut cad_cov] {
+            c.status = "partial".into();
+            c.complete_until = c.complete_until.min(from);
+            let w = format!("the index holds at most {MAX_LIST} alerts: frames from {from} on may hold alerts it dropped");
+            c.why = Some(match c.why.take() {
+                Some(x) => format!("{x}; {w}"),
+                None => w,
+            });
+        }
+    }
     alerts.truncate(MAX_LIST);
     for (i, a) in alerts.iter_mut().enumerate() {
         a.id = i;
@@ -1269,10 +1501,15 @@ pub fn track_alerts(r: &Value, n: usize, track_end: usize, pseudo: bool, regs: &
         complete_until: until.min(track_end),
         listed,
         total,
-        why: match (cut, track_end < n) {
-            (true, _) => Some(format!("motion track listed {listed} of {total} events: frames from {until} on may hold unlisted events")),
-            (false, true) => Some(format!("motion track analyses at most {} frames: frames from {track_end} on were not analysed", track::MAX_FRAMES)),
-            _ => None,
+        why: {
+            let mut w = vec![];
+            if cut {
+                w.push(format!("motion track listed {listed} of {total} events: frames from {until} on may hold unlisted events"));
+            }
+            if track_end < n {
+                w.push(format!("motion track analyses at most {} frames: frames from {track_end} on were not analysed", track::MAX_FRAMES));
+            }
+            (!w.is_empty()).then(|| w.join("; "))
         },
     };
     for reg in regs.iter_mut().filter(|g| g.tracked) {
@@ -1322,13 +1559,16 @@ fn push_gaps(alerts: &mut Vec<Alert>, list: &[Value], status: &str, alert: bool,
 
 /// One CPU decode of every presented frame as a small luma picture; returns the activity, the
 /// transitions and the frames decoded.
-fn activity(path: &Path, media: &Media) -> Result<(Activity, Vec<Transition>, usize)> {
+fn activity(path: &Path, media: &mut Media) -> Result<(Activity, Vec<Transition>, usize)> {
     let mut v = crate::media::decode::Video::open(path).with_context(|| format!("cannot decode {}", path.display()))?;
     let n = media.pts.len();
     if v.frames() != n {
         bail!("the decoder sees {} frames and the timestamps {n}", v.frames());
     }
     v.hwaccel = crate::media::hwdec::Request::parse(Some("none"), None).expect("none is a known hwaccel");
+    // The picture as decoded and displayed (rotation applied, sample aspect ratio not): every box
+    // and crop is in these pixels, so the index records them, not the container's display size.
+    (media.width, media.height) = (v.width, v.height);
     let (mw, mh) = (media.width as usize, media.height as usize);
     let k = ACTIVITY_SIDE as f64 / mw.max(mh) as f64;
     let (tw, th) = if k < 1.0 { (((mw as f64 * k).round() as usize).max(8), ((mh as f64 * k).round() as usize).max(8)) } else { (mw, mh) };
@@ -1515,7 +1755,7 @@ pub fn text(r: &Value) -> String {
         return s;
     }
     let ix = &r["index"];
-    s.push_str(&format!("index {} ({}, {} bytes)\n", ix["path"].as_str().unwrap_or(""), ix["status"].as_str().unwrap_or(""), ix["bytes"]));
+    s.push_str(&format!("index {} ({}, {} bytes)\n", ix["file"].as_str().unwrap_or(""), ix["status"].as_str().unwrap_or(""), ix["bytes"]));
     if let Some(sm) = r.get("summary") {
         s.push_str(&format!(
             "frames {}  transitions {}  alerts {}  holds {}  actions {}  runs {}  alignment {}\n",
@@ -1683,6 +1923,12 @@ mod tests {
         let r = json!({"events_total": 1, "events_listed": 1, "events": [ev("cut", 10, None)]});
         let (_, cov) = track_alerts(&r, 100, 100, false, &mut []);
         assert_eq!(cov.status, "complete");
+        // Both a cut list and a recording longer than the tracker's limit: both reasons.
+        let r = json!({"events_total": 5000, "events_listed": 2, "events": [ev("cut", 10, None), ev("cut", 900, None)]});
+        let (_, cov) = track_alerts(&r, 30_000, track::MAX_FRAMES, false, &mut []);
+        let why = cov.why.unwrap();
+        assert!(why.contains("listed 2 of 5000") && why.contains("were not analysed"), "{why}");
+        assert_eq!((cov.complete_until, cov.frames), (900, [0, track::MAX_FRAMES]));
     }
 
     #[test]

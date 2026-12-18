@@ -614,6 +614,9 @@ fn moments(ix: &Index, q: &Q) -> Result<(Vec<Moment>, usize)> {
     Ok((out, total))
 }
 
+/// A candidate image: its frame, whether it is the overview, and its crop.
+type Key = (usize, bool, [u32; 4]);
+
 /// One image the query may write.
 #[derive(Clone)]
 struct Cand {
@@ -626,6 +629,12 @@ struct Cand {
     alerts: BTreeSet<usize>,
     transition: Option<usize>,
     basis: &'static str,
+}
+
+impl Cand {
+    fn key(&self) -> Key {
+        (self.pos, self.overview, self.rect)
+    }
 }
 
 fn rank(a: &index::Alert) -> u8 {
@@ -661,229 +670,394 @@ fn relevant(a: &index::Alert, sel: Option<&RegionSel>) -> bool {
     }
 }
 
-/// Whether a relevant alert lies in a transition (or starts on the frame after its last).
-fn alerted(ix: &Index, t: &index::Transition, sel: Option<&RegionSel>) -> bool {
-    ix.alerts.iter().any(|a| relevant(a, sel) && overlaps((a.first.saturating_sub(1), a.end), (t.first, t.end)))
+/// For each transition, whether a relevant alert lies in it (or starts on the frame after its
+/// last): one sweep over the alerts sorted by start, O((transitions + alerts) log alerts).
+fn alerted_flags(ix: &Index, sel: Option<&RegionSel>) -> Vec<bool> {
+    let mut iv: Vec<(usize, usize)> = ix.alerts.iter().filter(|a| relevant(a, sel)).map(|a| (a.first.saturating_sub(1), a.end)).collect();
+    iv.sort_unstable();
+    let mut max_end = Vec::with_capacity(iv.len());
+    let mut m = 0usize;
+    for &(_, e) in &iv {
+        m = m.max(e);
+        max_end.push(m);
+    }
+    ix.transitions
+        .iter()
+        .map(|t| {
+            let k = iv.partition_point(|x| x.0 < t.end);
+            k > 0 && max_end[k - 1] > t.first
+        })
+        .collect()
 }
 
+/// Merges intervals `[a, b)` (sorted afterwards); returns them disjoint.
+fn merge_iv(mut v: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    v.sort_unstable();
+    let mut out: Vec<(usize, usize)> = vec![];
+    for (a, b) in v {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// What the plan needs, computed once.
+struct Ctx<'a> {
+    ix: &'a Index,
+    ms: &'a [Moment],
+    sel: Option<&'a RegionSel<'a>>,
+    crops: Vec<Option<([u32; 4], &'static str)>>,
+    full: [u32; 4],
+    alerted: Vec<bool>,
+}
+
+impl Ctx<'_> {
+    /// The framing of the first moment that overlaps frames [a, b).
+    fn span_crop(&self, a: usize, b: usize) -> ([u32; 4], &'static str) {
+        self.ms
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.frames.is_some_and(|w| overlaps(w, (a, b))))
+            .and_then(|(i, _)| self.crops[i])
+            .unwrap_or((self.full, "whole_picture"))
+    }
+    fn in_moments(&self, k: usize) -> BTreeSet<usize> {
+        self.ms.iter().enumerate().filter(|(_, m)| m.frames.is_some_and(|(a, b)| a <= k && k < b)).map(|(i, _)| i).collect()
+    }
+    /// The first moment window that overlaps [a, b).
+    fn window_of(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        self.ms.iter().filter_map(|m| m.frames).find(|w| overlaps(*w, (a, b)))
+    }
+}
+
+/// The candidates of a query, ranked, and how many there are in all.
 struct Plan {
-    order: Vec<Cand>,
+    /// The first candidates in rank order, each once (at most LIST_LIMIT).
+    listed: Vec<Cand>,
+    /// Distinct candidates of the whole request (listed or not).
+    total: usize,
+    /// Distinct critical frames, and how many images were reserved for unalerted transitions.
+    critical_frames: usize,
     reserve: usize,
 }
 
-fn plan(ix: &Index, q: &Q, ms: &[Moment], sel: Option<&RegionSel>, critical: &[(usize, usize)]) -> Plan {
+/// Candidates listed (ranked, with reasons) at most; the rest are counted.
+const LIST_LIMIT: usize = MAX_IMAGES + SPARE + LISTED;
+/// Steps the lazy streams may take while listing (the totals are counted apart).
+const LIST_STEPS: usize = 4_000_000;
+
+fn plan(cx: &Ctx, q: &Q, critical: &[(usize, usize)]) -> Plan {
+    let ix = cx.ix;
     let n = ix.frames();
-    let full = [0, 0, ix.media.width, ix.media.height];
-    let crops: Vec<Option<([u32; 4], &'static str)>> = ms.iter().map(|m| m.frames.map(|(a, b)| crop_for(ix, sel, a, b))).collect();
     let inc = |s: &str| q.include.contains(s);
-    let in_moments =
-        |k: usize| -> BTreeSet<usize> { ms.iter().enumerate().filter(|(_, m)| m.frames.is_some_and(|(a, b)| a <= k && k < b)).map(|(i, _)| i).collect() };
-    // The framing of the first moment that overlaps frames [a, b): an alert's or a transition's
-    // frames before and after keep the framing of its moment.
-    let span_crop = |a: usize, b: usize| -> ([u32; 4], &'static str) {
-        ms.iter().enumerate().find(|(_, m)| m.frames.is_some_and(|w| overlaps(w, (a, b)))).and_then(|(i, _)| crops[i]).unwrap_or((full, "whole_picture"))
+    let pad_or_full = |b: [f64; 4]| {
+        let p = pad(b, ix.media.width, ix.media.height);
+        if p[2] as f64 * p[3] as f64 > 0.6 * ix.media.width as f64 * ix.media.height as f64 {
+            (cx.full, "whole_picture")
+        } else {
+            (p, "transition_area")
+        }
     };
-    let first_crop = |k: usize| span_crop(k, k + 1);
-    // Critical windows (protected), round-robin across windows.
-    let mut p = vec![];
-    let longest = critical.iter().map(|c| c.1 - c.0).max().unwrap_or(0);
-    for i in 0..longest {
-        for (ci, c) in critical.iter().enumerate() {
-            let k = c.0 + i;
-            if k < c.1 {
-                let (rect, basis) = match sel {
-                    Some(_) => crop_for(ix, sel, c.0, c.1),
-                    None => first_crop(k),
-                };
-                p.push(Cand {
-                    pos: k,
-                    overview: false,
-                    rect,
-                    class: "critical_window",
-                    reasons: vec![format!("inside critical window {ci} (protected)")],
-                    moments: in_moments(k),
-                    alerts: BTreeSet::new(),
-                    transition: None,
-                    basis,
-                });
+    // Critical windows, merged: each frame once. Its crop: the region's over the merged window,
+    // or the framing of the first moment holding the frame.
+    let cw = merge_iv(critical.to_vec());
+    let cw_crop: Vec<Option<([u32; 4], &'static str)>> = cw.iter().map(|&(a, b)| cx.sel.map(|_| crop_for(ix, cx.sel, a, b))).collect();
+    let crit_rect = |ci: usize, k: usize| cw_crop[ci].unwrap_or_else(|| cx.span_crop(k, k + 1));
+    let critical_frames: usize = cw.iter().map(|c| c.1 - c.0).sum();
+    // The moment windows.
+    let wins: Vec<(usize, usize)> = cx.ms.iter().filter_map(|m| m.frames).collect();
+    // Unalerted transitions (first changed frame, then the frame before), inside their window.
+    let mut u0 = vec![];
+    let mut u1 = vec![];
+    if inc("critical_transitions") || inc("ordered_crops") {
+        for (ti, t) in ix.transitions.iter().enumerate() {
+            if cx.alerted[ti] {
+                continue;
+            }
+            let Some(w) = cx.window_of(t.first, t.end) else { continue };
+            let (rect, basis) = match cx.sel {
+                Some(_) => cx.span_crop(t.first, t.end),
+                None => pad_or_full(t.bbox.map(|x| x as f64)),
+            };
+            let k0 = t.first.max(w.0);
+            let mk = |k: usize, what: &str| Cand {
+                pos: k,
+                overview: false,
+                rect,
+                class: "unalerted_transition",
+                reasons: vec![format!("transition {}..{} raised no alert: {what}", t.first, t.end)],
+                moments: cx.in_moments(k),
+                alerts: BTreeSet::new(),
+                transition: Some(ti),
+                basis,
+            };
+            u0.push(mk(k0, if k0 == t.first { "its first changed frame" } else { "its first frame in the window" }));
+            if k0 > w.0 {
+                u1.push(mk(k0 - 1, "the frame before it"));
             }
         }
     }
-    // The overview.
-    let mut ov = vec![];
-    if inc("scene_overview") {
-        let at = ms.iter().find_map(|m| m.anchor).or(critical.first().map(|c| c.0));
-        if let Some(k) = at {
-            ov.push(Cand {
-                pos: k,
-                overview: true,
-                rect: full,
-                class: "overview",
-                reasons: vec!["the whole picture, scaled down, at the first moment".into()],
-                moments: in_moments(k),
-                alerts: BTreeSet::new(),
-                transition: None,
-                basis: "whole_picture",
-            });
-        }
-    }
-    // Alerts in the moments (and the region's), in rank order, round-robin over passes.
-    let wins: Vec<(usize, usize)> = ms.iter().filter_map(|m| m.frames).collect();
+    // Alerts in the moments, in rank order, in passes: first frame, frame before, frame after,
+    // each inside the window that holds the alert.
     let mut al: Vec<&index::Alert> = ix
         .alerts
         .iter()
-        .filter(|a| relevant(a, sel) && wins.iter().any(|w| overlaps(*w, (a.first, a.end))))
+        .filter(|a| relevant(a, cx.sel) && wins.iter().any(|w| overlaps(*w, (a.first, a.end))))
         .filter(|a| if a.class == "timing_gap" { inc("timing_gaps") } else { inc("critical_transitions") || inc("ordered_crops") })
         .collect();
     al.sort_by_key(|a| (rank(a), a.first, a.id));
     let mut av = vec![];
     for pass in 0..3 {
         for a in &al {
+            let Some(w) = cx.window_of(a.first, a.end) else { continue };
+            let k0 = a.first.max(w.0);
             let k = match pass {
-                0 => Some(a.first),
-                1 => a.first.checked_sub(1),
-                _ => Some(a.first + 1).filter(|&k| k < n),
+                0 => Some(k0),
+                1 => k0.checked_sub(1).filter(|&k| k >= w.0),
+                _ => Some(k0 + 1).filter(|&k| k < w.1 && k < n),
             };
             let Some(k) = k else { continue };
-            let (rect, basis) = match (sel, a.bbox, a.scope.as_str()) {
+            let (rect, basis) = match (cx.sel, a.bbox, a.scope.as_str()) {
                 (None, Some(b), "region") => (pad(b, ix.media.width, ix.media.height), "alert_box"),
-                _ => span_crop(a.first, a.end),
+                _ => cx.span_crop(a.first, a.end),
             };
-            let what = ["at its first frame", "the frame before it", "the frame after its first"][pass];
+            let what = ["at its first frame in the window", "the frame before it", "the frame after it"][pass];
             av.push(Cand {
                 pos: k,
                 overview: false,
                 rect,
                 class: if a.class == "timing_gap" { "timing_gap" } else { "alert" },
                 reasons: vec![format!("{} {} ({}, frames {}..{}): {what}", a.class, a.status, a.source, a.first, a.end)],
-                moments: in_moments(k),
+                moments: cx.in_moments(k),
                 alerts: [a.id].into(),
                 transition: None,
                 basis,
             });
         }
     }
-    // Transitions without alerts in the moments.
-    let mut uv = vec![];
-    if inc("critical_transitions") || inc("ordered_crops") {
-        let quiet: Vec<(usize, &index::Transition)> = ix
-            .transitions
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| wins.iter().any(|w| overlaps(*w, (t.first, t.end))))
-            .filter(|(_, t)| !alerted(ix, t, sel))
-            .collect();
-        for pass in 0..2 {
-            for (ti, t) in &quiet {
-                let k = if pass == 0 { Some(t.first) } else { t.first.checked_sub(1) };
-                let Some(k) = k else { continue };
-                let (rect, basis) = match sel {
-                    Some(_) => span_crop(t.first, t.end),
-                    None => {
-                        let b = t.bbox.map(|x| x as f64);
-                        let p = pad(b, ix.media.width, ix.media.height);
-                        if p[2] as f64 * p[3] as f64 > 0.6 * ix.media.width as f64 * ix.media.height as f64 {
-                            (full, "whole_picture")
-                        } else {
-                            (p, "transition_area")
+    let ov: Option<Cand> = inc("scene_overview").then(|| cx.ms.iter().find_map(|m| m.anchor).or(cw.first().map(|c| c.0))).flatten().map(|k| Cand {
+        pos: k,
+        overview: true,
+        rect: cx.full,
+        class: "overview",
+        reasons: vec!["the whole picture, scaled down, at the first moment".into()],
+        moments: cx.in_moments(k),
+        alerts: BTreeSet::new(),
+        transition: None,
+        basis: "whole_picture",
+    });
+    let s = q.max_images.saturating_sub(critical_frames + ov.is_some() as usize);
+    let reserve = if u0.is_empty() || s < 2 { 0 } else { u0.len().min((s / 3).max(1)) };
+    let ordered = inc("ordered_crops");
+
+    // Every candidate key, counted exactly: critical frames and ordered crops as intervals per
+    // crop, the explicit ones (overview, reserve, alerts) one by one.
+    let mut by_rect: BTreeMap<[u32; 4], Vec<(usize, usize)>> = BTreeMap::new();
+    for (ci, &(a, b)) in cw.iter().enumerate() {
+        match cw_crop[ci] {
+            Some((r, _)) => by_rect.entry(r).or_default().push((a, b)),
+            None => {
+                // Split where the first moment holding a frame changes.
+                let mut cuts: Vec<usize> = vec![a, b];
+                for w in &wins {
+                    for x in [w.0, w.1] {
+                        if a < x && x < b {
+                            cuts.push(x);
                         }
                     }
-                };
-                uv.push(Cand {
-                    pos: k,
-                    overview: false,
-                    rect,
-                    class: "unalerted_transition",
-                    reasons: vec![format!(
-                        "transition {}..{} raised no alert: {}",
-                        t.first,
-                        t.end,
-                        if pass == 0 { "its first changed frame" } else { "the frame before it" }
-                    )],
-                    moments: in_moments(k),
-                    alerts: BTreeSet::new(),
-                    transition: Some(*ti),
-                    basis,
-                });
-            }
-        }
-    }
-    // Ordered crops around each moment's anchor: anchor, +1, -1, +2, -2...
-    let mut ov_crops = vec![];
-    if inc("ordered_crops") {
-        let longest = ms.iter().filter_map(|m| m.frames.map(|(a, b)| b - a)).max().unwrap_or(0);
-        for step in 0..(2 * longest) {
-            for (mi, m) in ms.iter().enumerate() {
-                let (Some((a, b)), Some(c)) = (m.frames, m.anchor) else { continue };
-                let off = step.div_ceil(2) as i64 * if step % 2 == 1 { 1 } else { -1 };
-                let k = c as i64 + off;
-                if k < a as i64 || k >= b as i64 {
-                    continue;
                 }
-                let (rect, basis) = crops[mi].unwrap_or((full, "whole_picture"));
-                ov_crops.push(Cand {
-                    pos: k as usize,
-                    overview: false,
-                    rect,
-                    class: "ordered",
-                    reasons: vec![format!("moment {mi}: {} frame{} from its anchor {c}", off.abs(), if off.abs() == 1 { "" } else { "s" })],
-                    moments: [mi].into(),
-                    alerts: BTreeSet::new(),
-                    transition: None,
-                    basis,
-                });
-            }
-            if ov_crops.len() > 4 * MAX_IMAGES {
-                break;
+                cuts.sort_unstable();
+                cuts.dedup();
+                for p in cuts.windows(2) {
+                    by_rect.entry(cx.span_crop(p[0], p[0] + 1).0).or_default().push((p[0], p[1]));
+                }
             }
         }
     }
-    let s = q.max_images.saturating_sub(p.len() + ov.len());
-    let firsts = uv.iter().filter(|c| c.reasons[0].ends_with("its first changed frame")).count();
-    let reserve = if firsts == 0 || s < 2 { 0 } else { firsts.min((s / 3).max(1)) };
-    let mut order: Vec<Cand> = vec![];
-    let mut seen: BTreeMap<(usize, bool, [u32; 4]), usize> = BTreeMap::new();
-    let mut add = |c: Cand, order: &mut Vec<Cand>| match seen.get(&(c.pos, c.overview, c.rect)) {
-        Some(&i) => {
-            let o: &mut Cand = &mut order[i];
-            o.reasons.extend(c.reasons);
-            o.moments.extend(c.moments);
-            o.alerts.extend(c.alerts);
-            o.transition = o.transition.or(c.transition);
+    if ordered {
+        for (mi, m) in cx.ms.iter().enumerate() {
+            if let (Some(w), Some(_)) = (m.frames, m.anchor) {
+                by_rect.entry(cx.crops[mi].map_or(cx.full, |c| c.0)).or_default().push(w);
+            }
         }
-        None => {
-            seen.insert((c.pos, c.overview, c.rect), order.len());
-            order.push(c);
-        }
+    }
+    let by_rect: BTreeMap<[u32; 4], Vec<(usize, usize)>> = by_rect.into_iter().map(|(r, v)| (r, merge_iv(v))).collect();
+    let covered = |k: &Key| {
+        !k.1 && by_rect.get(&k.2).is_some_and(|v| {
+            let i = v.partition_point(|x| x.1 <= k.0);
+            i < v.len() && v[i].0 <= k.0
+        })
     };
-    let (u_first, u_rest) = uv.split_at(reserve.min(uv.len()));
-    for c in p.into_iter().chain(ov).chain(u_first.iter().cloned()).chain(av).chain(ov_crops).chain(u_rest.iter().cloned()) {
-        add(c, &mut order);
-        if order.len() > 8 * MAX_IMAGES {
-            break;
+    let mut explicit: std::collections::HashSet<Key> = Default::default();
+    for c in ov.iter().chain(&u0).chain(&u1).chain(&av) {
+        if !covered(&c.key()) {
+            explicit.insert(c.key());
         }
     }
-    Plan { order, reserve }
+    let total = by_rect.values().flatten().map(|x| x.1 - x.0).sum::<usize>() + explicit.len();
+
+    // The ranked list, lazily: critical frames (one per merged window in turn), the overview, the
+    // reserve, the alerts, the ordered crops (one per moment in turn), the rest of the reserve.
+    let mut listed: Vec<Cand> = vec![];
+    let mut at: std::collections::HashMap<Key, usize> = Default::default();
+    let mut steps = 0usize;
+    let mut add = |c: Cand, listed: &mut Vec<Cand>| -> bool {
+        steps += 1;
+        match at.get(&c.key()) {
+            Some(&i) => {
+                let o = &mut listed[i];
+                if o.reasons.len() < 8 {
+                    o.reasons.extend(c.reasons);
+                }
+                o.moments.extend(c.moments);
+                o.alerts.extend(c.alerts);
+                o.transition = o.transition.or(c.transition);
+            }
+            None => {
+                at.insert(c.key(), listed.len());
+                listed.push(c);
+            }
+        }
+        listed.len() < LIST_LIMIT && steps < LIST_STEPS
+    };
+    'fill: {
+        let longest = cw.iter().map(|c| c.1 - c.0).max().unwrap_or(0);
+        for i in 0..longest {
+            for (ci, c) in cw.iter().enumerate() {
+                let k = c.0 + i;
+                if k < c.1 {
+                    let (rect, basis) = crit_rect(ci, k);
+                    let cand = Cand {
+                        pos: k,
+                        overview: false,
+                        rect,
+                        class: "critical_window",
+                        reasons: vec![format!("inside critical window {}..{} (protected)", c.0, c.1)],
+                        moments: cx.in_moments(k),
+                        alerts: BTreeSet::new(),
+                        transition: None,
+                        basis,
+                    };
+                    if !add(cand, &mut listed) {
+                        break 'fill;
+                    }
+                }
+            }
+        }
+        let (u_first, u_rest): (Vec<Cand>, Vec<Cand>) = {
+            let all: Vec<Cand> = u0.iter().chain(&u1).cloned().collect();
+            let r = reserve.min(all.len());
+            (all[..r].to_vec(), all[r..].to_vec())
+        };
+        for c in ov.clone().into_iter().chain(u_first).chain(av.iter().cloned()) {
+            if !add(c, &mut listed) {
+                break 'fill;
+            }
+        }
+        if ordered {
+            let longest = cx.ms.iter().filter_map(|m| m.frames.map(|(a, b)| b - a)).max().unwrap_or(0);
+            for step in 0..(2 * longest + 1) {
+                for (mi, m) in cx.ms.iter().enumerate() {
+                    let (Some((a, b)), Some(c)) = (m.frames, m.anchor) else { continue };
+                    let off = step.div_ceil(2) as i64 * if step % 2 == 1 { 1 } else { -1 };
+                    let k = c as i64 + off;
+                    if k < a as i64 || k >= b as i64 {
+                        continue;
+                    }
+                    let (rect, basis) = cx.crops[mi].unwrap_or((cx.full, "whole_picture"));
+                    let cand = Cand {
+                        pos: k as usize,
+                        overview: false,
+                        rect,
+                        class: "ordered",
+                        reasons: vec![format!("moment {mi}: {} frame{} from its anchor {c}", off.abs(), if off.abs() == 1 { "" } else { "s" })],
+                        moments: [mi].into(),
+                        alerts: BTreeSet::new(),
+                        transition: None,
+                        basis,
+                    };
+                    if !add(cand, &mut listed) {
+                        break 'fill;
+                    }
+                }
+            }
+        }
+        for c in u_rest {
+            if !add(c, &mut listed) {
+                break 'fill;
+            }
+        }
+    }
+    Plan { listed, total, critical_frames, reserve }
 }
 
-/// PNG bytes of an image (deterministic for the same pixels).
-fn png(img: &Rgb) -> Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(img.data.len() / 2 + 1024);
-    {
-        let mut enc = png::Encoder::new(&mut bytes, img.w as u32, img.h as u32);
+/// A writer that refuses bytes past `cap`: the encoder then stops (`over`).
+struct Capped {
+    buf: Vec<u8>,
+    cap: u64,
+    over: bool,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() as u64 + b.len() as u64 > self.cap {
+            self.over = true;
+            return Err(std::io::Error::other("over the byte cap"));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An encoded image, or how far it got before it could not fit.
+enum Png {
+    Fits(Vec<u8>),
+    /// It needs more than this many bytes.
+    Over(u64),
+}
+
+/// PNG of an image, deterministic for the same pixels, stopping as soon as it passes `cap` bytes
+/// (the compressed data goes out in chunks of 64 KiB, so the work spent on an image that cannot
+/// fit is bounded by the cap plus one chunk).
+fn png_capped(img: &Rgb, cap: u64) -> Result<Png> {
+    use std::io::Write;
+    let mut out = Capped { buf: Vec::new(), cap, over: false };
+    let r = (|| -> std::result::Result<(), png::EncodingError> {
+        let mut enc = png::Encoder::new(&mut out, img.w as u32, img.h as u32);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Default);
         let mut w = enc.write_header()?;
-        w.write_image_data(&img.data)?;
-        w.finish()?;
+        let mut sw = w.stream_writer_with_size(64 << 10)?;
+        sw.write_all(&img.data).map_err(png::EncodingError::from)?;
+        sw.finish()?;
+        Ok(())
+    })();
+    // A refused write is never taken as done, even when the encoder reports success (it may
+    // swallow the error of its last write): what it wrote then is incomplete.
+    match r {
+        _ if out.over => Ok(Png::Over(cap + 1)),
+        Ok(()) => Ok(Png::Fits(out.buf)),
+        Err(e) => Err(anyhow!("cannot encode a PNG: {e}")),
     }
-    Ok(bytes)
 }
 
-fn crop_rgb(img: &Rgb, r: [u32; 4]) -> Rgb {
+/// A crop of a decoded picture; the rectangle must lie inside it (never clamped silently).
+fn crop_rgb(img: &Rgb, r: [u32; 4]) -> Result<Rgb> {
+    if r[2] == 0 || r[3] == 0 || r[0] as usize + r[2] as usize > img.w || r[1] as usize + r[3] as usize > img.h {
+        bail!("internal: the crop {r:?} does not lie inside the {}x{} picture", img.w, img.h);
+    }
     let rect = crate::util::Rect::new(r[0] as i32, r[1] as i32, (r[0] + r[2]) as i32, (r[1] + r[3]) as i32);
-    img.crop(&rect)
+    let c = img.crop(&rect);
+    if (c.w, c.h) != (r[2] as usize, r[3] as usize) {
+        bail!("internal: the crop {r:?} gave {}x{}", c.w, c.h);
+    }
+    Ok(c)
 }
 
 /// The overview's size: the picture scaled to at most OVERVIEW_SIDE on its longer side.
@@ -902,36 +1076,60 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Encoded bytes kept in memory between encoding and writing, at most; past it, an accepted
+/// image is encoded again (same pixels, same bytes) when it is written.
+const CACHE_BYTES: u64 = 64 << 20;
+
 /// `retina motion query`: (report, exit status).
 pub fn query(o: &Opts) -> Result<(Value, i32)> {
+    query_with(o, None)
+}
+
+/// [`query`], telling `obs` each stage (tests).
+pub fn query_with(o: &Opts, obs: index::Observer) -> Result<(Value, i32)> {
     let t_all = Instant::now();
     let q = merge(o)?;
     let out = o.out.clone().ok_or_else(|| usage("give --out DIR: a new directory for the evidence"))?;
     if std::fs::symlink_metadata(&out).is_ok() {
-        return Err(usage(format!("--out {} exists: give a new path; the evidence is published there only when complete, never over anything", out.display())));
+        return Err(usage(format!(
+            "--out {} exists: give a new path; the evidence is published there only when complete, never over anything",
+            file_name(&out)
+        )));
     }
     let input = q.input.clone().expect("merge checks the session");
-    // 1. Input validation: the session's files and their fingerprints.
+    // 1. Input validation: the session's files, held open, and their fingerprints.
     let t = Instant::now();
     let src = index::resolve(&input, o.media.as_deref())?;
     let ipath = o.index.clone().unwrap_or_else(|| src.default_index.clone());
-    index::check_index_path(&ipath, &src)?;
+    let protect = index::Protect { request: o.request.clone(), out: Some(out.clone()) };
+    if o.reindex {
+        // A rebuild may replace only a Retina index: anything else is refused before any work.
+        index::preflight(&ipath, &src, &protect)?;
+    } else {
+        index::check_index_path(&ipath, &src, &protect)?;
+    }
+    let pins = super::pin::Pins::open(&src)?;
+    index::tell(obs, index::Stage::Held);
     let t_resolve = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let cur = index::source_of(&src)?;
+    let cur = pins.source(&src)?;
+    index::tell(obs, index::Stage::Hashed);
     let t_hash = t.elapsed().as_secs_f64();
     let asked = !o.targets.is_empty() || o.method.is_some() || o.max_side.is_some();
     let want = if asked { Some(index::settings(o.method.as_deref(), o.max_side, &o.targets)?) } else { None };
     // 2. Index read.
     let t = Instant::now();
-    let mut read = index::read(&ipath).and_then(|(ix, bytes)| {
-        let why = index::stale_reasons(&ix, &cur, want.as_ref());
-        if why.is_empty() {
-            Ok((ix, bytes))
-        } else {
-            Err(Unusable::Stale(why))
-        }
-    });
+    let fresh_against = |r: Result<(Index, u64), Unusable>, w: Option<&index::Settings>| {
+        r.and_then(|(ix, bytes)| {
+            let why = index::stale_reasons(&ix, &cur, w);
+            if why.is_empty() {
+                Ok((ix, bytes))
+            } else {
+                Err(Unusable::Stale(why))
+            }
+        })
+    };
+    let mut read = fresh_against(index::read(&ipath), want.as_ref());
     let mut t_read = t.elapsed().as_secs_f64();
     let mut rebuilt: Option<Value> = None;
     if let Err(u) = &read {
@@ -947,38 +1145,54 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
                 4,
             ));
         }
-        // Rebuild with the settings asked for, else those of the unusable index when it could be read.
+        // Rebuild from the same held files, with the settings asked for, else those of the
+        // unusable index when it could be read.
         let old = match u {
             Unusable::Stale(_) => index::read(&ipath).ok().map(|x| x.0.settings),
             _ => None,
         };
         let s = want.clone().or(old).unwrap_or(index::settings(None, None, &[])?);
-        let (r, code) = index::index_cmd(&index::BuildOpts {
-            input: input.clone(),
-            media: o.media.clone(),
-            index: Some(ipath.clone()),
-            targets: s.targets.clone(),
-            method: Some(s.method.clone()),
-            max_side: Some(s.max_side),
-            force: true,
-        })?;
+        let (r, code) = index::index_cmd_with(
+            &index::BuildOpts {
+                input: input.clone(),
+                media: o.media.clone(),
+                index: Some(ipath.clone()),
+                targets: s.targets.clone(),
+                method: Some(s.method.clone()),
+                max_side: Some(s.max_side),
+                force: true,
+                protect: protect.clone(),
+            },
+            Some(&pins),
+            obs,
+        )?;
         if code != 0 {
             return Ok((r, code));
         }
         rebuilt = Some(json!({"previous": unusable_json(&ipath, u), "build": {"summary": r["summary"], "coverage": r["coverage"], "cost": r["cost"]}}));
         let t = Instant::now();
-        read = index::read(&ipath).and_then(|(ix, bytes)| {
-            let why = index::stale_reasons(&ix, &cur, Some(&s));
-            if why.is_empty() {
-                Ok((ix, bytes))
-            } else {
-                Err(Unusable::Stale(why))
-            }
-        });
+        read = fresh_against(index::read(&ipath), Some(&s));
         t_read = t.elapsed().as_secs_f64();
     }
     let (ix, ix_bytes) = read.map_err(|u| anyhow!("the rebuilt index cannot be used: {:?}", u.reasons()))?;
     let n = ix.frames();
+
+    // The media as indexed, before any planning: frames, timestamps and picture size.
+    let mut v = crate::media::decode::Video::open(&pins.media.read_path).with_context(|| format!("cannot decode {}", file_name(&src.media)))?;
+    v.hwaccel = crate::media::hwdec::Request::parse(Some("none"), None).expect("none is a known hwaccel");
+    // Decoded pictures wait for the encoder in a queue of at most 64 MiB, as in motion track.
+    v.mapped_buffer = Some(super::regions::QUEUE_BYTES);
+    v.strict_queue = true;
+    if v.frames() != n {
+        bail!("the decoder sees {} frames and the index {n}: the media cannot be read as indexed", v.frames());
+    }
+    if (v.width, v.height) != (ix.media.width, ix.media.height) {
+        bail!("the decoder sees {}x{} pictures and the index {}x{}: the media cannot be read as indexed", v.width, v.height, ix.media.width, ix.media.height);
+    }
+    let tol = ix.tick_s().max(1e-3);
+    if let Some(k) = (0..n).find(|&k| (v.pts[k] - ix.pts_s(k)).abs() > tol) {
+        bail!("the decoder places frame {k} at {:.6} s and the index at {:.6} s: the media cannot be read as indexed", v.pts[k], ix.pts_s(k));
+    }
 
     // Moments and the plan, from the index alone.
     let sel = match (&q.region, &q.object) {
@@ -1005,116 +1219,195 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
             None => return Err(usage(format!("--critical {a}..{b}: outside the presentation ({:.6}..{:.6} s)", ix.pts_s(0), ix.end_s()))),
         }
     }
-    let pl = plan(&ix, &q, &ms, sel.as_ref(), &critical);
+    let cx = Ctx {
+        ix: &ix,
+        ms: &ms,
+        sel: sel.as_ref(),
+        crops: ms.iter().map(|m| m.frames.map(|(a, b)| crop_for(&ix, sel.as_ref(), a, b))).collect(),
+        full: [0, 0, ix.media.width, ix.media.height],
+        alerted: alerted_flags(&ix, sel.as_ref()),
+    };
+    let pl = plan(&cx, &q, &critical);
 
-    // 3. Decoding and encoding: the candidates that may still fit, in one pass.
-    let attempt: Vec<usize> = if q.max_images == 0 || q.max_bytes < MIN_PNG { vec![] } else { (0..pl.order.len().min(q.max_images + SPARE)).collect() };
-    let want_pos: Vec<usize> = attempt.iter().map(|&i| pl.order[i].pos).collect::<BTreeSet<_>>().into_iter().collect();
+    // 3. Decoding and encoding, pass 1: the candidates that may fit, each encoded only until it
+    // passes the byte limit. Bytes are kept in memory up to CACHE_BYTES.
+    let attempt: Vec<usize> = if q.max_images == 0 || q.max_bytes < MIN_PNG { vec![] } else { (0..pl.listed.len().min(q.max_images + SPARE)).collect() };
     let t = Instant::now();
-    let mut sizes: BTreeMap<usize, (Vec<u8>, [usize; 2])> = BTreeMap::new();
+    let mut sizes: BTreeMap<usize, (Option<u64>, Option<u64>, [usize; 2])> = BTreeMap::new();
+    let mut cache: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut cached = 0u64;
+    let mut cache_peak = 0u64;
     let mut decoded_samples = 0usize;
     let mut delivered = 0usize;
     let mut t_encode = 0.0;
-    if !want_pos.is_empty() {
-        let mut v = crate::media::decode::Video::open(&src.media).with_context(|| format!("cannot decode {}", src.media.display()))?;
-        v.hwaccel = crate::media::hwdec::Request::parse(Some("none"), None).expect("none is a known hwaccel");
-        if v.frames() != n {
-            bail!("the decoder sees {} frames and the index {n}: the media cannot be read as indexed", v.frames());
+    let (full, matrix) = (v.info.full_range, v.info.matrix);
+    let (mw, mh) = (v.width as usize, v.height as usize);
+    let per = v.info.width as u64 * v.info.height as u64;
+    let decode = |want: &[usize], f: &mut dyn FnMut(usize, Rgb) -> Result<()>| -> Result<(usize, usize)> {
+        if want.is_empty() {
+            return Ok((0, 0));
         }
-        let tol = ix.tick_s().max(1e-3);
-        if let Some(k) = (0..n).find(|&k| (v.pts[k] - ix.pts_s(k)).abs() > tol) {
-            bail!("the decoder places frame {k} at {:.6} s and the index at {:.6} s: the media cannot be read as indexed", v.pts[k], ix.pts_s(k));
-        }
-        let work = v.work(&want_pos);
-        let per = v.info.width as u64 * v.info.height as u64;
-        decoded_samples = if per > 0 { (work.pixels / per) as usize } else { 0 };
-        let (full, matrix) = (v.info.full_range, v.info.matrix);
-        let (mw, mh) = (v.width as usize, v.height as usize);
-        let by_pos: BTreeMap<usize, Vec<usize>> = attempt.iter().fold(BTreeMap::new(), |mut m, &i| {
-            m.entry(pl.order[i].pos).or_default().push(i);
-            m
-        });
+        let work = v.work(want);
+        let mut got = 0usize;
         let mut err: Option<anyhow::Error> = None;
         v.decode(
-            &want_pos,
+            want,
             mw * mh * 3,
             |_, p| crate::media::frame::to_rgb(p, full, matrix),
             |d, img| {
-                delivered += 1;
-                let te = Instant::now();
-                for &i in by_pos.get(&d).map(|v| v.as_slice()).unwrap_or(&[]) {
-                    let c = &pl.order[i];
-                    let pic = if c.overview {
-                        let (w, h) = overview_size(img.w, img.h);
-                        img.resize(w, h)
-                    } else {
-                        crop_rgb(&img, c.rect)
-                    };
-                    match png(&pic) {
-                        Ok(b) => {
-                            sizes.insert(i, (b, [pic.w, pic.h]));
-                        }
-                        Err(e) => err = Some(e),
+                got += 1;
+                if err.is_none() {
+                    if let Err(e) = f(d, img) {
+                        err = Some(e);
                     }
                 }
-                t_encode += te.elapsed().as_secs_f64();
             },
         )
-        .with_context(|| format!("cannot decode {}", src.media.display()))?;
+        .with_context(|| format!("cannot decode {}", file_name(&src.media)))?;
         if let Some(e) = err {
             return Err(e);
         }
-        if delivered != want_pos.len() {
-            bail!("{delivered} of the {} frames chosen could be decoded: the media may be truncated or damaged", want_pos.len());
+        if got != want.len() {
+            bail!("{got} of the {} frames chosen could be decoded: the media may be truncated or damaged", want.len());
         }
+        Ok((if per > 0 { (work.pixels / per) as usize } else { 0 }, got))
+    };
+    let picture = |c: &Cand, img: &Rgb| -> Result<Rgb> {
+        if c.overview {
+            let (w, h) = overview_size(img.w, img.h);
+            Ok(img.resize(w, h))
+        } else {
+            crop_rgb(img, c.rect)
+        }
+    };
+    let by_pos = |set: &[usize]| -> BTreeMap<usize, Vec<usize>> {
+        set.iter().fold(BTreeMap::new(), |mut m, &i| {
+            m.entry(pl.listed[i].pos).or_default().push(i);
+            m
+        })
+    };
+    {
+        let groups = by_pos(&attempt);
+        let want_pos: Vec<usize> = groups.keys().copied().collect();
+        let (ds, got) = decode(&want_pos, &mut |d, img| {
+            let te = Instant::now();
+            for &i in groups.get(&d).map(|x| x.as_slice()).unwrap_or(&[]) {
+                let pic = picture(&pl.listed[i], &img)?;
+                match png_capped(&pic, q.max_bytes)? {
+                    Png::Fits(b) => {
+                        let len = b.len() as u64;
+                        if cached + len <= CACHE_BYTES {
+                            cached += len;
+                            cache.insert(i, b);
+                        }
+                        cache_peak = cache_peak.max(cached);
+                        sizes.insert(i, (Some(len), None, [pic.w, pic.h]));
+                    }
+                    Png::Over(at_least) => {
+                        sizes.insert(i, (None, Some(at_least), [pic.w, pic.h]));
+                    }
+                }
+            }
+            t_encode += te.elapsed().as_secs_f64();
+            Ok(())
+        })?;
+        decoded_samples += ds;
+        delivered += got;
     }
-    let t_decode = t.elapsed().as_secs_f64() - t_encode;
+    index::tell(obs, index::Stage::Decoded);
+    let t_pass1 = t.elapsed().as_secs_f64();
 
-    // Acceptance in priority order: the image count, then the actual bytes.
+    // Acceptance in rank order: the image count, then the actual bytes.
     let mut accepted: Vec<usize> = vec![];
     let mut omitted: Vec<Value> = vec![];
     let mut omitted_total = 0usize;
     let mut omitted_by: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut used = 0u64;
     let mut first_omitted: Vec<usize> = vec![];
-    for (i, c) in pl.order.iter().enumerate() {
-        let reason: Option<(&'static str, String)> = if accepted.len() >= q.max_images {
-            Some(("max_images", format!("the image budget ({}) is spent", q.max_images)))
+    let state_reason = |accepted: usize, used: u64| -> (&'static str, String) {
+        if accepted >= q.max_images {
+            ("max_images", format!("the image budget ({}) is spent", q.max_images))
         } else if q.max_bytes.saturating_sub(used) < MIN_PNG {
-            Some(("max_bytes", format!("{} bytes left: no PNG is that small", q.max_bytes.saturating_sub(used))))
-        } else if let Some((b, _)) = sizes.get(&i) {
-            if used + b.len() as u64 <= q.max_bytes {
-                used += b.len() as u64;
-                accepted.push(i);
-                None
-            } else {
-                Some(("max_bytes", format!("its {} bytes exceed the {} left", b.len(), q.max_bytes - used)))
-            }
+            ("max_bytes", format!("{} bytes left: no PNG is that small", q.max_bytes.saturating_sub(used)))
         } else {
-            Some(("not_attempted", format!("below the {} candidates encoded for this budget", q.max_images + SPARE)))
+            ("not_attempted", format!("ranked below the {} candidates encoded for this budget", q.max_images + SPARE))
+        }
+    };
+    for (i, c) in pl.listed.iter().enumerate() {
+        let reason: Option<(&'static str, String)> = if accepted.len() >= q.max_images || q.max_bytes.saturating_sub(used) < MIN_PNG {
+            Some(state_reason(accepted.len(), used))
+        } else {
+            match sizes.get(&i) {
+                Some((Some(len), _, _)) if used + len <= q.max_bytes => {
+                    used += len;
+                    accepted.push(i);
+                    None
+                }
+                Some((Some(len), _, _)) => Some(("max_bytes", format!("its {len} bytes exceed the {} left", q.max_bytes - used))),
+                Some((None, Some(at_least), _)) => Some(("max_bytes", format!("it needs more than {} bytes: more than the whole byte limit", at_least - 1))),
+                _ => Some(state_reason(accepted.len(), used)),
+            }
         };
         if let Some((code, why)) = reason {
             omitted_total += 1;
             *omitted_by.entry(code).or_default() += 1;
-            if first_omitted.len() < q.max_images.max(3) {
+            if first_omitted.len() < 16 {
                 first_omitted.push(i);
             }
             if omitted.len() < LISTED {
+                let sz = sizes.get(&i);
                 omitted.push(
                     json!({"pos": c.pos, "pts": ix.media.pts[c.pos], "pts_s": r6(ix.pts_s(c.pos)), "class": c.class, "rank": i, "reason": code, "why": why,
-                                    "selected_for": c.reasons, "bytes": sizes.get(&i).map(|s| s.0.len())}),
+                                    "selected_for": c.reasons, "bytes": sz.and_then(|s| s.0), "bytes_at_least": sz.and_then(|s| s.1)}),
                 );
             }
         }
     }
-    accepted.sort_by_key(|&i| (pl.order[i].pos, !pl.order[i].overview, pl.order[i].rect));
+    // Candidates past the list: counted, with the reason the final state gives them.
+    let unlisted = pl.total.saturating_sub(pl.listed.len());
+    if unlisted > 0 {
+        let (code, _) = state_reason(accepted.len(), used);
+        omitted_total += unlisted;
+        *omitted_by.entry(code).or_default() += unlisted;
+    }
+    accepted.sort_by_key(|&i| (pl.listed[i].pos, !pl.listed[i].overview, pl.listed[i].rect));
+
+    // Pass 2: accepted images whose bytes were not kept are encoded again from their frames.
+    let t = Instant::now();
+    let again: Vec<usize> = accepted.iter().copied().filter(|i| !cache.contains_key(i)).collect();
+    let mut reencoded = 0usize;
+    if !again.is_empty() {
+        let groups = by_pos(&again);
+        let want_pos: Vec<usize> = groups.keys().copied().collect();
+        let mut fresh: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+        let (ds, got) = decode(&want_pos, &mut |d, img| {
+            for &i in groups.get(&d).map(|x| x.as_slice()).unwrap_or(&[]) {
+                let pic = picture(&pl.listed[i], &img)?;
+                match png_capped(&pic, u64::MAX)? {
+                    Png::Fits(b) if Some(b.len() as u64) == sizes.get(&i).and_then(|s| s.0) => {
+                        fresh.insert(i, b);
+                    }
+                    _ => bail!("internal: frame {d} encoded to another size the second time"),
+                }
+            }
+            Ok(())
+        })?;
+        decoded_samples += ds;
+        delivered += got;
+        reencoded = fresh.len();
+        cache.extend(fresh);
+    }
+    let t_pass2 = t.elapsed().as_secs_f64();
+
+    // Everything read came from the held files: a change made to them in place fails the run.
+    pins.check()?;
 
     // Write and publish.
     let t = Instant::now();
     let mut evidence = vec![];
     for (j, &i) in accepted.iter().enumerate() {
-        let c = &pl.order[i];
-        let (b, size) = &sizes[&i];
+        let c = &pl.listed[i];
+        let (len, _, size) = sizes[&i];
         let name = format!("images/e{j:02}_f{:06}_{}.png", c.pos, if c.overview { "overview" } else { "crop" });
         evidence.push(json!({
             "file": name, "pos": c.pos, "pts": ix.media.pts[c.pos], "pts_s": r6(ix.pts_s(c.pos)),
@@ -1123,15 +1416,15 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
             "size": size, "scale": if c.overview { r6(size[0] as f64 / ix.media.width as f64) } else { 1.0 },
             "class": c.class, "rank": i, "reasons": c.reasons,
             "moments": c.moments, "alerts": c.alerts, "transition": c.transition,
-            "bytes": b.len(),
+            "bytes": len,
         }));
     }
     // Sequences: crops of one framing in display order, with every skipped frame and timing gap.
     let median = ix.median_interval_s();
     let mut groups: BTreeMap<[u32; 4], Vec<usize>> = BTreeMap::new();
     for &i in &accepted {
-        if !pl.order[i].overview {
-            groups.entry(pl.order[i].rect).or_default().push(pl.order[i].pos);
+        if !pl.listed[i].overview {
+            groups.entry(pl.listed[i].rect).or_default().push(pl.listed[i].pos);
         }
     }
     let sequences: Vec<Value> = groups
@@ -1147,10 +1440,10 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
             json!({"crop": rect, "frames": ps, "consecutive": ps.windows(2).all(|w| w[1] == w[0] + 1), "steps": steps})
         })
         .collect();
-    let shown: BTreeSet<usize> = accepted.iter().map(|&i| pl.order[i].pos).collect();
-    let moment_json: Vec<Value> = ms.iter().enumerate().map(|(mi, m)| moment_report(&ix, mi, m, &shown, sel.as_ref(), &accepted, &pl)).collect();
+    let shown: BTreeSet<usize> = accepted.iter().map(|&i| pl.listed[i].pos).collect();
+    let moment_json: Vec<Value> = ms.iter().enumerate().map(|(mi, m)| moment_report(&cx, mi, m, &shown, &accepted, &pl)).collect();
     let next = next_window(&ix, &pl, &first_omitted, &ms);
-    let report_core = json!({
+    let mut core = json!({
         "retina_motion": SCHEMA,
         "preview": index::PREVIEW,
         "command": "motion query",
@@ -1158,12 +1451,12 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
         "index": {"file": file_name(&ipath), "status": if rebuilt.is_some() { "rebuilt" } else { "fresh" }, "bytes": ix_bytes, "format": index::FORMAT, "algorithm": ix.algorithm,
                   "settings": ix.settings, "coverage": ix.coverage, "rebuilt": rebuilt},
         "media": {"name": ix.source.media_name, "width": ix.media.width, "height": ix.media.height, "frames": n, "time_base": format!("{}/{}", ix.media.time_base[0], ix.media.time_base[1]),
-                  "first_pts_s": r6(ix.pts_s(0)), "end_s": r6(ix.end_s()), "median_interval_s": r6(median)},
+                  "first_pts_s": r6(ix.pts_s(0)), "end_s": r6(ix.end_s()), "median_interval_s": r6(median), "read_through_descriptor": super::pin::by_descriptor()},
         "query": {
             "window_s": q.window_s.map(|w| [w.0, w.1]), "frames": q.frames.map(|f| [f.0, f.1]), "action": q.action, "occurrence": q.occurrence,
             "animation": q.animation, "instance": q.instance, "object": q.object, "relative_ms": q.relative_ms.map(|r| [r.0, r.1]),
             "region": sel.as_ref().map(|s| json!({"id": s.id, "box": s.bbox, "source": s.source})),
-            "critical_s": q.critical_s.iter().map(|c| [c.0, c.1]).collect::<Vec<_>>(), "critical_frames": critical.iter().map(|c| [c.0, c.1]).collect::<Vec<_>>(),
+            "critical_s": q.critical_s.iter().map(|c| [c.0, c.1]).collect::<Vec<_>>(), "critical_frames": merge_iv(critical.clone()).iter().map(|c| [c.0, c.1]).collect::<Vec<_>>(),
             "include": q.include, "budget": {"max_images": q.max_images, "max_bytes": q.max_bytes},
         },
         "moments": moment_json,
@@ -1176,25 +1469,29 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
         "omitted": omitted,
         "omitted_total": omitted_total,
         "omitted_by_reason": omitted_by,
-        "candidates_total": pl.order.len(),
+        "candidates_total": pl.total,
+        "candidates_listed": pl.listed.len(),
+        "critical_frames_total": pl.critical_frames,
+        "candidates_note": format!("candidates are distinct (frame, crop) pairs; the first {} in rank order are ranked and listed with their reasons, the rest are counted, with the reason the budget's final state gives them", LIST_LIMIT),
         "next_window": next,
         "tokens": {"measured": false, "estimate": null, "why": "no model received these images; image token counts depend on the model's encoder and are measured apart, from a real request (RM-12)"},
         "claims": [
             "every image is a crop of a decoded frame at its original resolution, except the overview, which is the whole picture scaled down; no frame is blended, interpolated or skipped inside a listed sequence without being listed",
             "alerts, transitions, region boxes and action times come from the index: this query ran no detector",
             "an action or a run is placed on the media only through the index's alignment from two or more anchors; an unplaced one shows nothing",
+            "the index and the pixels come from the same held media file; a change made to it in place while the query ran fails the query",
         ],
     });
-    let mut core = report_core;
     let meta_bytes = std::cell::Cell::new(0u64);
-    let files: Vec<(String, Vec<u8>)> =
-        accepted.iter().zip(&evidence).map(|(&i, e)| (e["file"].as_str().unwrap_or_default().to_string(), sizes[&i].0.clone())).collect();
+    let files: Vec<(String, &Vec<u8>)> =
+        accepted.iter().zip(&evidence).map(|(&i, e)| (e["file"].as_str().unwrap_or_default().to_string(), &cache[&i])).collect();
     let core_for_file = core.clone();
+    index::tell(obs, index::Stage::BeforePublish);
     super::rm03::publish_new_as(&out, "retina-query", "images", |stage| {
         std::fs::create_dir(stage.join("images"))?;
         for (name, b) in &files {
             let p = stage.join(name);
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).with_context(|| format!("{}", p.display()))?;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&p).with_context(|| name.clone())?;
             std::io::Write::write_all(&mut f, b)?;
             f.sync_all()?;
         }
@@ -1204,6 +1501,8 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
         std::io::Write::write_all(&mut f, &meta)?;
         std::io::Write::write_all(&mut f, b"\n")?;
         f.sync_all()?;
+        // Last check before the move: the held files are still as read.
+        pins.check()?;
         Ok(Value::Null)
     })?;
     let t_write = t.elapsed().as_secs_f64();
@@ -1225,14 +1524,16 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
                                "note": "evidence.json holds this report without `metadata`, `output` and `cost`; its size is not part of the image budget"});
     core["output"] = json!({"dir": file_name(&out), "images_on_disk": disk_images, "image_bytes_on_disk": disk_bytes});
     core["cost"] = json!({
-        "stages_s": {"input_validation": r6(t_resolve), "hashing": r6(t_hash), "index_read": r6(t_read), "decode": r6(t_decode.max(0.0)), "encode": r6(t_encode),
-                     "detector": 0.0, "write": r6(t_write), "total": r6(t_all.elapsed().as_secs_f64())},
+        "stages_s": {"input_validation": r6(t_resolve), "hashing": r6(t_hash), "index_read": r6(t_read), "decode": r6((t_pass1 - t_encode).max(0.0)), "encode": r6(t_encode),
+                     "second_pass": r6(t_pass2), "detector": 0.0, "write": r6(t_write), "total": r6(t_all.elapsed().as_secs_f64())},
         "detector_s": 0.0,
         "media_bytes_hashed": cur.media.bytes,
         "index_bytes_read": ix_bytes,
         "decoded_samples": decoded_samples,
-        "decoded_samples_basis": "the samples the decoder's plan reads for the frames shown: each from the key picture before it",
+        "decoded_samples_basis": "the samples the decoder's plan reads for the frames encoded: each from the key picture before it (both passes)",
         "frames_delivered": delivered,
+        "images_encoded_again": reencoded,
+        "encoded_bytes_kept": cache_peak,
         "frames_total": n,
         "cpu_s": cpu.map(r6),
         "max_rss_kib": rss,
@@ -1240,7 +1541,9 @@ pub fn query(o: &Opts) -> Result<(Value, i32)> {
     Ok((core, 0))
 }
 
-fn moment_report(ix: &Index, mi: usize, m: &Moment, shown: &BTreeSet<usize>, sel: Option<&RegionSel>, accepted: &[usize], pl: &Plan) -> Value {
+fn moment_report(cx: &Ctx, mi: usize, m: &Moment, shown: &BTreeSet<usize>, accepted: &[usize], pl: &Plan) -> Value {
+    let ix = cx.ix;
+    let sel = cx.sel;
     let mut j = json!({"index": mi, "kind": m.kind, "key": m.key, "placement": m.placement});
     let Some((a, b)) = m.frames else {
         j["status"] = json!(if m.placement.get("status") == Some(&json!("outside")) { "outside" } else { "unplaced" });
@@ -1252,12 +1555,13 @@ fn moment_report(ix: &Index, mi: usize, m: &Moment, shown: &BTreeSet<usize>, sel
     j["pts_s"] = json!([r6(ix.pts_s(a)), r6(if b < ix.frames() { ix.pts_s(b) } else { ix.end_s() })]);
     j["window_s"] = json!(m.window_s.map(|w| [r6(w.0), r6(w.1)]));
     j["anchor"] = json!(m.anchor);
-    let in_w: Vec<usize> = shown.iter().copied().filter(|&k| a <= k && k < b).collect();
+    let in_w: Vec<usize> = shown.range(a..b).copied().collect();
+    let hit = |x0: usize, x1: usize| shown.range(x0..x1).next().is_some();
     let alerts: Vec<&index::Alert> = ix.alerts.iter().filter(|x| relevant(x, sel) && overlaps((a, b), (x.first, x.end))).collect();
-    let alerts_shown = alerts.iter().filter(|x| in_w.iter().any(|&k| x.first <= k && k < x.end)).count();
-    let trans: Vec<&index::Transition> = ix.transitions.iter().filter(|t| overlaps((a, b), (t.first, t.end))).collect();
-    let quiet_t: Vec<&&index::Transition> = trans.iter().filter(|t| !alerted(ix, t, sel)).collect();
-    let t_shown = |ts: &[&index::Transition]| ts.iter().filter(|t| in_w.iter().any(|&k| t.first.saturating_sub(1) <= k && k < t.end)).count();
+    let alerts_shown = alerts.iter().filter(|x| hit(x.first.max(a), x.end.min(b))).count();
+    let trans: Vec<(usize, &index::Transition)> = ix.transitions.iter().enumerate().filter(|(_, t)| overlaps((a, b), (t.first, t.end))).collect();
+    let t_hit = |t: &index::Transition| hit(t.first.saturating_sub(1).max(a), t.end.min(b));
+    let quiet_t: Vec<&(usize, &index::Transition)> = trans.iter().filter(|(ti, _)| !cx.alerted[*ti]).collect();
     let quiet_frames = (a..b).filter(|&k| k > 0 && ix.activity.changed[k] < index::ACTIVITY_MIN_PX).count();
     let mut by_class: BTreeMap<&str, usize> = BTreeMap::new();
     for x in &alerts {
@@ -1277,15 +1581,6 @@ fn moment_report(ix: &Index, mi: usize, m: &Moment, shown: &BTreeSet<usize>, sel
         .take(LISTED)
         .map(|h| json!({"frames": [h.first, h.end], "pause": h.pause, "cause": h.cause}))
         .collect();
-    let cov = |c: &index::Analysed, what: &str| -> Value {
-        if c.status == "not_run" {
-            json!({"status": "not_analysed", "why": c.why})
-        } else if b <= c.complete_until && b <= c.frames[1] {
-            json!({"status": "complete"})
-        } else {
-            json!({"status": "partial", "why": c.why.clone().unwrap_or_else(|| format!("{what} lists are complete only before frame {}", c.complete_until))})
-        }
-    };
     let region_cov = match sel {
         None => Value::Null,
         Some(s) => match s.ix {
@@ -1296,34 +1591,70 @@ fn moment_report(ix: &Index, mi: usize, m: &Moment, shown: &BTreeSet<usize>, sel
             }
         },
     };
-    let ids: BTreeSet<usize> = accepted.iter().filter(|&&i| pl.order[i].moments.contains(&mi)).copied().collect();
+    let ids = accepted.iter().filter(|&&i| pl.listed[i].moments.contains(&mi)).count();
     j["coverage"] = json!({
         "frames": b - a,
         "frames_shown": in_w.len(),
-        "shown": in_w,
-        "images": ids.len(),
+        "shown": in_w.iter().take(LISTED).collect::<Vec<_>>(),
+        "images": ids,
         "quiet_frames": quiet_frames,
-        "transitions": {"total": trans.len(), "shown": t_shown(&trans), "without_alerts": quiet_t.len(), "without_alerts_shown": t_shown(&quiet_t.iter().map(|t| **t).collect::<Vec<_>>())},
+        "transitions": {"total": trans.len(), "shown": trans.iter().filter(|(_, t)| t_hit(t)).count(), "without_alerts": quiet_t.len(),
+                        "without_alerts_shown": quiet_t.iter().filter(|(_, t)| t_hit(t)).count()},
         "alerts": {"total": alerts.len(), "shown": alerts_shown, "by_class": by_class},
         "timing_gaps": gaps,
         "holds": holds,
-        "alert_lists": {"track": cov(&ix.coverage.track, "motion track"), "cadence": cov(&ix.coverage.cadence, "motion cadence")},
+        "alert_lists": {"track": list_coverage(&ix.coverage.track, "motion track", a, b), "cadence": list_coverage(&ix.coverage.cadence, "motion cadence", a, b)},
         "region": region_cov,
-        "denominators": "frames: frames on screen in the window; shown: of them, frames with an image; transitions and alerts: those overlapping the window, shown when an image lies inside them",
+        "denominators": "frames: frames on screen in the window; shown: of them, frames with an image; transitions and alerts: those overlapping the window, shown when an image lies inside them (and inside the window)",
     });
     j
 }
 
+/// Whether a stage's lists are complete over frames [a, b): `complete`; `not_analysed` (the stage
+/// did not run, or the window lies wholly past the frames it analysed); `partial`, with every
+/// reason that applies: frames past its analysed range, and a list it cut.
+fn list_coverage(c: &index::Analysed, what: &str, a: usize, b: usize) -> Value {
+    if c.status == "not_run" {
+        return json!({"status": "not_analysed", "why": c.why});
+    }
+    if a >= c.frames[1] {
+        return json!({"status": "not_analysed", "why": format!("{what} analysed frames {}..{} only: this window lies wholly past them", c.frames[0], c.frames[1])});
+    }
+    let mut why = vec![];
+    if b > c.frames[1] {
+        why.push(format!("{what} analysed frames {}..{} only: frames from {} on were not analysed", c.frames[0], c.frames[1], c.frames[1]));
+    }
+    if b > c.complete_until && c.complete_until < c.frames[1] {
+        why.push(format!("{what} listed {} of {} entries: frames from {} on may hold unlisted entries", c.listed, c.total, c.complete_until));
+    }
+    if why.is_empty() {
+        json!({"status": "complete"})
+    } else {
+        json!({"status": "partial", "why": why.join("; ")})
+    }
+}
+
+/// The window to inspect next: the highest-ranked candidate left out, widened only by the other
+/// leading omissions within 8 frames of it, so that it stays one contiguous stretch.
 fn next_window(ix: &Index, pl: &Plan, first_omitted: &[usize], ms: &[Moment]) -> Value {
-    if !first_omitted.is_empty() {
-        let ps: Vec<usize> = first_omitted.iter().map(|&i| pl.order[i].pos).collect();
-        let (a, b) = (*ps.iter().min().unwrap(), *ps.iter().max().unwrap() + 1);
+    if let Some(&top) = first_omitted.first() {
+        let (mut a, mut b) = (pl.listed[top].pos, pl.listed[top].pos + 1);
+        let mut classes = BTreeSet::from([pl.listed[top].class]);
+        for &i in &first_omitted[1..] {
+            let p = pl.listed[i].pos;
+            if p + 8 >= a && p < b + 8 {
+                a = a.min(p);
+                b = b.max(p + 1);
+                classes.insert(pl.listed[i].class);
+            }
+        }
         return json!({"frames": [a, b], "pts_s": [r6(ix.pts_s(a)), r6(if b < ix.frames() { ix.pts_s(b) } else { ix.end_s() })],
-                      "why": "the highest-ranked evidence the budget left out", "classes": first_omitted.iter().map(|&i| pl.order[i].class).collect::<BTreeSet<_>>()});
+                      "why": "the highest-ranked evidence the budget left out, with the other leading omissions next to it", "classes": classes});
     }
     let end = ms.iter().filter_map(|m| m.frames.map(|f| f.1)).max();
     if let Some(e) = end {
-        if let Some(t) = ix.transitions.iter().find(|t| t.first >= e) {
+        let i = ix.transitions.partition_point(|t| t.first < e);
+        if let Some(t) = ix.transitions.get(i) {
             return json!({"frames": [t.first, t.end], "pts_s": [r6(ix.pts_s(t.first)), r6(if t.end < ix.frames() { ix.pts_s(t.end) } else { ix.end_s() })],
                           "why": "everything chosen was shown: the next transition after the window"});
         }
@@ -1380,4 +1711,59 @@ pub fn text(r: &Value) -> String {
     }
     s.push_str(&format!("omitted {}  next window {}\ntokens: not measured\n", r["omitted_total"], r["next_window"]["frames"]));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image whose PNG is exactly the limit fits; one byte less stops the encoder with a lower
+    /// bound, and never yields a cut-off file (the encoder may report success after its last
+    /// write was refused).
+    #[test]
+    fn a_png_fits_its_exact_size_and_not_one_byte_less() {
+        let mut img = Rgb::new(97, 61);
+        let mut x: u32 = 12345;
+        for b in img.data.iter_mut() {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            *b = (x >> 16) as u8;
+        }
+        let Png::Fits(full) = png_capped(&img, u64::MAX).unwrap() else { panic!("no cap") };
+        let n = full.len() as u64;
+        match png_capped(&img, n).unwrap() {
+            Png::Fits(b) => assert_eq!(b, full),
+            Png::Over(_) => panic!("the exact size must fit"),
+        }
+        for cap in [n - 1, n - 4, n - 12, n / 2, 67, 1, 0] {
+            match png_capped(&img, cap).unwrap() {
+                Png::Over(at_least) => assert_eq!(at_least, cap + 1),
+                Png::Fits(b) => panic!("cap {cap}: a {}-byte file escaped", b.len()),
+            }
+        }
+        let dec = png::Decoder::new(std::io::Cursor::new(full));
+        let mut r = dec.read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size()];
+        r.next_frame(&mut buf).unwrap();
+        assert_eq!(&buf[..img.data.len()], &img.data[..]);
+    }
+
+    #[test]
+    fn coverage_names_every_reason_that_applies() {
+        let c = index::Analysed { status: "partial".into(), frames: [0, 100], complete_until: 60, listed: 1000, total: 1500, why: None };
+        assert_eq!(list_coverage(&c, "t", 10, 50)["status"], "complete");
+        let cut = list_coverage(&c, "t", 50, 70);
+        assert!(cut["why"].as_str().unwrap().contains("listed 1000 of 1500") && !cut["why"].as_str().unwrap().contains("not analysed"));
+        let both = list_coverage(&c, "t", 90, 110);
+        assert!(both["why"].as_str().unwrap().contains("frames from 100 on were not analysed") && both["why"].as_str().unwrap().contains("listed 1000"));
+        assert_eq!(list_coverage(&c, "t", 100, 120)["status"], "not_analysed");
+        let mut nr = c.clone();
+        nr.status = "not_run".into();
+        assert_eq!(list_coverage(&nr, "t", 0, 10)["status"], "not_analysed");
+    }
+
+    #[test]
+    fn intervals_merge_when_they_touch_or_overlap() {
+        assert_eq!(merge_iv(vec![(5, 9), (0, 3), (3, 4), (8, 12), (20, 21)]), vec![(0, 4), (5, 12), (20, 21)]);
+        assert_eq!(merge_iv(vec![(0, 10); 16]), vec![(0, 10)]);
+    }
 }
