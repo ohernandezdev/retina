@@ -59,21 +59,21 @@ The development set is seed 1; there is no held-out seed. RM-12 owns the blind c
 
 ## Evaluation
 
-`python3 scripts/motion_rm05_eval.py --retina BUILD --work DIR` generates the set, indexes every scene twice (the second run must reuse the index), runs each query below twice as new processes, and counts the images and bytes each one left on disk. Wall time, CPU time and peak RSS are those of each process (`wait4`). The run below used the development build of `b808eea` on Linux x86-64 (16 threads), under a cap of 10 threads and 8 GiB, at load average 12 to 16 from other work. The times are therefore indicative only, not publishable timings. The frame counts, sizes and coverage do not depend on the load.
+`python3 scripts/motion_rm05_eval.py --retina BUILD --work DIR` generates the set, indexes every scene twice (the second run must reuse the index), runs each query below twice as new processes, and counts the images and bytes each one left on disk. Wall time, CPU time and peak RSS are those of each process (`wait4`). The run below used the release build of `c4b105f` on Linux x86-64 (16 threads), under a cap of 10 threads and 8 GiB, at load average 9 to 11 from other work. The times are therefore indicative only, not publishable timings. The frame counts, sizes and coverage do not depend on the load.
 
 ### Building and reusing the index
 
 | Scene | Frames | Build: wall s, CPU s, peak RSS MiB | Decoded frames (3 passes) | Index bytes | Reuse: wall s, CPU s |
 | --- | --- | --- | --- | --- | --- |
-| `portfolio-run-02` | 600 (640x360) | 10.2, 62.6, 228 | 1,800 | 56,791 | 0.003, 0.003 |
-| `long-run-720p` | 1,800 (1280x720) | 33.8, 198.1, 516 | 5,400 | 174,107 | 0.005, 0.006 |
-| `repeat-overlap` | 150 | 1.5, 8.4, 164 | 450 | 26,592 | 0.003, 0.003 |
-| `quiet-gaps` | 180 | 1.4, 8.0, 177 | 540 | 18,253 | 0.002, 0.002 |
-| `anchors-contradictory` | 60 | 0.5, 3.5, 96 | 180 | 7,192 | 0.002, 0.002 |
-| `anchors-one` | 60 | 0.6, 3.5, 96 | 180 | 7,254 | 0.002, 0.002 |
+| `portfolio-run-02` | 600 (640x360) | 8.9, 59.8, 243 | 1,800 | 56,791 | 0.003, 0.003 |
+| `long-run-720p` | 1,800 (1280x720) | 33.9, 192.9, 515 | 5,400 | 174,107 | 0.005, 0.006 |
+| `repeat-overlap` | 150 | 1.2, 8.1, 166 | 450 | 26,592 | 0.002, 0.002 |
+| `quiet-gaps` | 180 | 1.2, 8.0, 171 | 540 | 18,253 | 0.002, 0.002 |
+| `anchors-contradictory` | 60 | 0.5, 3.5, 96 | 180 | 7,192 | 0.002, 0.003 |
+| `anchors-one` | 60 | 0.5, 3.5, 97 | 180 | 7,254 | 0.002, 0.002 |
 | `bare-vfr-reorder` | 90 | 0.4, 1.9, 119 | 270 | 14,069 | 0.002, 0.002 |
 
-`motion track` is most of the build (for `long-run-720p`, 198 of its CPU seconds). One decode of every frame alone (`motion cadence`, for scale) took 0.18 CPU seconds on `portfolio-run-02` and 4.0 on `long-run-720p`.
+`motion track` is most of the build (for `long-run-720p`, 32 of its 34 wall seconds). One decode of every frame alone (`motion cadence`, for scale) took 0.19 CPU seconds on `portfolio-run-02` and 4.1 on `long-run-720p`.
 
 ### Queries
 
@@ -81,28 +81,62 @@ Each query ran twice, each time as a new process, with identical results. Decode
 
 | Query | Arguments | CPU s | Peak RSS MiB | Decoded samples | Images | Image bytes | Frames shown | Alerts shown | Transitions shown (without alerts) | Omitted | Next window |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| roadmap request | `--request request.json` | 0.12 | 54 | 40 of 600 | 3 of 3 | 133,254 of 750,000 | 3 of 24 | 1 of 1 | 1 of 1 (0 of 0) | 22 | [450, 456) |
-| late window, 720p | `long-run-720p --action reverse-scroll-1 --region title`, 3 images, 750,000 bytes | 0.19 | 114 | 40 of 1800 | 3 of 3 | 135,806 of 750,000 | 3 of 24 | 1 of 1 | 1 of 1 (0 of 0) | 22 | [1650, 1656) |
-| late time window, 720p | `long-run-720p --window 57.0..58.0`, 4 images, 2,000,000 bytes | 2.24 | 122 | 49 of 1800 | 3 of 4 | 1,589,651 of 2,000,000 | 2 of 31 | 0 of 0 | 1 of 1 (0 of 0) | 29 | [1712, 1716) |
-| late time window | `portfolio-run-02 --window 18.0..18.5`, 4 images | 0.46 | 53 | 16 of 600 | 4 of 4 | 670,937 of 2,000,000 | 3 of 16 | 0 of 0 | 1 of 1 (0 of 0) | 13 | [543, 547) |
-| late frames, region | `portfolio-run-02 --frames 560..580 --region title`, 6 images, 400,000 bytes | 0.12 | 55 | 40 of 600 | 6 of 6 | 223,994 of 400,000 | 5 of 20 | 0 of 0 | 1 of 1 (0 of 0) | 15 | [565, 571) |
-| run `1` | `repeat-overlap --animation card.open --instance 1`, 4 images | 0.05 | 43 | 28 of 150 | 4 of 4 | 91,855 | 3 of 22 | 0 of 0 | 1 of 1 (1 of 1) | 19 | [12, 16) |
-| run `"1"` | `--instance '"1"'`, 4 images | 0.05 | 41 | 48 of 150 | 4 of 4 | 91,802 | 3 of 22 | 0 of 0 | 1 of 1 (1 of 1) | 19 | [62, 66) |
-| overlapping runs | `repeat-overlap --animation toast.show`, 6 images | 0.04 | 42 | 50 of 150 | 6 of 6 | 95,903 | 5 of 32 and 2 of 32 | 0 of 0 | 1 of 1 each (1 of 1 each) | 37 | [92, 104) |
-| whole recording | `quiet-gaps`, 4 images | 0.13 | 43 | 48 of 180 | 4 of 4 | 132,124 | 4 of 180 | 3 of 3 | 3 of 4 (1 of 2) | 184 | [140, 161) |
-| quiet window | `quiet-gaps --window 1.5..3.0`, 3 images | 0.14 | 40 | 33 of 180 | 3 of 3 | 159,678 | 2 of 46 | 0 of 0 | 0 of 0 | 44 | [47, 50) |
-| reordered video | `bare-vfr-reorder/clip.mp4 --frames 0..12`, 6 images | 0.03 | 42 | 13 of 90 | 6 of 6 | 95,340 | 6 of 12 | 5 of 5 | 1 of 1 (0 of 0) | 8 | [2, 13) |
+| roadmap request | `--request request.json` | 0.12 | 55 | 40 of 600 | 3 of 3 | 133,309 of 750,000 | 3 of 24 | 1 of 1 | 1 of 1 (0 of 0) | 22 | [442, 460) |
+| late window, 720p | `long-run-720p --action reverse-scroll-1 --region title`, 3 images, 750,000 bytes | 0.18 to 0.21 | 113 to 118 | 40 of 1800 | 3 of 3 | 135,873 of 750,000 | 3 of 24 | 1 of 1 | 1 of 1 (0 of 0) | 22 | [1642, 1660) |
+| late time window, 720p | `long-run-720p --window 57.0..58.0`, 4 images, 2,000,000 bytes | 2.22 | 125 | 49 of 1800 | 3 of 4 | 1,589,983 of 2,000,000 | 2 of 31 | 0 of 0 | 1 of 1 (0 of 0) | 29 | [1712, 1728) |
+| late time window | `portfolio-run-02 --window 18.0..18.5`, 4 images | 0.46 | 54 | 16 of 600 | 4 of 4 | 671,119 of 2,000,000 | 3 of 16 | 0 of 0 | 1 of 1 (0 of 0) | 13 | [543, 556) |
+| late frames, region | `portfolio-run-02 --frames 560..580 --region title`, 6 images, 400,000 bytes | 0.12 | 56 | 40 of 600 | 6 of 6 | 224,105 of 400,000 | 5 of 20 | 0 of 0 | 1 of 1 (0 of 0) | 15 | [565, 580) |
+| run `1` | `repeat-overlap --animation card.open --instance 1`, 4 images | 0.05 | 45 | 28 of 150 | 4 of 4 | 91,927 | 3 of 22 | 0 of 0 | 1 of 1 (1 of 1) | 19 | [12, 28) |
+| run `"1"` | `--instance '"1"'`, 4 images | 0.05 | 38 to 44 | 48 of 150 | 4 of 4 | 91,874 | 3 of 22 | 0 of 0 | 1 of 1 (1 of 1) | 19 | [62, 78) |
+| overlapping runs | `repeat-overlap --animation toast.show`, 6 images | 0.04 | 43 | 50 of 150 | 6 of 6 | 96,013 | 5 of 32 and 2 of 32 | 0 of 0 | 1 of 1 each (1 of 1 each) | 37 | [92, 110) |
+| whole recording | `quiet-gaps`, 4 images | 0.13 to 0.14 | 44 | 48 of 180 | 4 of 4 | 132,197 | 4 of 180 | 3 of 3 | 3 of 4 (1 of 2) | 184 | [159, 163) |
+| quiet window | `quiet-gaps --window 1.5..3.0`, 3 images | 0.14 to 0.15 | 31 to 38 | 33 of 180 | 3 of 3 | 159,732 | 2 of 46 | 0 of 0 | 0 of 0 | 44 | [47, 63) |
+| reordered video | `bare-vfr-reorder/clip.mp4 --frames 0..12`, 6 images | 0.03 | 43 | 13 of 90 | 6 of 6 | 95,451 | 6 of 12 | 5 of 5 | 1 of 1 (0 of 0) | 7 | [0, 11) |
 | unplaceable action | `anchors-one --action tap-1` | 0.002 | 17 | 0 of 60 | 0 | 0 | unplaced | | | 0 | none |
 
 In every query, the images and bytes counted on disk equal the report and stay within both limits. `tokens.measured` is false everywhere.
 
+Against the run on `b808eea`, the frames, alerts, transitions and decoded samples are the same. Three things changed, each from a review fix:
+
+- Each image is 55 to 332 bytes larger. PNGs are now written in chunks of 64 KiB so that encoding can stop at the byte limit, and each chunk has its own header and checksum. The pixels are the same.
+- `next_window` covers the run of omissions within 8 frames of the top one, so it no longer stops in the middle of a group (for the roadmap request, [442, 460) instead of [450, 456)).
+- On `bare-vfr-reorder`, 7 candidates are omitted instead of 8. The frames before and after an alert or transition are taken only when they lie inside the moment's window, and frame 12 lies outside it.
+
 What the numbers show, and what they do not:
 
-- A query reads the index (at most 174 KB here) and decodes from the key picture before each frame it shows. For the late window of `long-run-720p`, that was 40 of the 1,800 samples and 0.19 CPU seconds, against 198 CPU seconds to build the index and 4.0 for one decode of every frame. With a key picture every 2 s, the decoded samples stay under one group of pictures plus the window, wherever the window is.
-- PNG encoding dominates a query's time when it shows whole 720p pictures (2.2 s for 3 images of about 530 KB in the late time window). A region crop costs far less.
+- A query reads the index (at most 174 KB here) and decodes from the key picture before each frame it shows. For the late window of `long-run-720p`, that was 40 of the 1,800 samples and about 0.2 CPU seconds, against 193 CPU seconds to build the index and 4.1 for one decode of every frame. With a key picture every 2 s, the decoded samples stay under one group of pictures plus the window, wherever the window is.
+- PNG encoding dominates a query's time when it shows whole 720p pictures (2.2 CPU seconds for 3 images of about 530 KB in the late time window). A region crop costs far less.
 - The alerts shown are the index's. On `bare-vfr-reorder`, the 5 alerts in frames 0 to 12 are timing gaps that `motion track` and `motion cadence` report for intervals of 1/15 s among intervals of 1/30 s. The scene is variable-rate by design and misses no frame. The index keeps those alerts as the earlier stages reported them.
-- On `quiet-gaps`, the reserve showed one of the two transitions without an alert (frames 11 to 41). The other (161 to 177) and one alerted transition were left out by the 4-image budget, and `next_window` names the highest-ranked omission.
+- On `quiet-gaps`, the reserve showed one of the two transitions without an alert (frames 11 to 41). The other (161 to 177) and one alerted transition were left out by the 4-image budget, and `next_window` covers the omissions around the highest-ranked one.
+
+### Bounds of a query
+
+These controls measure what a query costs when the limits are small or the requests are large. They are not part of the evaluation script. Every input is generated: deterministic noise at 1920x1080 (8 frames) and 3840x2160 (12 frames), encoded by Retina at 100 Mbit/s so that no picture compresses well, and a flat grey 64x64 recording of 20,000 frames at 50 fps. Each command ran once, as a new process under a cap of 6 GiB, with CPU time and peak RSS from `/usr/bin/time -v`. "Before" is `0e65233`, "after" is `c4b105f`. The 4K cases ran only on the new build, because the old one keeps every encoded image in memory.
+
+| Case | Arguments | Before: wall s, CPU s, peak RSS MiB | After: wall s, CPU s, peak RSS MiB | After: images and bytes on disk, bytes kept in memory |
+| --- | --- | --- | --- | --- |
+| 1080p noise, tiny | `--max-images 64 --max-bytes 1000` | 1.21, 1.69, 146 | 0.31, 0.74, 147 | 0 and 0, 0 kept |
+| 1080p noise, zero | `--max-images 0 --max-bytes 0` | 0.03, 0.00, 11 | 0.04, 0.00, 12 | 0 and 0, nothing decoded |
+| 1080p noise, exact | `--max-images 1 --max-bytes` the size of the first image | 1.17, 1.67, 149 | 0.22, 0.71, 142 | 1 image of exactly that size |
+| 1080p noise, one byte less | the same, minus 1 | 1.23, 1.68, 149 | 0.21, 0.70, 149 | 0 images |
+| 1080p noise, whole | `--max-images 64 --max-bytes 1073741824` | 1.30, 1.69, 166 | 1.15, 1.61, 149 | 9 images, 47,823,560 bytes, 47,823,560 kept |
+| 4K noise, tiny | `--max-images 64 --max-bytes 1000` | not run | 0.84, 3.78, 610 | 0 and 0, 0 kept |
+| 4K noise, exact and one byte less | as for 1080p | not run | 0.96, 3.74, 638 and 0.79, 3.80, 611 | 1 image of 138,456 bytes, then 0 |
+| 4K noise, whole | `--max-images 64 --max-bytes 1073741824` | not run | 12.19, 18.01, 1,060 | 13 images, 286,211,138 bytes, 47,731,608 kept (the rest encoded again when written) |
+| 20,000 frames, 16 critical windows | `--max-images 2` and `--critical 0..399` 16 times | 0.10, 0.07, 127 | 0.05, 0.01, 35 | 280 of 20,001 candidates listed, 19,950 critical frames counted once |
+| 20,000 frames, one critical window | `--max-images 2 --critical 0..399` | 0.04, 0.00, 36 | 0.06, 0.01, 36 | the same counts |
+
+What changed, and what did not:
+
+- Under a tiny byte limit, each PNG is encoded only until it passes the limit, and nothing that cannot fit is kept. For 1080p noise this cut the query's CPU time from 1.69 to 0.74 seconds. The rest is decoding and the colour conversion of the 8 frames.
+- The exact budget and the budget one byte smaller behave as before: the first is spent exactly, and the second shows nothing.
+- Before, 16 copies of one critical window used 127 MiB against 36 for one copy, and every count stopped at 513 candidates. Now the windows are merged and counted as intervals, so both cost the same and the count is exact (20,001: 19,950 critical frames, the overview and the ordered crops of the rest).
+- Peak memory does not shrink with the byte limit. For 4K noise it is about 0.6 GB with nothing written, and the decoder's working set and the pictures in flight account for most of it. Decoded pictures wait in a queue of at most 64 MiB. Encoded bytes are kept up to 64 MiB, and an accepted image past that is encoded again from its frame when it is written. A query's memory is therefore bounded by the decoder's own needs plus these two limits plus the image being encoded. It does not grow with the number of candidates, frames or windows.
+- Planning lists at most 280 candidates (64 images, 16 spare and 200 listed omissions) and stops after 4,000,000 steps. The total is counted without listing: critical frames and ordered crops as intervals per crop, explicit candidates once each.
+- A window past the frames `motion track` analysed is now `not_analysed`. Before, it was reported as `partial` with the cut list's reason only. For the 20,000-frame recording, the tracker analysed frames 0 to 18,000, and the window 390..391 s lies wholly past them.
 
 ### Acceptance criteria
 
-`cargo test --release -p retina --test motion_query` checks criteria 1 to 10 in separate processes of the command line, plus the library entry point in the test's own process. Every check passed on `b808eea`: the roadmap request (3 images, 133,254 bytes, frame 454 shown); reuse (40 samples, under 83, the index unchanged byte for byte, query CPU under a fifth of the build's); each invalidation with its reason, and fresh again after `motion index`; the budget grid on two scenes, counted on disk; pixels, order and timestamps of every image against `Case::draw` (mean error at most 4, under half the error against a neighbouring slot); typed and overlapping runs; time queries without a trace, refused action queries, unplaced actions; the reserve and protected critical windows; damaged indexes, traversing requests, an existing output, an input as index, a symbolic link, a held lock and a read-only output directory; and coverage counted against the frames shown. A temporary mutation that shifted every decoded frame by one position made the pixel checks fail, as they should.
+`cargo test --release -p retina --test motion_query` checks criteria 1 to 10 in separate processes of the command line, plus the library entry point in the test's own process. Every check passed on `b808eea`, and again on `c4b105f` after the review fixes: the roadmap request (3 images, 133,254 bytes, frame 454 shown); reuse (40 samples, under 83, the index unchanged byte for byte, query CPU under a fifth of the build's); each invalidation with its reason, and fresh again after `motion index`; the budget grid on two scenes, counted on disk; pixels, order and timestamps of every image against `Case::draw` (mean error at most 4, under half the error against a neighbouring slot); typed and overlapping runs; time queries without a trace, refused action queries, unplaced actions; the reserve and protected critical windows; damaged indexes, traversing requests, an existing output, an input as index, a symbolic link, a held lock and a read-only output directory; and coverage counted against the frames shown. A temporary mutation that shifted every decoded frame by one position made the pixel checks fail, as they should.
+
+`cargo test --release -p retina --test motion_query_safety` adds the review's cases: files a writer must not replace, damaged and stale indexes, concurrent writers, destinations that appear or change during a build, media swapped during a query or a build, tiny byte limits on 1080p noise, 16 long critical windows, picture sizes against the decoder (including a rotated video), and windows past the analysed range. On `0e65233`, six of the seven that run without the new library hooks fail. Three fail on behaviour: an unrelated file is replaced, a wrong picture size is accepted, and a window past the analysed range is reported `partial`. The other three fail because the report lacks the new fields. The concurrent-writers test passes on both builds, as it should.
