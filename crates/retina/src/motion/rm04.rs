@@ -116,6 +116,9 @@ pub struct Case {
     /// From a frame on, a rectangle `[x0, y0, x1, y1]` (media pixels, even) whose chroma is set to
     /// `[u, v]`: a change of colour only, the luma unchanged.
     pub chroma: Option<(usize, [usize; 4], [u8; 2])>,
+    /// Pixel noise: a deterministic, roughly Gaussian luma perturbation of this standard
+    /// deviation added to every pixel of every frame (0: none).
+    pub noise: f64,
 }
 
 /// Seed parameters: the development set (1) and a held-out variant (2) with every texture drawn
@@ -205,6 +208,7 @@ fn base(name: &'static str, category: &'static str, shots: Vec<Shot>, regions: V
         releases: vec![],
         claims: vec![],
         chroma: None,
+        noise: 0.0,
     }
 }
 
@@ -1469,6 +1473,69 @@ fn review_controls(p: P) -> Vec<Case> {
         c.claims.push(json!({"region": "r1", "run": "card.move#1", "status": "visible", "declared_s": 0.6, "visible_s": 0.6}));
         v.push(c);
     }
+    // Declared paths over time: a detour with unchanged endpoints, one frame declared three
+    // times, every frame declared twice, a frame declared with two different boxes, one frame
+    // off by a little more than the tolerance; a card that goes out and back, declared the same
+    // or still; and a noisy picture with rounded, jittered declarations.
+    let tri = |k: usize| 80.0 + 48.0 * (1.0 - (2.0 * (k as f64 - 8.0) / 18.0 - 1.0).abs()).clamp(0.0, 1.0);
+    let paths: [(&'static str, u8, u8); 8] = [
+        ("trace-path-detour", 0, 0),
+        ("trace-path-one-frame-thrice", 0, 1),
+        ("trace-path-each-frame-twice", 0, 2),
+        ("trace-path-conflicting-frame", 0, 3),
+        ("trace-path-one-frame-slightly-off", 0, 4),
+        ("trace-path-closed", 1, 5),
+        ("trace-path-closed-declared-still", 1, 6),
+        ("trace-path-noisy", 2, 7),
+    ];
+    for (name, pix, decl) in paths {
+        let xs = move |k: usize| if pix == 1 { tri(k) } else { lin(k) };
+        // The first group's pictures are those of `trace-boxes-agree`.
+        let (bg, ob) = [(244, 245), (260, 261), (262, 263)][pix as usize];
+        let mut c =
+            base(name, "trace", one_shot(bg_tex(p, bg), vec![layer("card", obj_tex(p, ob), [20.0, 20.0], Box::new(move |k, _| [xs(k) + dx, 90.0]))]), vec![]);
+        if pix == 2 {
+            c.noise = 3.0;
+        }
+        c.regions = vec![Reg { id: "r1", shot: 0, layer: "card", role: "target", target: Some("card") }];
+        let mut rows = vec![anim(8, true, "card.move", 1, "card", 0.6), end(26, "card.move", 1, false)];
+        let b = |x: f64, y: f64| Some([x - 20.0 + dx, y, 40.0, 40.0]);
+        for k in 0..48 {
+            match decl {
+                0 => rows.push(obj_row(k, "card", b(lin(k), if (14..=20).contains(&k) { 130.0 } else { 70.0 }), Some(true))),
+                1 => {
+                    if k == 14 {
+                        for _ in 0..3 {
+                            rows.push(obj_row(k, "card", b(lin(k), 70.0), Some(true)));
+                        }
+                    }
+                }
+                2 => {
+                    rows.push(obj_row(k, "card", b(lin(k), 70.0), Some(true)));
+                    rows.push(obj_row(k, "card", b(lin(k), 70.0), Some(true)));
+                }
+                3 => {
+                    rows.push(obj_row(k, "card", b(lin(k), 70.0), Some(true)));
+                    if k == 16 {
+                        rows.push(obj_row(k, "card", b(lin(k) + 12.0, 70.0), Some(true)));
+                    }
+                }
+                4 => rows.push(obj_row(k, "card", b(lin(k) + if k == 20 { 5.5 } else { 0.0 }, 70.0), Some(true))),
+                5 => rows.push(obj_row(k, "card", b(tri(k), 70.0), Some(true))),
+                6 => rows.push(obj_row(k, "card", b(80.0, 70.0), Some(true))),
+                _ => {
+                    // Whole pixels, and a deterministic jitter of up to one pixel either way.
+                    let j = |n: u64| (noise_at(1000 + k as u64, n) / 3.0).clamp(-1.0, 1.0).round();
+                    let bb = b(lin(k), 70.0).unwrap();
+                    rows.push(obj_row(k, "card", Some([(bb[0] + j(1)).round(), (bb[1] + j(2)).round(), 40.0, 40.0]), Some(true)));
+                }
+            }
+        }
+        rows.sort_by_key(|x| x["f"].as_u64().unwrap());
+        c.trace = Some(TraceSpec { rows, animations: vec!["card.move"], anchors: anchors.clone() });
+        c.claims.push(json!({"region": "r1", "run": "card.move#1", "status": "visible", "declared_s": 0.6, "visible_s": 0.6}));
+        v.push(c);
+    }
     v
 }
 
@@ -1622,6 +1689,19 @@ fn draw(case: &Case, k: usize) -> (Vec<f64>, Vec<f64>) {
     (px, vis)
 }
 
+/// A deterministic value of about unit standard deviation for frame `k`, pixel `i` (the sum of
+/// three uniform hashes, centred).
+fn noise_at(k: u64, i: u64) -> f64 {
+    let u = |j: u64| {
+        let mut h = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ j.wrapping_mul(0x1656_67B1_9E37_79F9);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 29;
+        (h >> 11) as f64 / (1u64 << 53) as f64
+    };
+    (u(1) + u(2) + u(3) - 1.5) * 2.0
+}
+
 fn yuv_of(px: &[f64], w: usize, h: usize) -> Yuv {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let y = px.iter().map(|&v| (16.0 + v * 219.0 / 255.0).round().clamp(16.0, 235.0) as u8).collect();
@@ -1699,6 +1779,13 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
     }
 
     let ms: Vec<i64> = case.times.iter().map(|t| (t * 1000.0).round() as i64).collect();
+    if case.noise > 0.0 {
+        for (k, px) in pics.iter_mut().enumerate() {
+            for (i, v) in px.iter_mut().enumerate() {
+                *v = (*v + case.noise * noise_at(k as u64, i as u64)).clamp(0.0, 255.0);
+            }
+        }
+    }
     let mut yuv: Vec<Yuv> = pics.iter().map(|p| yuv_of(p, case.w, case.h)).collect();
     if let Some((from, r, uv)) = case.chroma {
         for y in yuv.iter_mut().skip(from) {

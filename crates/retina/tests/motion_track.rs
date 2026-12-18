@@ -683,7 +683,11 @@ fn declared_boxes_and_curves_are_checked_on_pixels() {
     // The positions agree, but samples that declare the object hidden while it is seen
     // contradict the trace.
     assert_eq!(p["status"], "contradicts", "{p}");
-    assert_eq!((p["compared"].as_u64(), p["skipped"]["no_bbox_px"].as_u64(), p["declared_hidden_but_visible"].as_u64()), (Some(8), Some(8), Some(8)), "{p}");
+    assert_eq!(
+        (p["compared_frames"].as_u64(), p["skipped"]["no_bbox_px"].as_u64(), p["declared_hidden_but_visible_frames"].as_u64()),
+        (Some(8), Some(8), Some(8)),
+        "{p}"
+    );
     assert!(p["centre_error_px"]["median"].as_f64().unwrap() < 1.0, "{p}");
     assert!(p["why"].as_str().unwrap().contains("hidden"), "{p}");
     // Curves.
@@ -697,6 +701,76 @@ fn declared_boxes_and_curves_are_checked_on_pixels() {
     let x = cc("trace-curve-unknown-ease");
     assert_eq!(x["curve_check"]["status"], "not_compared", "{x}");
     assert_eq!(x["curve_check"]["ease"], "spring", "{x}");
+}
+
+/// Declared paths are compared with the observed one frame by frame over time: a detour with
+/// unchanged endpoints and a still declaration of an out-and-back motion contradict (in the claim
+/// and over the whole trace), with the offending frames; one frame declared three times is not
+/// enough; equal same-frame declarations collapse; different ones are a conflict, not an
+/// agreement; one frame slightly off is noted, not taken as a defect; a closed path is not
+/// still; a noisy picture with jittered whole-pixel declarations agrees. Declarations never
+/// change the pixel tracks.
+#[test]
+fn declared_paths_are_compared_over_time() {
+    let agree = run3("trace-boxes-agree", &[]);
+    let pos = |r: &Value| (r["claims"][0]["position_check"].clone(), r["declared_positions"][0].clone());
+    // A detour: interior frames 14 to 20, 60 px off; endpoints and median unchanged.
+    let r = run3("trace-path-detour", &[]);
+    assert_eq!(r["tracks"], agree["tracks"]);
+    for p in [pos(&r).0, pos(&r).1] {
+        assert_eq!(p["status"], "contradicts", "{p}");
+        let d = &p["deviations"][0];
+        assert_eq!((d["frames"].clone(), d["compared_frames"].as_u64(), d["proven"].as_bool()), (json!([14, 20]), Some(7), Some(true)), "{p}");
+        assert!((d["worst"]["distance_px"].as_f64().unwrap() - 60.0).abs() < 1.0, "{p}");
+        assert!(p["centre_error_px"]["median"].as_f64().unwrap() < 1.0, "{p}");
+    }
+    assert_eq!(pos(&r).0["coverage"]["compared_frames"], 19);
+    // One frame declared three times: one distinct frame cannot establish anything.
+    let r = run3("trace-path-one-frame-thrice", &[]);
+    assert_eq!(r["tracks"], agree["tracks"]);
+    for p in [pos(&r).0, pos(&r).1] {
+        assert_eq!(p["status"], "insufficient", "{p}");
+        assert_eq!((p["compared_frames"].as_u64(), p["same_frame_duplicates_collapsed"].as_u64()), (Some(1), Some(2)), "{p}");
+        assert!(p["path"].is_null(), "{p}");
+    }
+    // Every frame twice, identically: collapsed, consistent.
+    let (c, t) = pos(&run3("trace-path-each-frame-twice", &[]));
+    assert_eq!(
+        (c["status"].as_str(), c["compared_frames"].as_u64(), c["same_frame_duplicates_collapsed"].as_u64()),
+        (Some("consistent"), Some(19), Some(19)),
+        "{c}"
+    );
+    assert_eq!((t["status"].as_str(), t["compared_frames"].as_u64()), (Some("consistent"), Some(48)), "{t}");
+    // Two different boxes for one frame: a conflict, never an agreement.
+    let (c, t) = pos(&run3("trace-path-conflicting-frame", &[]));
+    for p in [c, t] {
+        assert_eq!((p["status"].as_str(), p["conflicting_frames"].as_u64()), (Some("conflicting_declarations"), Some(1)), "{p}");
+        assert_eq!(p["conflicts"][0]["frame"], 16, "{p}");
+    }
+    // One frame a little beyond the tolerance (under twice it): noted, not a contradiction.
+    let (c, _) = pos(&run3("trace-path-one-frame-slightly-off", &[]));
+    assert_eq!(
+        (c["status"].as_str(), c["deviations_total"].as_u64(), c["deviations"][0]["proven"].as_bool()),
+        (Some("consistent"), Some(1), Some(false)),
+        "{c}"
+    );
+    assert_eq!(c["deviations"][0]["frames"], json!([20, 20]), "{c}");
+    // Out and back: a closed path, not still; declared the same, or still with the same endpoints.
+    let closed = run3("trace-path-closed", &[]);
+    let still = run3("trace-path-closed-declared-still", &[]);
+    assert_eq!(closed["tracks"], still["tracks"]);
+    let (c, _) = pos(&closed);
+    assert_eq!(c["status"], "consistent", "{c}");
+    assert_eq!((c["path"]["observed"]["shape"].as_str(), c["path"]["declared"]["shape"].as_str()), (Some("closed"), Some("closed")), "{c}");
+    for p in [pos(&still).0, pos(&still).1] {
+        assert_eq!(p["status"], "contradicts", "{p}");
+        assert_eq!((p["path"]["observed"]["shape"].as_str(), p["path"]["declared"]["shape"].as_str()), (Some("closed"), Some("still")), "{p}");
+        assert!(p["deviations"][0]["worst"]["distance_px"].as_f64().unwrap() > 40.0, "{p}");
+    }
+    // Pixel noise and whole-pixel, jittered declarations.
+    let (c, t) = pos(&run3("trace-path-noisy", &[]));
+    assert_eq!((c["status"].as_str(), t["status"].as_str()), (Some("consistent"), Some("consistent")), "{c}\n{t}");
+    assert_eq!(c["deviations_total"].as_u64().unwrap_or(0), c["deviations"].as_array().unwrap().iter().filter(|d| d["proven"] == false).count() as u64, "{c}");
 }
 
 /// Many runs, gestures and object samples: exact totals, bounded lists, a bounded report.
@@ -725,6 +799,13 @@ fn large_traces_give_exact_totals_and_bounded_lists() {
         lines.push((f0, json!({"f": f0, "t": t(f0), "ev": "down", "pointer": i, "target": "card"})));
         lines.push((f0 + 1, json!({"f": f0 + 1, "t": t(f0 + 1), "ev": "up", "pointer": i})));
     }
+    // 210,000 object samples of the card (past the reader's 200,000 cap): every listed claim
+    // compares its own interval through the index, and says that samples were left out.
+    let n_obj = 210_000u64;
+    for i in 0..n_obj {
+        let f0 = i * 48 / n_obj;
+        lines.push((f0, json!({"f": f0, "t": t(f0), "ev": "obj", "obj": "card", "bbox_px": [100.0, 70.0, 40.0, 40.0], "vis": true})));
+    }
     lines.sort_by_key(|a| a.0);
     for (_, v) in lines {
         rows.push_str(&row(v));
@@ -743,6 +824,11 @@ fn large_traces_give_exact_totals_and_bounded_lists() {
     assert_eq!(r["claims_total"], n_runs);
     assert!(r["claims"].as_array().unwrap().len() <= 1000);
     assert_eq!(r["claims_by_status"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum::<u64>(), n_runs);
+    let pc = &r["claims"][0]["position_check"];
+    assert_eq!(pc["kept_samples_dropped_by_the_reader"], n_obj - 200_000, "{pc}");
+    assert!(pc["skipped"]["over_the_sample_limit"].as_u64().unwrap() > 0, "{pc}");
+    assert!(["partly_compared", "contradicts", "insufficient"].contains(&pc["status"].as_str().unwrap()), "{pc}");
+    assert_eq!(r["declared_positions"][0]["kept_samples_dropped_by_the_reader"], n_obj - 200_000);
     assert_eq!(r["releases_total"], n_presses);
     assert!(r["releases"].as_array().unwrap().len() <= 1000);
     assert_eq!(r["releases_by_status"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum::<u64>(), n_presses);
