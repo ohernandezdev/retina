@@ -74,7 +74,7 @@ pub(crate) struct Spec {
     pub(crate) bx: [f64; 4],
 }
 
-fn valid_name(s: &str) -> bool {
+pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 

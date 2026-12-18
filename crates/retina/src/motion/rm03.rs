@@ -1438,7 +1438,7 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
         write(&stage.join("labels").join("index.json"), (serde_json::to_string_pretty(&v)? + "\n").as_bytes())?;
         Ok(v)
     })();
-    finish(&stage, out, built, rename_exclusive)
+    finish(&stage, out, built, "labels", rename_exclusive)
 }
 
 /// Publishes a set that `build` writes into a staging directory at `out`, with the guarantees of
@@ -1447,6 +1447,12 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
 /// when complete, by one move that never replaces anything. Used by later synthetic sets
 /// (`motion-rm04`); [`generate`] itself is unchanged.
 pub(crate) fn publish_new(out: &Path, build: impl FnOnce(&Path) -> Result<Value>) -> Result<Value> {
+    publish_new_as(out, "retina-gen", "labels", build)
+}
+
+/// [`publish_new`] with the staging directory's tag (`.NAME.TAG-PID-K`) and the subdirectory
+/// whose permissions (those of a new directory there) the published directory takes.
+pub(crate) fn publish_new_as(out: &Path, tag: &str, mode_from: &'static str, build: impl FnOnce(&Path) -> Result<Value>) -> Result<Value> {
     let usage = |m: String| -> anyhow::Error { super::validate::UsageError(m).into() };
     match std::fs::symlink_metadata(out) {
         Ok(m) => {
@@ -1474,7 +1480,7 @@ pub(crate) fn publish_new(out: &Path, build: impl FnOnce(&Path) -> Result<Value>
     std::fs::create_dir_all(parent).with_context(|| format!("--out {}", out.display()))?;
     let mut k = 0u32;
     let stage = loop {
-        let p = parent.join(format!(".{name}.retina-gen-{}-{k}", std::process::id()));
+        let p = parent.join(format!(".{name}.{tag}-{}-{k}", std::process::id()));
         match create_private_dir(&p) {
             Ok(()) => break p,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && k < 1000 => k += 1,
@@ -1482,7 +1488,7 @@ pub(crate) fn publish_new(out: &Path, build: impl FnOnce(&Path) -> Result<Value>
         }
     };
     let built = build(&stage);
-    finish(&stage, out, built, rename_exclusive)
+    finish(&stage, out, built, mode_from, rename_exclusive)
 }
 
 /// Creates `p`, failing if anything is there; on Unix with mode 0700, so that while the set is
@@ -1498,8 +1504,8 @@ fn create_private_dir(p: &Path) -> std::io::Result<()> {
 /// Publishes the built set in `stage` at `out` with `rename` ([`publish`]), or, if building or
 /// publishing failed, removes `stage` (this run's private staging directory) and nothing else:
 /// never anything at `out`.
-fn finish(stage: &Path, out: &Path, built: Result<Value>, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Result<Value> {
-    let published = built.and_then(|v| publish(stage, out, rename).map(|_| v));
+fn finish(stage: &Path, out: &Path, built: Result<Value>, mode_from: &str, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Result<Value> {
+    let published = built.and_then(|v| publish(stage, out, mode_from, rename).map(|_| v));
     if published.is_err() {
         let _ = std::fs::remove_dir_all(stage);
     }
@@ -1511,12 +1517,13 @@ fn finish(stage: &Path, out: &Path, built: Result<Value>, rename: fn(&Path, &Pat
 /// is no other way of publishing: where the exclusive move is not available, nothing is
 /// published, and nothing at `to` is created, replaced or changed. On Unix the moved directory
 /// then gets, through a descriptor opened before the move (never by path, so never anything that
-/// replaced it), the permissions a new directory gets there: those its `labels` subdirectory got.
-fn publish(stage: &Path, to: &Path, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
+/// replaced it), the permissions a new directory gets there: those its `mode_from` subdirectory
+/// (`labels`, or `images` for `motion query`) got.
+fn publish(stage: &Path, to: &Path, mode_from: &str, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Result<()> {
     #[cfg(unix)]
     let (dir, mode) = {
         use std::os::unix::fs::PermissionsExt;
-        (std::fs::File::open(stage)?, std::fs::metadata(stage.join("labels"))?.permissions().mode() & 0o7777)
+        (std::fs::File::open(stage)?, std::fs::metadata(stage.join(mode_from))?.permissions().mode() & 0o7777)
     };
     rename(stage, to).map_err(|e| {
         let why = match e.kind() {
@@ -1725,14 +1732,14 @@ mod tests {
                 assert_eq!(std::fs::metadata(&stage).unwrap().permissions().mode() & 0o777, 0o700);
             }
             let before = (snapshot(&d.join("foreign.txt")), snapshot(to));
-            let e = finish(&stage, to, built(), rename_exclusive).unwrap_err();
+            let e = finish(&stage, to, built(), "labels", rename_exclusive).unwrap_err();
             assert!(format!("{e:#}").contains("something appeared there during the run"), "{e:#}");
             assert_eq!((snapshot(&d.join("foreign.txt")), snapshot(to)), before, "{}", to.display());
             assert!(!stage.exists() && !d.join("nowhere").exists());
         }
         let out = d.join("set");
         let stage = staged(&d, "new");
-        finish(&stage, &out, built(), rename_exclusive).unwrap();
+        finish(&stage, &out, built(), "labels", rename_exclusive).unwrap();
         assert!(!stage.exists());
         assert_eq!(std::fs::read(out.join("pan").join("clip.webm")).unwrap(), b"new");
         assert!(out.join("labels").join("index.json").is_file());
@@ -1761,11 +1768,11 @@ mod tests {
         let foreign = snapshot(&d.join("foreign.txt"));
         let out = d.join("set");
         let stage = staged(&d, "u");
-        let e = finish(&stage, &out, built(), |_, _| Err(std::io::ErrorKind::Unsupported.into())).unwrap_err();
+        let e = finish(&stage, &out, built(), "labels", |_, _| Err(std::io::ErrorKind::Unsupported.into())).unwrap_err();
         assert!(format!("{e:#}").contains("never published any other way"), "{e:#}");
         assert!(!out.exists() && !stage.exists());
         let stage = staged(&d, "b");
-        assert!(finish(&stage, &out, Err(anyhow::anyhow!("build failed")), rename_exclusive).is_err());
+        assert!(finish(&stage, &out, Err(anyhow::anyhow!("build failed")), "labels", rename_exclusive).is_err());
         assert!(!out.exists() && !stage.exists());
         #[cfg(unix)]
         if unsafe { libc::geteuid() } != 0 {
@@ -1774,7 +1781,7 @@ mod tests {
             std::fs::create_dir(&ro).unwrap();
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
             let stage = staged(&d, "r");
-            let e = finish(&stage, &ro.join("set"), built(), rename_exclusive).unwrap_err();
+            let e = finish(&stage, &ro.join("set"), built(), "labels", rename_exclusive).unwrap_err();
             assert!(format!("{e:#}").contains("the move failed"), "{e:#}");
             assert!(!stage.exists() && names(&ro).is_empty());
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1799,7 +1806,7 @@ mod tests {
                 .map(|st| {
                     s.spawn(|| {
                         gate.wait();
-                        finish(st, &out, built(), rename_exclusive).is_ok()
+                        finish(st, &out, built(), "labels", rename_exclusive).is_ok()
                     })
                 })
                 .collect();
