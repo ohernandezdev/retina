@@ -47,11 +47,11 @@ interaction, matches their units, and says for each whether a defect is `fixed`,
 | Status | Meaning |
 | --- | --- |
 | 0 | success. For `compare`: `fixed` or `unchanged` in every compared pair |
-| 1 | operational error: an input could not be read or decoded, a source changed while it was read, an output could not be written, the index lock stayed held |
+| 1 | operational error: an input that passed validation could not be read or decoded, a source changed while it was read, an output could not be written, the index lock stayed held |
 | 2 | bad arguments, including an existing `--out` |
-| 3 | an input session is invalid (`which` names the side for `compare`); checked before any index is built |
+| 3 | an input session is invalid (`which` names the side for `compare`); checked before any index is built. Media that `motion validate` finds truncated or undecodable is invalid (3); a decode failure after validation passed is operational (1) |
 | 10 | a confirmed regression in at least one pair |
-| 11 | insufficient evidence: a pair could not be settled, or some pairs were incomparable while others were compared; no confirmed regression |
+| 11 | insufficient evidence: a pair could not be settled, some pairs were incomparable while others were compared, or a warning withholds success (part of a recording was not examined); no confirmed regression |
 | 12 | incomparable: no pair could be compared; no confirmed regression |
 
 Precedence when outcomes are mixed: operational error (1, 2, 3), then regression (10), then
@@ -59,9 +59,31 @@ insufficient evidence (11), then incomparable (12), then fixed or unchanged (0).
 one pair is 10 whatever the others are, and a correction in one pair never hides an unsettled one.
 The overall rule, exactly: `regression` if any pair is a `new_regression`; else `insufficient_evidence`
 if any pair is insufficient, or some pairs are incomparable while others were compared; else
-`incomparable` if no pair could be compared (also a comparison with zero units, with the warning
-`no_units`); else `fixed` if any pair is fixed; else `unchanged`. `exit_status` in the report is the
+`insufficient_evidence` if a warning withholds success (below); else `incomparable` if no pair could be compared
+(also a comparison with zero units, with the warning `no_units`); else `fixed` if any pair is fixed; else `unchanged`.
+A regression that is independently supported (both recordings placed, covered, complete, no capture gap, the
+region's own path agreeing) stays exit 10 even when the comparison is incomplete elsewhere; the warnings are
+still listed. An incomplete comparison is never exit 0. `exit_status` in the report is the
 status the process returns; `outcome_basis` counts the pairs and items behind it.
+
+### Warnings
+
+`warnings[]` has `code`, `effect` and `message`. `effect` is `none` (information, the exit status is
+unchanged) or `withholds_success` (a would-be exit 0 becomes 11; a regression stays 10). A consumer treats
+any effect it does not know as `withholds_success`. The text output prints every warning.
+
+| Code | Effect | Meaning |
+| --- | --- | --- |
+| `no_units` | none | neither recording has a unit: nothing to compare (outcome `incomparable`) |
+| `units_not_compared` | withholds_success | units beyond the 500 kept per recording were not examined |
+| `units_not_listed` | none | `review` only: units beyond the 500 kept are not listed |
+| `findings_not_listed` | none | `review` only: more findings than the 200 listed |
+| `trace_truncated` | withholds_success | the index holds fewer trace rows than the trace has |
+| `events_outside_windows` | withholds_success | region events lie outside every unit window of a recording; the report counts them per side (`events.before/after`, with a few examples). Run `motion review` on that recording |
+
+Instance counts come from the whole trace, not from the units kept, so a group cut by the cap is never matched by
+position: equal totals are compared instance by instance up to the cap and the rest is `units_not_compared`;
+different totals are `repeat_count_differs`.
 
 ## What `compare` does
 
@@ -79,23 +101,33 @@ status the process returns; `outcome_basis` counts the pairs and items behind it
    `-250 ms .. +500 ms` around an action (`--relative-ms` changes it), and `-0.1 s .. longest run + 0.25 s`
    for a run. Real presentation times are used, so a clock offset or variable frame spacing does
    not change the answer. A window the recording does not cover is `insufficient_evidence`.
-5. **Items.** Alerts of the two windows are matched by class, region and time relative to the unit
-   (slop 2 frames). An item is `fixed` or `new_regression` only when all of this holds: the alert
-   has candidate status, no capture gap lies near it, the region's track covers the window and the
-   region is visible, the alignment is not poor (uncertainty at most 2 median frame intervals), and
-   the region's own path corroborates it (a continuity excess of at least max(6 px, 15 % of the region
-   size) for `position_jump`; hidden observations for `disappearance`, `transient_gap`,
-   `content_change`, `reappearance`). Any other class is `insufficient_evidence`. Otherwise the item is
-   `insufficient_evidence`, with the reason (`capture_gap`, `poor_alignment`, `no_corroboration`,
-   `window_not_covered`, `region_not_tracked`, `too_many_events`, ...). A pair is
-   `new_regression` if any item is, else `insufficient_evidence` if any is, else `fixed` if any is,
-   else `unchanged`.
+5. **Items.** Alerts of the two windows are matched by class, region and time relative to the unit within two
+   frames plus the placement uncertainty of both anchors. An unmatched item is `fixed` or `new_regression` only when
+   all of this holds, on **both** recordings: the window is covered (`window_not_recorded`), the region events are
+   complete (`alert_lists_incomplete`), the alignment is not poor (`alignment_poor`: a placement bound over 2 median
+   frame intervals), no capture gap lies near (`capture_gap`, `capture_gap_overlaps`), the event is a candidate
+   (`undetermined`); and, on the recording that does not show the event, the region is tracked, visible and
+   observed to the window's end (`region_not_tracked`, `region_not_visible`, `observations_incomplete`); and the
+   region's own path agrees (`not_corroborated`, `after_not_clean`, `before_not_clean`): a continuity excess of at
+   least max(6 px, 15 % of the region size) for `position_jump`, hidden observations for `disappearance`,
+   `transient_gap`, `content_change` and `reappearance`. Other classes and whole-picture events are
+   `no_independent_check`. Any pair-level reason (`window_not_recorded`, `alert_lists_incomplete`, `alignment_poor`,
+   `too_many_events`) also blocks `fixed` and `new_regression` for every item of that pair: such an item is
+   `insufficient_evidence` with the same reason, whichever side shows it. A pair is `new_regression` if any item is,
+   else `insufficient_evidence` if any is or a pair-level reason applies, else `fixed` if any is, else `unchanged`.
+   A pair can be `fixed` while another item of it is `unchanged`: the defect that stays is an item, and a consumer
+   that verifies a correction must look at every item (the reference consumer withholds on any `unchanged` item).
 6. **Elapsed time.** `pairs[].elapsed` compares the unit's trace duration and its visible-motion span
-   with a tolerance from the placement bounds and the frame interval. Status: `within_uncertainty`,
-   `slower`, `faster`, `unknown`. It is information; it never makes a regression or a fix alone.
+   with a tolerance from the placement bounds and the frame interval. Status: `within_uncertainty`, `slower`, `faster`,
+   `unknown`, or `inconsistent` (the trace duration and the visible motion disagree). A run with no end event has no
+   measured duration: `trace.status` is `unknown` and only the declared duration is reported (`declared_*_s`,
+   `end_event`). Visible motion is measured inside the unit's window: when the window starts or ends inside the motion
+   (`visible_motion.clipped`), its status is `unknown`, not `slower`; a run's window is long enough to hold the motion,
+   an action's window (default -250..+500 ms) often is not. Elapsed time is information; it never makes a regression
+   or a fix alone.
 7. **Trajectories.** `pairs[].trajectories[]` has, per region, `geometry` (displacement from the
    window start against time since the anchor, tolerance max(3 px, 7.5 % of size): `same`, `differs`,
-   `unknown`) and `continuity` (`continuous`, `discontinuous`, `unknown`) **as separate fields**,
+   `unknown`, or `incomparable` when the region is not tracked in both recordings) and `continuity` (`continuous`, `discontinuous`, `unknown`) **as separate fields**,
    and `initial` (offset of the starting state, reported apart). A global activity peak alone never
    validates a local change; no result rests on it.
 8. **Coverage.** `coverage.before` / `coverage.after` give `declared`, `seen`, `interrupted`,
@@ -115,15 +147,59 @@ and timestamps) and, with `--out`, `images` (`file`, `pos`, `pts_s`, `size`, `by
 ## Evidence and limits
 
 With `--out`, evidence images come from the RM-05 query and obey its limits. Defaults: top 4
-findings, 16 images, 2,000,000 bytes; ceilings 16 / 64 / 1 GiB. Omissions are listed in
-`evidence.omitted` and `missing_context`, never silent. Other bounds: 500 units per recording,
-64 items per pair (`too_many_events` beyond 256 anomalies in a window), 200 findings listed.
+findings, 16 images, 2,000,000 bytes; ceilings 16 / 64 / 1 GiB. **One budget covers every image of a
+run**: for `review`, all findings; for `compare`, every item and both recordings. The budget is handed out
+in priority order (new regressions, then insufficient, then fixed; for `review`, rank order) and each
+request receives its share of what is left, so the files on disk never exceed `--max-images` or
+`--max-bytes`, whatever the number (0, 1, odd or large). `evidence.images`, `evidence.bytes` and
+`evidence.budget` (what is left) are counted from the files written, and a test compares them with the disk.
+Anything that did not get images is listed in `evidence.omitted` with its `why` (`the image budget is 0`,
+`the aggregate image budget is used up`, `the aggregate byte budget is used up`, `beyond --top: no evidence
+requested`, or the query's own reason), and `missing_context` lists what the written strips lack. Other
+bounds: 500 units per recording, 64 items per pair (`too_many_events` beyond 256 anomalies in a window),
+200 findings listed.
 
 `--out` must not exist and must not lie inside an input directory; `review` writes `review.json` and
-`evidence/`, `compare` writes `compare.json` and `evidence/<unit>-<n>/{before,after}/`. The
-output is published whole or not at all. Inputs and any published evidence directory are not
-modified; the only write beside an input is the RM-05 index (`.retina-motion-index`, with its lock).
-A second process that wants the same index waits for the lock (up to 120 s) and then fails with exit 1.
+`evidence/`, `compare` writes `compare.json` and `evidence/<unit>-<n>/{before,after}/`. The path is
+resolved through its nearest existing ancestor before anything is created, so missing parents, links and
+aliases (`in/../in/x`, a link to the session) cannot hide it; a `..` below a missing directory, or a link that
+cannot be resolved, is refused (exit 2). The index paths are resolved the same way: two recordings that resolve
+to one index file (by path or by file identity), or an index path inside `--out`, are refused (exit 2). The
+output is published whole or not at all. Inputs and any published evidence directory are not modified; the
+only write beside an input is the RM-05 index (`.retina-motion-index`, with its lock). A second process that
+wants the same index waits for the lock (up to 120 s) and then fails with exit 1.
+
+## Reason codes and statuses
+
+`contract --json` lists them all (`reasons`, `statuses`, `warnings`); a test fails when a code or status is
+emitted that is not listed, listed that nothing emits, or listed but not documented here. An unknown code is read
+as the cautious reading of the outcome it comes with.
+
+Pair reasons (`pairs[].reasons`): `recording_differs`, `repeat_count_differs`, `run_id_differs`, `target_differs`
+(incomparable); `unit_missing_in_after`, `unit_missing_in_before`, `unit_unplaced`, `units_not_compared`,
+`trace_truncated` (insufficient evidence); `window_not_recorded`, `alert_lists_incomplete`, `alignment_poor`,
+`too_many_events`, `window_limited` (they also block every fix or regression in the pair).
+
+Item reasons (`items[].reasons`): `capture_gap_overlaps`, `capture_gap`, `undetermined`, `no_independent_check`,
+`not_corroborated`, `after_not_clean`, `before_not_clean`, `observations_incomplete`, `region_not_tracked`,
+`region_not_visible`, plus the pair reasons above when they block the item.
+
+Statuses: `elapsed.status` is `within_uncertainty`, `slower`, `faster`, `unknown` or `inconsistent`;
+`geometry.status` is `same`, `differs`, `unknown` or `incomparable`; the continuity comparison is `same`,
+`differs` or `unknown`, and each recording's continuity is `continuous`, `discontinuous` or `unknown`;
+`initial_state[].status` is `same`, `differs`, `missing_in_after` or `missing_in_before`; `differences[].effect`
+is `blocks_comparison`, `limits_claims` or `info`; evidence status is `written`, `error`, `none` or
+`not_requested`; coverage is `complete` or `unknown`; a warning's effect is `none` or `withholds_success`.
+
+## Verifying a correction
+
+`compare` answers what changed; whether a correction is verified is the consumer's decision, and the reference
+consumer (`scripts/motion_consumer.py verify`) is strict: exit 0 only when the outcome is `fixed` and every item
+is `fixed`, or the outcome is `unchanged` with no item on either side (both recordings clean), with no warning
+that has an effect and no pair left `insufficient_evidence` or `incomparable`. A regression is 20. Everything else is
+21 (withheld): a warning, insufficient evidence, an incomparable pair, a defect that persists (`unchanged` item), a
+fix beside a remaining defect. The report's own `outcome` stays `fixed` for such a mixed pair: the remaining defect
+is an `unchanged` item, listed.
 
 ## Examples
 

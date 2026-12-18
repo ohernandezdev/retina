@@ -31,15 +31,41 @@ def children():
     return r.ru_utime + r.ru_stime, r.ru_maxrss / 1024.0
 
 
-def score(label, code, doc):
+def drawn(root, name):
+    """Engine frames of the jumps the generator drew into a recording (its own truth file)."""
+    with open(os.path.join(root, "labels", name + ".json")) as f:
+        return [int(j["engine_frame"]) for j in json.load(f)["jumps"]]
+
+
+def score(label, code, doc, root, pair):
+    """Overall, exit and units must match; every expected item must be reported once, with the same
+    unit, region, class and outcome and frames within 2 of a drawn jump; an extra item may only claim
+    nothing (unchanged or insufficient_evidence)."""
     exp = label["expected"]
     units = {p["unit"]: p["outcome"] for p in doc.get("pairs", [])}
     bad = [u["unit"] for u in exp["units"] if units.get(u["unit"]) != u["outcome"]]
-    want = {(i["unit"], i["class"], i["outcome"]) for i in exp.get("items", [])}
-    got = [(p["unit"], i["class"], i["outcome"]) for p in doc.get("pairs", []) for i in p["items"]]
-    false_claims = [g for g in got if g[2] in ("fixed", "new_regression") and g not in want]
-    return {"overall": doc.get("outcome"), "exit": code, "units_ok": not bad, "bad_units": bad,
-            "false_claims": len(false_claims), "ok": doc.get("outcome") == exp["overall"] and code == exp["exit"] and not bad and not false_claims}
+    bad += ["unlisted:" + u for u in units if u not in {x["unit"] for x in exp["units"]}]
+    jb, ja = drawn(root, pair["before"].split("/")[-1]), drawn(root, pair["after"].split("/")[-1])
+    got = [(p["unit"], i) for p in doc.get("pairs", []) for i in p["items"]]
+    used, missing = set(), []
+    for want in exp.get("items", []):
+        hit = None
+        for k, (u, i) in enumerate(got):
+            if k in used or u != want["unit"] or i["class"] != want["class"] or i["region"] != want["region"] or i["outcome"] != want["outcome"]:
+                continue
+            after_side = want["outcome"] == "new_regression" or i.get("before") is None
+            f = (i.get("after") if after_side else i.get("before"))["frames"]
+            if any(f[0] - 2 <= t < f[1] + 2 for t in (ja if after_side else jb)):
+                hit = k
+                break
+        if hit is None:
+            missing.append(want["unit"] + " " + want["outcome"])
+        else:
+            used.add(hit)
+    extra_claims = [k for k, (u, i) in enumerate(got) if k not in used and i["outcome"] not in ("unchanged", "insufficient_evidence")]
+    return {"overall": doc.get("outcome"), "exit": code, "units_ok": not bad, "bad_units": bad, "missing_items": missing,
+            "false_claims": len(extra_claims),
+            "ok": doc.get("outcome") == exp["overall"] and code == exp["exit"] and not bad and not missing and not extra_claims}
 
 
 def main():
@@ -73,7 +99,7 @@ def main():
                 break
             row[phase] = {"wall_s": round(wall, 2), "cpu_s": round(c1 - c0, 2)}
             if phase == "warm":
-                row.update(score(label, code, doc))
+                row.update(score(label, code, doc, root, p))
                 row["peak_rss_mib_so_far"] = round(rss, 1)
         row.setdefault("ok", False)
         rows.append(row)
@@ -84,8 +110,8 @@ def main():
             if "error" in r:
                 print(r["pair"], "ERROR", r["error"])
                 continue
-            print("%s %-12s exit %-2s units %-4s false %d  cold %5.2fs warm %5.2fs cpu %5.2fs  %s" % (
-                r["pair"], r["overall"], r["exit"], "ok" if r["units_ok"] else "BAD", r["false_claims"], r["cold"]["wall_s"], r["warm"]["wall_s"], r["warm"]["cpu_s"], "ok" if r["ok"] else "MISMATCH"))
+            print("%s %-12s exit %-2s units %-4s missing %d false %d  cold %5.2fs warm %5.2fs cpu %5.2fs  %s" % (
+                r["pair"], r["overall"], r["exit"], "ok" if r["units_ok"] else "BAD", len(r["missing_items"]), r["false_claims"], r["cold"]["wall_s"], r["warm"]["wall_s"], r["warm"]["cpu_s"], "ok" if r["ok"] else "MISMATCH"))
     return 0 if all(r["ok"] for r in rows) else 1
 
 

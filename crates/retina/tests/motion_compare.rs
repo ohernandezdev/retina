@@ -92,7 +92,7 @@ fn copy_rec(name: &str, to: &str) -> PathBuf {
 fn the_set_is_complete_and_labels_stay_apart() {
     let dir = set();
     let pairs: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("pairs.json")).unwrap()).unwrap();
-    assert_eq!(pairs["pairs"].as_array().unwrap().len(), 16);
+    assert_eq!(pairs["pairs"].as_array().unwrap().len(), 17);
     // The neutral pair list names recordings only: no expectation.
     let text = pairs.to_string();
     for w in ["fixed", "regression", "expected", "outcome", "defect"] {
@@ -108,7 +108,7 @@ fn the_set_is_complete_and_labels_stay_apart() {
         }
         assert!(dir.join("labels").join(format!("{name}.json")).is_file());
     }
-    assert_eq!(rm06::expected().len(), 16);
+    assert_eq!(rm06::expected().len(), 17);
     // A second generation to the same path is refused and changes nothing.
     let o = run(&["gen", "--scenario", "motion-rm06", "--seed", "1", "--out", s(dir)]);
     assert_eq!(o.status.code(), Some(2));
@@ -116,7 +116,7 @@ fn the_set_is_complete_and_labels_stay_apart() {
     assert_eq!(o.status.code(), Some(2));
 }
 
-/// Criteria 1, 2 and 3 (outcomes, units, items) and the false-claim count, for all 16 pairs, by
+/// Criteria 1, 2 and 3 (outcomes, units, items) and the false-claim count, for all 17 pairs, by
 /// the matching rules of the README.
 #[test]
 fn every_pair_matches_the_frozen_truth() {
@@ -140,25 +140,22 @@ fn every_pair_matches_the_frozen_truth() {
         for it in x["items"].as_array().unwrap() {
             let unit = it["unit"].as_str().unwrap().split_once(':').map(|(k, rest)| format!("{k}:{rest}")).unwrap();
             // `run:card.slide#1` in the label is a unit key; the item list names the same key.
-            let hit = got.iter().position(|(u, g)| {
-                *u == unit && g["region"] == it["region"] && g["class"] == it["class"] && g["outcome"] == it["outcome"] && {
-                    let side = if it["outcome"] == "new_regression" { &g["after"] } else { &g["before"] };
-                    let f = &side["frames"];
+            let hit = got.iter().enumerate().position(|(i, (u, g))| {
+                !matched.contains(&i) && *u == unit && g["region"] == it["region"] && g["class"] == it["class"] && g["outcome"] == it["outcome"] && {
+                    // A new regression is placed by its after frames; everything else by the before frames.
+                    let after_side = it["outcome"] == "new_regression" || g["before"].is_null();
+                    let f = if after_side { &g["after"]["frames"] } else { &g["before"]["frames"] };
                     let (a0, a1) = (f[0].as_i64().unwrap(), f[1].as_i64().unwrap());
-                    let truth = if it["outcome"] == "new_regression" { &ja } else { &jb };
+                    let truth = if after_side { &ja } else { &jb };
                     truth.iter().any(|t| a0 - 2 <= *t && *t < a1 + 2)
                 }
-            });
-            // The capture-gap item has no drawn jump in the after recording; the before's matches.
-            let hit = hit.or_else(|| {
-                got.iter()
-                    .position(|(u, g)| *u == unit && g["class"] == it["class"] && g["outcome"] == it["outcome"] && it["outcome"] == "insufficient_evidence")
             });
             assert!(hit.is_some(), "{id}: expected item {it} not in {got:?}");
             matched.insert(hit.unwrap());
         }
         for (i, (u, g)) in got.iter().enumerate() {
-            if !matched.contains(&i) && (g["outcome"] == "fixed" || g["outcome"] == "new_regression") {
+            // An extra item is allowed only when it claims nothing (README: matching rules).
+            if !matched.contains(&i) && g["outcome"] != "insufficient_evidence" && g["outcome"] != "unchanged" {
                 false_claims += 1;
                 eprintln!("{id}: extra claim {u} {g}");
             }
@@ -382,9 +379,7 @@ fn review_finds_the_jump_and_its_evidence_matches_the_pixels() {
     // Counted on disk, apart from the report, and inside the limits.
     let disk: Vec<_> = std::fs::read_dir(out.join("evidence/F1/images")).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).collect();
     assert_eq!((disk.len(), disk.iter().sum::<u64>()), (n, bytes));
-    assert!(
-        bytes <= r["evidence"]["limits"]["per_finding_bytes"].as_u64().unwrap() && n as u64 <= r["evidence"]["limits"]["per_finding_images"].as_u64().unwrap()
-    );
+    assert!(bytes <= r["evidence"]["limits"]["max_bytes"].as_u64().unwrap() && n as u64 <= r["evidence"]["limits"]["max_images"].as_u64().unwrap());
     assert_eq!(r["evidence"]["images"], n);
     assert!(out.join("review.json").is_file());
     // The file equals the report, apart from its cost.
@@ -708,4 +703,552 @@ fn weak_alignment_and_many_units_are_limits_not_guesses() {
     assert_eq!(r["recordings"]["before"]["units"]["compared"], 500);
     assert!(r["recordings"]["before"]["units"]["total"].as_u64().unwrap() > 600);
     assert!(t.elapsed().as_secs() < 120);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixes after the independent review of 98fd2aa (R1-R6). Each test builds its own synthetic
+// variants from the generated set; the counterexamples are the reviewer's.
+// ---------------------------------------------------------------------------------------------
+
+/// Replaces a copy's anchors by `(engine_f, engine_s, media_pts_s)` triples with one uncertainty.
+fn set_anchors(d: &Path, triples: &[(u64, f64, f64)], unc: f64) {
+    edit_manifest(d, |m| {
+        m["anchors"] = Value::Array(
+            triples
+                .iter()
+                .map(|&(f, es, mp)| json!({"engine_f": f, "engine_s": es, "media_pts_s": mp, "reference": "synthetic", "uncertainty_s": unc}))
+                .collect(),
+        );
+    });
+}
+
+/// Rewrites a copy's trace rows.
+fn edit_events(d: &Path, f: impl FnOnce(Vec<Value>) -> Vec<Value>) {
+    let rows: Vec<Value> = std::fs::read_to_string(d.join("events.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let mut rows = f(rows);
+    rows.sort_by(|a, b| a["t"].as_f64().unwrap().partial_cmp(&b["t"].as_f64().unwrap()).unwrap());
+    std::fs::write(d.join("events.jsonl"), rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
+}
+
+/// `n` markers named `name` (or `m000..`) at engine frame 60, in engine order.
+fn add_markers(d: &Path, n: usize, name: Option<&str>) {
+    edit_events(d, |mut rows| {
+        for k in 0..n {
+            rows.push(json!({"f": 60, "t": 2.0, "ev": "marker", "name": name.map_or(format!("m{k:05}"), |s| s.to_string())}));
+        }
+        rows
+    });
+}
+
+const ALIGNED: [(u64, f64, f64); 2] = [(0, 0.0, 0.0), (89, 2.966666667, 2.966666667)];
+/// The true offset is 0; these anchors say 0.2 s and are honest about it (`uncertainty_s` 0.3).
+const SHIFTED: [(u64, f64, f64); 2] = [(15, 0.5, 0.7), (75, 2.5, 2.7)];
+
+fn no_claims(r: &Value) {
+    for (u, i) in all_items(r) {
+        assert!(i["outcome"] != "fixed" && i["outcome"] != "new_regression", "{u} {i}");
+    }
+    for p in r["pairs"].as_array().unwrap() {
+        assert!(p["outcome"] != "fixed" && p["outcome"] != "new_regression", "{p}");
+    }
+}
+
+/// R1: alignment, coverage and completeness limits bind both recordings at item and unit level.
+/// At 98fd2aa the first case was `regression` (10), the second had a `fixed` item and the third was
+/// `regression` although the after window was unplaced.
+#[test]
+fn poor_alignment_on_either_side_never_claims_a_fix_or_a_regression() {
+    // The same defect on both sides; the after anchors are shifted inside their declared bound.
+    let shifted = copy_rec("r04", "r1-after");
+    set_anchors(&shifted, &SHIFTED, 0.3);
+    let (code, r) = compare(&rec("r03"), &shifted, &[]);
+    assert_eq!(code, 11, "{r}");
+    no_claims(&r);
+    assert!(all_items(&r).iter().all(|(_, i)| i["outcome"] != "new_regression"));
+    // The mirror: the before anchors are shifted, the defect is still in the after recording.
+    let shifted_before = copy_rec("r04", "r1-before");
+    set_anchors(&shifted_before, &SHIFTED, 0.3);
+    let (code, r) = compare(&shifted_before, &rec("r04"), &[]);
+    assert_eq!(code, 11, "{r}");
+    no_claims(&r);
+    // A real regression, but the recording that shows it has poor anchors: it is not claimed.
+    let poor = copy_rec("r03", "r1-regress");
+    set_anchors(&poor, &ALIGNED, 0.5);
+    let (code, r) = compare(&rec("r01"), &poor, &[]);
+    assert_eq!(code, 11, "{r}");
+    no_claims(&r);
+    for p in r["pairs"].as_array().unwrap() {
+        assert!(codes(p).contains(&"alignment_poor".to_string()), "{p}");
+    }
+    // And a real fix, the recording that shows the defect has poor anchors.
+    let poor_before = copy_rec("r03", "r1-fix");
+    set_anchors(&poor_before, &ALIGNED, 0.5);
+    let (code, r) = compare(&poor_before, &rec("r01"), &[]);
+    assert_eq!(code, 11, "{r}");
+    no_claims(&r);
+    // Honest, tight anchors keep both verdicts: nothing is abstained from wholesale.
+    assert_eq!(pair("p01").0, 0);
+    assert_eq!(pair("p02").0, 10);
+}
+
+/// R2: a comparison that did not look at part of its input is never a success, and a group cut by
+/// a cap is never matched by position. At 98fd2aa these were all `unchanged` (0).
+#[test]
+fn an_incomplete_comparison_is_never_a_success() {
+    // 600 markers hide the run that holds the regression behind the unit cap.
+    let (b, a) = (copy_rec("r01", "r2-cap-b"), copy_rec("r03", "r2-cap-a"));
+    add_markers(&b, 600, None);
+    add_markers(&a, 600, None);
+    let (code, r) = compare(&b, &a, &[]);
+    assert_eq!(code, 11, "{r}");
+    let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap()).collect();
+    assert!(w.contains(&"units_not_compared") && w.contains(&"events_outside_windows"), "{w:?}");
+    assert!(r["warnings"].as_array().unwrap().iter().filter(|w| w["code"] != "no_units").all(|w| w["effect"] == "withholds_success"));
+    assert!(r["outcome_basis"]["withheld_by_warning"] == true);
+    // 20 000 taps on each side: cut to 500 each, never matched by position.
+    let (b, a) = (copy_rec("r01", "r2-tap-b"), copy_rec("r03", "r2-tap-a"));
+    add_markers(&b, 20_000, Some("tap"));
+    add_markers(&a, 20_000, Some("tap"));
+    let (code, r) = compare(&b, &a, &[]);
+    assert_eq!(code, 11, "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "units_not_compared"));
+    // The counts come from the whole trace: 20 000 against 19 999 is a count difference, not a match.
+    let (b, a) = (copy_rec("r01", "r2-cnt-b"), copy_rec("r01", "r2-cnt-a"));
+    add_markers(&b, 600, Some("tap"));
+    add_markers(&a, 601, Some("tap"));
+    let (code, r) = compare(&b, &a, &[]);
+    // Every pair that was kept is a count difference: nothing could be compared, which is not a success either.
+    assert_eq!(code, 12, "{r}");
+    assert!(r["pairs"].as_array().unwrap().iter().all(|p| codes(p) == vec!["repeat_count_differs".to_string()]), "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "units_not_compared"));
+    // Region events outside every unit window: the defect is in the after recording only, no unit covers it.
+    let (b, a) = (copy_rec("r01", "r2-out-b"), copy_rec("r03", "r2-out-a"));
+    for d in [&b, &a] {
+        edit_events(d, |rows| rows.into_iter().filter(|r| !r["ev"].as_str().unwrap().starts_with("anim_")).collect());
+    }
+    let (code, r) = compare(&b, &a, &[]);
+    assert_eq!(code, 11, "{r}");
+    let w = r["warnings"].as_array().unwrap().iter().find(|w| w["code"] == "events_outside_windows").unwrap_or_else(|| panic!("{r}"));
+    assert!(w["events"]["after"]["events"].as_u64().unwrap() >= 1, "{w}");
+    assert!(r["recordings"]["after"]["units"]["total"].is_u64());
+    // An independently supported regression survives truncation elsewhere: a `probe` marker kept under the
+    // cap holds the jump in its window, the 600 markers after it push the run out. Exit 10, warnings listed.
+    let (b, a) = (copy_rec("r01", "r2-prec-b"), copy_rec("r03", "r2-prec-a"));
+    for d in [&b, &a] {
+        edit_events(d, |mut rows| {
+            rows.push(json!({"f": 30, "t": 1.0, "ev": "marker", "name": "probe"}));
+            rows
+        });
+        add_markers(d, 600, None);
+    }
+    let (code, r) = compare(&b, &a, &[]);
+    assert_eq!(code, 10, "{r}");
+    assert_eq!(unit_of(&r, "marker:probe#1")["outcome"], "new_regression", "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "units_not_compared"), "{r}");
+    // The same pair with its windows intact is a regression, not withheld: precedence is documented.
+    assert_eq!(pair("p02").0, 10);
+    // Every frozen pair that is judged (fixed, unchanged, regression) is free of success-withholding
+    // warnings; the withheld ones (p07, p11) name the event nobody examined.
+    for e in rm06::expected().iter().filter(|e| ["fixed", "unchanged", "regression"].contains(&e["expected"]["overall"].as_str().unwrap())) {
+        let (_, r) = pair(e["pair"].as_str().unwrap());
+        assert!(r["warnings"].as_array().unwrap().iter().all(|w| w["effect"] == "none"), "{} {}", e["pair"], r["warnings"]);
+    }
+}
+
+/// The PNG files under a directory: (count, bytes).
+fn png_stats(d: &Path) -> (u64, u64) {
+    let (mut n, mut b) = (0, 0);
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&p) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "png") {
+                n += 1;
+                b += path.metadata().unwrap().len();
+            }
+        }
+    }
+    (n, b)
+}
+
+/// R3: one image and byte budget for every image of a run, both sides of a compare included, checked
+/// on disk and in the JSON, and omissions are explained. At 98fd2aa `--max-images 1` wrote 8 images.
+#[test]
+fn one_budget_covers_every_image_of_a_run() {
+    let (b, a) = (rec("r10"), rec("r11"));
+    for limit in [0usize, 1, 2, 3, 5, 7, 16] {
+        let out = tmp("motion_compare", &format!("r3-cmp-{limit}")).join("o");
+        let (code, r) = compare(&b, &a, &["--out", s(&out), "--top", "16", "--max-images", &limit.to_string()]);
+        assert_eq!(code, 10, "{r}");
+        let (n, bytes) = png_stats(&out);
+        assert!(n as usize <= limit, "limit {limit}: {n} images on disk");
+        assert_eq!(r["evidence"]["images"].as_u64().unwrap(), n, "limit {limit}: the report counts what is on disk");
+        assert_eq!(r["evidence"]["bytes"].as_u64().unwrap(), bytes, "limit {limit}");
+        let omitted = r["evidence"]["omitted"].as_array().unwrap();
+        if limit < 8 {
+            assert!(!omitted.is_empty(), "limit {limit}: omissions are reported");
+        }
+        for o in omitted {
+            assert!(o["why"].is_string(), "{o}");
+        }
+        if limit > 0 {
+            assert!(n >= 1, "limit {limit}: at least one image is written");
+        }
+    }
+    for limit in [0u64, 1, 7, 3_000, 20_000, 100_000] {
+        let out = tmp("motion_compare", &format!("r3-bytes-{limit}")).join("o");
+        let (code, r) = compare(&b, &a, &["--out", s(&out), "--top", "16", "--max-bytes", &limit.to_string()]);
+        assert_eq!(code, 10, "{r}");
+        let (n, bytes) = png_stats(&out);
+        assert!(bytes <= limit, "byte limit {limit}: {bytes} bytes on disk");
+        assert_eq!((r["evidence"]["images"].as_u64().unwrap(), r["evidence"]["bytes"].as_u64().unwrap()), (n, bytes));
+    }
+    // Review: findings share one budget as well. r06 has two findings.
+    for limit in [1usize, 2, 3, 7] {
+        let out = tmp("motion_compare", &format!("r3-rev-{limit}")).join("o");
+        let (code, r) = json_run(&["motion", "review", s(&rec("r06")), "--out", s(&out), "--max-images", &limit.to_string(), "--json"]);
+        assert_eq!(code, 0, "{r}");
+        let (n, bytes) = png_stats(&out);
+        assert!(n as usize <= limit, "review limit {limit}: {n}");
+        assert_eq!((r["evidence"]["images"].as_u64().unwrap(), r["evidence"]["bytes"].as_u64().unwrap()), (n, bytes));
+        if limit == 1 {
+            assert!(r["evidence"]["omitted"].as_array().unwrap().iter().any(|o| o["why"].as_str().unwrap().contains("budget")), "{}", r["evidence"]);
+        }
+    }
+}
+
+/// R6: an `--out` inside an input, however it is spelled, is refused before anything is created; the
+/// index paths cannot alias each other or sit inside the output; a valid external path still works.
+#[test]
+fn nested_outputs_are_refused_before_anything_is_created() {
+    let root = tmp("motion_compare", "r6");
+    let (inp, other) = (copy_rec("r03", "r6-in"), copy_rec("r01", "r6-other"));
+    // Before any run: nothing but the three files.
+    let snapshot = |d: &Path| -> Vec<(String, u64, Vec<u8>)> { tree(d) };
+    let (s_in, s_other) = (snapshot(&inp), snapshot(&other));
+    let list = |d: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    let (l_in, l_other) = (list(&inp), list(&other));
+    let parent = inp.parent().unwrap().to_path_buf();
+    let l_parent = list(&parent);
+    // A link to the session, and a link that dangles.
+    let link = root.join("link-to-session");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&inp, &link).unwrap();
+    let dangling = root.join("dangling");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("nowhere"), &dangling).unwrap();
+    let mut bad: Vec<PathBuf> = vec![
+        inp.join("sub").join("out"),                                       // missing parent
+        inp.join("a").join("b").join("c"),                                 // several missing ancestors
+        inp.join("..").join(inp.file_name().unwrap()).join("x").join("y"), // an alias through `..`
+        other.join("deep").join("out"),
+    ];
+    #[cfg(unix)]
+    {
+        bad.push(link.join("new"));
+        bad.push(link.join("new").join("deeper"));
+        bad.push(dangling.join("out"));
+    }
+    for o in &bad {
+        if !o.starts_with(&other) {
+            let (c, r) = json_run(&["motion", "review", s(&inp), "--out", s(o), "--json"]);
+            assert_eq!(c, 2, "review --out {}: {r}", o.display());
+        }
+        let (c, r) = compare(&inp, &other, &["--out", s(o)]);
+        assert_eq!(c, 2, "compare --out {}: {r}", o.display());
+    }
+    // Nothing was created, nothing changed, no index was built (the check runs before the index).
+    assert_eq!(list(&inp), l_in);
+    assert_eq!(list(&other), l_other);
+    assert_eq!(snapshot(&inp), s_in);
+    assert_eq!(snapshot(&other), s_other);
+    assert_eq!(list(&parent), l_parent);
+    assert!(!inp.join("sub").exists() && !other.join("deep").exists());
+    // A `..` below a missing directory cannot be resolved: refused as well.
+    let tricky = inp.join("missing").join("..").join("..").join("elsewhere");
+    let (c, _) = json_run(&["motion", "review", s(&inp), "--out", s(&tricky), "--json"]);
+    assert_eq!(c, 2);
+    // Index paths: the same file spelled two ways, and an index inside --out.
+    let idx_a = other.join(".retina-motion-index");
+    let alias = other.join("..").join(other.file_name().unwrap()).join(".retina-motion-index");
+    let (c, r) = compare(&inp, &other, &["--before-index", s(&alias)]);
+    assert_eq!(c, 2, "{r}");
+    let (c, r) = compare(&inp, &other, &["--before-index", s(&idx_a), "--after-index", s(&alias)]);
+    assert_eq!(c, 2, "{r}");
+    let out = root.join("fresh");
+    let (c, r) = compare(&inp, &other, &["--out", s(&out), "--before-index", s(&out.join("idx"))]);
+    assert_eq!(c, 2, "{r}");
+    assert!(!out.exists());
+    assert_eq!(list(&inp), l_in);
+    // A valid destination outside both inputs works, parents created, inputs untouched but for the index.
+    let ok = root.join("new-parent").join("deeper").join("out");
+    let (c, r) = compare(&inp, &other, &["--out", s(&ok)]);
+    assert_eq!(c, r["exit_status"].as_i64().unwrap() as i32, "{r}");
+    assert_eq!(c, 0, "r03 -> r01 is a fix: {r}");
+    assert!(ok.join("compare.json").is_file(), "{r}");
+    let ok2 = root.join("rv").join("out");
+    let (c, _) = json_run(&["motion", "review", s(&inp), "--out", s(&ok2), "--json"]);
+    assert_eq!(c, 0);
+    assert!(ok2.join("review.json").is_file());
+    let mut after = list(&inp);
+    after.retain(|f| f != ".retina-motion-index" && f != ".retina-motion-index.lock");
+    assert_eq!(after, l_in);
+    assert_eq!(std::fs::read(inp.join("session.json")).unwrap(), s_in.iter().find(|f| f.0 == "session.json").unwrap().2);
+}
+
+/// Runs the standalone consumer (documented CLI and JSON only) on two recordings.
+fn consumer_verify(before: &Path, after: &Path) -> (i32, Value) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/motion_consumer.py");
+    let o = std::process::Command::new("python3")
+        .args(["-I", s(&script), "--retina", BIN, "verify", s(before), s(after)])
+        .output()
+        .expect("python3 is needed for the consumer tests");
+    let text = String::from_utf8_lossy(&o.stdout);
+    let v = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("consumer: {e}: {text} {}", String::from_utf8_lossy(&o.stderr)));
+    (o.status.code().unwrap_or(-1), v)
+}
+
+/// R4: `verify` says "verified" only for a genuine fix or a clean pair. At 98fd2aa the same defect on
+/// both sides, and a warned or unresolved comparison, were verified (0).
+#[test]
+fn the_consumer_withholds_unless_the_correction_is_real() {
+    let (code, v) = consumer_verify(&rec("r03"), &rec("r01"));
+    assert_eq!((code, v["verified"].clone()), (0, json!(true)), "{v}");
+    let (code, v) = consumer_verify(&rec("r01"), &rec("r02"));
+    assert_eq!((code, v["verified"].clone()), (0, json!(true)), "clean unchanged: {v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 0);
+    let (code, v) = consumer_verify(&rec("r01"), &rec("r03"));
+    assert_eq!(code, 20, "{v}");
+    // The same defect on both sides: unchanged is not a correction.
+    let (code, v) = consumer_verify(&rec("r03"), &rec("r04"));
+    assert_eq!(code, 21, "{v}");
+    assert!(v["withheld"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("defect_persists")), "{v}");
+    // A fix beside a defect that stays.
+    let (code, v) = consumer_verify(&rec("r18"), &rec("r11"));
+    assert_eq!(code, 21, "{v}");
+    let outcomes: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["outcome"].as_str().unwrap()).collect();
+    assert!(outcomes.contains(&"fixed") && outcomes.contains(&"unchanged"), "{v}");
+    // The negative control and an incomparable pair.
+    assert_eq!(consumer_verify(&rec("r03"), &rec("r06")).0, 21);
+    assert_eq!(consumer_verify(&rec("r01"), &rec("r05")).0, 21);
+    // A warning withholds, even when every listed item looks like a fix or a clean pair.
+    let (b, a) = (copy_rec("r01", "c-out-b"), copy_rec("r03", "c-out-a"));
+    for d in [&b, &a] {
+        edit_events(d, |rows| rows.into_iter().filter(|r| !r["ev"].as_str().unwrap().starts_with("anim_")).collect());
+    }
+    let (code, v) = consumer_verify(&b, &a);
+    assert_eq!(code, 21, "{v}");
+    assert!(v["withheld"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("warning:")), "{v}");
+    // Poor anchors are never a regression for the consumer either (R1, at 98fd2aa: 20).
+    let shifted = copy_rec("r04", "c-shifted");
+    set_anchors(&shifted, &SHIFTED, 0.3);
+    assert_eq!(consumer_verify(&rec("r03"), &shifted).0, 21);
+}
+
+/// R5 (M2, M3): a run with no end event has no measured duration, and a window that clips the motion
+/// does not measure it.
+#[test]
+fn elapsed_time_says_what_it_did_not_measure() {
+    // No `anim_end` in the after run: the declared duration is reported, never compared.
+    let no_end = copy_rec("r01", "m2");
+    edit_events(&no_end, |rows| rows.into_iter().filter(|r| r["ev"] != "anim_end").collect());
+    let (_, r) = compare(&rec("r01"), &no_end, &[]);
+    let run = unit_of(&r, "run:card.slide#1");
+    assert_eq!(run["elapsed"]["trace"]["status"], "unknown", "{run}");
+    assert!(run["elapsed"]["trace"]["declared_after_s"].is_number(), "{run}");
+    assert_eq!(run["elapsed"]["trace"]["end_event"], json!({"before": true, "after": false}));
+    // The tap 5 frames later on identical pictures: its window clips the motion, so its extent is unknown.
+    let late = copy_rec("r01", "m3");
+    edit_events(&late, |rows| {
+        rows.into_iter()
+            .map(|mut r| {
+                if r["ev"] == "marker" {
+                    r["f"] = json!(r["f"].as_u64().unwrap() + 5);
+                    r["t"] = json!(r["t"].as_f64().unwrap() + 5.0 / 30.0);
+                }
+                r
+            })
+            .collect()
+    });
+    let (_, r) = compare(&rec("r01"), &late, &[]);
+    let tap = unit_of(&r, "marker:tap#1");
+    let vm = &tap["elapsed"]["visible_motion"];
+    if vm["status"] != "unknown" {
+        panic!("the tap window clips the slide: {vm}");
+    }
+    assert!(vm["clipped"]["before"] == true || vm["clipped"]["after"] == true, "{vm}");
+    // The run window holds the whole motion: measured, and the same on identical pictures.
+    let run = unit_of(&r, "run:card.slide#1");
+    assert_eq!(
+        run["elapsed"]["visible_motion"]["clipped"],
+        json!({"before": false, "after": false, "note": run["elapsed"]["visible_motion"]["clipped"]["note"]})
+    );
+    assert_eq!(run["elapsed"]["status"], "within_uncertainty", "{run}");
+}
+
+fn strs(v: &Value) -> BTreeSet<String> {
+    match v {
+        Value::Array(a) => a.iter().map(|x| x.as_str().unwrap().to_string()).collect(),
+        Value::Object(o) => o.keys().cloned().collect(),
+        _ => panic!("{v}"),
+    }
+}
+
+/// R5: every code and status the commands emit is listed by `contract --json`, and every listed
+/// code and exit status is documented. At 98fd2aa the documents named codes that did not exist and
+/// missed `inconsistent` and `incomparable`.
+#[test]
+fn every_emitted_value_is_in_the_contract_and_the_docs() {
+    let (code, c) = json_run(&["motion", "contract", "--json"]);
+    assert_eq!(code, 0);
+    let mut reports: Vec<Value> = rm06::expected().iter().map(|e| pair(e["pair"].as_str().unwrap()).1).collect();
+    let (b, a) = (copy_rec("r01", "k-out-b"), copy_rec("r03", "k-out-a"));
+    for d in [&b, &a] {
+        edit_events(d, |rows| rows.into_iter().filter(|r| !r["ev"].as_str().unwrap().starts_with("anim_")).collect());
+    }
+    reports.push(compare(&b, &a, &[]).1);
+    let shifted = copy_rec("r04", "k-shifted");
+    set_anchors(&shifted, &SHIFTED, 0.3);
+    reports.push(compare(&rec("r03"), &shifted, &[]).1);
+    reports.push(compare(&shifted, &rec("r04"), &[]).1);
+    let (cap_b, cap_a) = (copy_rec("r01", "k-cap-b"), copy_rec("r03", "k-cap-a"));
+    add_markers(&cap_b, 600, None);
+    add_markers(&cap_a, 600, None);
+    reports.push(compare(&cap_b, &cap_a, &[]).1);
+    let no_end = copy_rec("r01", "k-noend");
+    edit_events(&no_end, |rows| rows.into_iter().filter(|r| r["ev"] != "anim_end").collect());
+    reports.push(compare(&rec("r01"), &no_end, &[]).1);
+    let one = copy_rec("r01", "k-one");
+    set_anchors(&one, &ALIGNED[..1], 0.002);
+    reports.push(compare(&rec("r03"), &one, &[]).1);
+    let out = tmp("motion_compare", "k-evidence").join("o");
+    reports.push(compare(&rec("r10"), &rec("r11"), &["--out", s(&out), "--max-images", "3"]).1);
+    reports.push(compare(&rec("r03"), &rec("r06"), &[]).1);
+
+    let (mut pair_codes, mut item_codes, mut elapsed, mut geometry, mut cont, mut cont_cmp, mut initial, mut effects, mut wcodes, mut weffects, mut ev) = (
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    let mut outcomes = BTreeSet::new();
+    let code_of = |v: &Value| -> Vec<String> { v["reasons"].as_array().into_iter().flatten().map(|x| x["code"].as_str().unwrap().to_string()).collect() };
+    for r in &reports {
+        outcomes.insert(r["outcome"].as_str().unwrap().to_string());
+        for d in r["differences"].as_array().unwrap() {
+            effects.insert(d["effect"].as_str().unwrap().to_string());
+        }
+        for i in r["initial_state"].as_array().unwrap() {
+            initial.insert(i["status"].as_str().unwrap().to_string());
+        }
+        for w in r["warnings"].as_array().unwrap() {
+            wcodes.insert(w["code"].as_str().unwrap().to_string());
+            weffects.insert(w["effect"].as_str().unwrap().to_string());
+        }
+        for p in r["pairs"].as_array().unwrap() {
+            outcomes.insert(format!("pair:{}", p["outcome"].as_str().unwrap()));
+            pair_codes.extend(code_of(p));
+            if let Some(e) = p["elapsed"]["status"].as_str() {
+                elapsed.insert(e.to_string());
+            }
+            for t in p["trajectories"].as_array().into_iter().flatten() {
+                geometry.insert(t["geometry"]["status"].as_str().unwrap().to_string());
+                cont_cmp.insert(t["continuity"]["status"].as_str().unwrap().to_string());
+                for side in ["before", "after"] {
+                    if let Some(c) = t["continuity"][side]["status"].as_str() {
+                        cont.insert(c.to_string());
+                    }
+                }
+            }
+            for i in p["items"].as_array().unwrap() {
+                item_codes.extend(code_of(i));
+                outcomes.insert(format!("pair:{}", i["outcome"].as_str().unwrap()));
+                for side in ["before", "after"] {
+                    if let Some(s) = i["evidence"][side]["status"].as_str() {
+                        ev.insert(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let listed = |k: &str, sub: &str| strs(&c["reasons"][k]).union(&strs(&c["reasons"][sub])).cloned().collect::<BTreeSet<_>>();
+    let _ = listed;
+    let (lp, li) = (strs(&c["reasons"]["pair"]), strs(&c["reasons"]["item"]));
+    // A pair-level reason can be copied into an item (it blocks the claim there).
+    for code in &pair_codes {
+        assert!(lp.contains(code), "pair reason `{code}` is not in the contract");
+    }
+    for code in &item_codes {
+        assert!(li.contains(code) || lp.contains(code), "item reason `{code}` is not in the contract");
+    }
+    let st = &c["statuses"];
+    for (found, key) in [
+        (&elapsed, "elapsed"),
+        (&geometry, "geometry"),
+        (&cont_cmp, "continuity_comparison"),
+        (&cont, "continuity"),
+        (&initial, "initial_state"),
+        (&effects, "difference_effect"),
+        (&ev, "evidence"),
+        (&weffects, "warning_effect"),
+    ] {
+        let want = strs(&st[key]);
+        for f in found {
+            assert!(want.contains(f), "{key} `{f}` is emitted but not in the contract ({want:?})");
+        }
+    }
+    let mut wl = strs(&c["warnings"]);
+    wl.remove("rule");
+    for w in &wcodes {
+        assert!(wl.contains(w), "warning `{w}` is not in the contract");
+    }
+    let pair_enum = strs(&c["outcomes"]["pair"]);
+    for o in outcomes.iter().filter_map(|o| o.strip_prefix("pair:")) {
+        assert!(pair_enum.contains(o), "pair outcome {o}");
+    }
+    let overall = strs(&c["outcomes"]["overall"]);
+    for o in outcomes.iter().filter(|o| !o.starts_with("pair:")) {
+        assert!(overall.contains(o), "overall outcome {o}");
+    }
+    // The values this test reached are a floor, not the whole contract: reasons that are listed but
+    // never reached here must at least exist in the source (a listed code nothing emits is a lie).
+    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/motion/compare.rs")).unwrap();
+    for code in lp.iter().chain(li.iter()) {
+        assert!(source.matches(&format!("\"{code}\"")).count() >= 2, "`{code}` is listed but nothing emits it");
+    }
+    // The documentation names every code, status, warning and exit status the contract lists.
+    let docs = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/motion-contract.md")).unwrap();
+    let all: BTreeSet<String> = lp
+        .iter()
+        .chain(li.iter())
+        .cloned()
+        .chain(wl.iter().cloned())
+        .chain(
+            ["elapsed", "geometry", "continuity_comparison", "continuity", "initial_state", "difference_effect", "evidence", "warning_effect"]
+                .iter()
+                .flat_map(|k| strs(&st[*k])),
+        )
+        .collect();
+    for code in &all {
+        assert!(docs.contains(&format!("`{code}`")), "docs/motion-contract.md does not mention `{code}`");
+    }
+    for k in c["exit_status"].as_object().unwrap().keys() {
+        assert!(docs.contains(&format!("| {k} |")), "docs/motion-contract.md has no row for exit status {k}");
+    }
+    // Reachable and unlisted would have failed above; the capability list names the classes it can settle.
+    assert!(c["capabilities"]["trajectory"]["classes_with_independent_check"].as_array().unwrap().len() >= 5);
 }

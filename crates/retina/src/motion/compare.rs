@@ -51,6 +51,8 @@ pub const MAX_ITEMS_PER_PAIR: usize = 64;
 /// Region events compared per window and recording; more make the pair insufficient.
 pub const MAX_ANOMALIES: usize = 256;
 pub const MAX_FINDINGS: usize = 200;
+/// Omissions listed one by one in a report; the rest are counted.
+pub const MAX_OMISSIONS_LISTED: usize = 100;
 /// Evidence defaults and ceilings (RM-05's per-query ceilings apply on top).
 pub const DEFAULT_TOP: usize = 4;
 pub const MAX_TOP: usize = 16;
@@ -95,6 +97,10 @@ pub struct Rec {
     index_bytes: u64,
     units: Vec<Unit>,
     units_total: usize,
+    /// Instances per (kind, name) in the whole trace, counted before the per-recording cap.
+    totals: BTreeMap<(String, String), usize>,
+    /// False when the index itself holds fewer actions or runs than the trace has: the counts are then lower bounds.
+    trace_complete: bool,
     gaps: Gaps,
 }
 
@@ -153,9 +159,21 @@ fn load(s: &Source, decl: Value) -> Result<std::result::Result<Rec, (Value, i32)
     let path = s.index.clone().unwrap_or_else(|| src.default_index.clone());
     let (ix, bytes) = index::read(&path).map_err(|u| anyhow!("the index cannot be read after it was built: {} {:?}", u.status(), u.reasons()))?;
     let status = r["index"]["status"].as_str().unwrap_or("built").to_string();
-    let (units, units_total) = units_of(&ix, &decl);
+    let (units, units_total, totals, trace_complete) = units_of(&ix, &decl);
     let gaps = Gaps::of(&ix);
-    Ok(Ok(Rec { input: s.input.clone(), index_path: path, ix, decl, index_status: status, index_bytes: bytes, units, units_total, gaps }))
+    Ok(Ok(Rec {
+        input: s.input.clone(),
+        index_path: path,
+        ix,
+        decl,
+        index_status: status,
+        index_bytes: bytes,
+        units,
+        units_total,
+        totals,
+        trace_complete,
+        gaps,
+    }))
 }
 
 /// Validates a session before anything is indexed. An invalid session is a verdict about the input
@@ -165,8 +183,10 @@ fn precheck(s: &Source) -> Result<std::result::Result<Value, (Value, i32)>> {
     Ok(if valid { Ok(decl) } else { Err((decl, 3)) })
 }
 
-fn units_of(ix: &Index, decl: &Value) -> (Vec<Unit>, usize) {
-    let Some(t) = &ix.trace else { return (vec![], 0) };
+type Totals = BTreeMap<(String, String), usize>;
+
+fn units_of(ix: &Index, decl: &Value) -> (Vec<Unit>, usize, Totals, bool) {
+    let Some(t) = &ix.trace else { return (vec![], 0, Totals::new(), true) };
     let mut dur: BTreeMap<u64, f64> = BTreeMap::new();
     if let Some(runs) = decl["animations"]["runs"].as_array() {
         for r in runs {
@@ -210,8 +230,13 @@ fn units_of(ix: &Index, decl: &Value) -> (Vec<Unit>, usize) {
         });
     }
     let total = v.len().max(t.actions_total + t.runs_total);
+    let mut totals = Totals::new();
+    for u in &v {
+        *totals.entry((u.kind.clone(), u.name.clone())).or_default() += 1;
+    }
+    let complete = t.actions.len() >= t.actions_total && t.runs.len() >= t.runs_total;
     v.truncate(MAX_UNITS);
-    (v, total)
+    (v, total, totals, complete)
 }
 
 // ------------------------------------------------------------------ time helpers
@@ -639,6 +664,8 @@ struct PairIn<'a> {
     after: Option<&'a Unit>,
     /// Set when the units cannot be paired: (code, detail).
     block: Option<(&'static str, String)>,
+    /// Set when the instance exists but was not examined (the per-recording cap, a trace the index cut): (code, detail).
+    unexamined: Option<(&'static str, String)>,
     kind: String,
     name: String,
     occ: usize,
@@ -662,11 +689,24 @@ fn match_units<'a>(b: &'a Rec, a: &'a Rec) -> Vec<PairIn<'a>> {
     let mut out = vec![];
     for k in keys {
         let (vb, va) = (gb.get(k).map_or(&[][..], |v| v), ga.get(k).map_or(&[][..], |v| v));
+        // Counts come from the whole trace, not from the units kept under the cap.
+        let (tb, ta) = (b.totals.get(k).copied().unwrap_or(vb.len()), a.totals.get(k).copied().unwrap_or(va.len()));
         let n = vb.len().max(va.len());
         for i in 0..n {
             let (ub, ua) = (vb.get(i).copied(), va.get(i).copied());
-            let block = if vb.len() != va.len() && !vb.is_empty() && !va.is_empty() {
-                Some(("repeat_count_differs", format!("{} instances before, {} after: instances are not matched by guessing", vb.len(), va.len())))
+            let unexamined = if !b.trace_complete || !a.trace_complete {
+                Some((
+                    "trace_truncated",
+                    "the index holds fewer trace rows than the trace has: instance counts are lower bounds and instances are not matched by position"
+                        .to_string(),
+                ))
+            } else if (ub.is_none() && i < tb) || (ua.is_none() && i < ta) {
+                Some(("units_not_compared", format!("instance {} lies beyond the first {MAX_UNITS} units kept per recording", i + 1)))
+            } else {
+                None
+            };
+            let block = if tb != ta && tb > 0 && ta > 0 {
+                Some(("repeat_count_differs", format!("{tb} instances before, {ta} after: instances are not matched by guessing")))
             } else if let (Some(x), Some(y)) = (ub, ua) {
                 if x.id != y.id {
                     Some((
@@ -685,7 +725,7 @@ fn match_units<'a>(b: &'a Rec, a: &'a Rec) -> Vec<PairIn<'a>> {
             } else {
                 None
             };
-            out.push(PairIn { before: ub, after: ua, block, kind: k.0.clone(), name: k.1.clone(), occ: i + 1 });
+            out.push(PairIn { before: ub, after: ua, block, unexamined, kind: k.0.clone(), name: k.1.clone(), occ: i + 1 });
         }
     }
     out
@@ -715,6 +755,8 @@ struct Pair {
     window: Value,
     /// Items that carry the data for evidence: (item index, before frames, after frames, region).
     ev: Vec<EvTarget>,
+    /// The frames each recording's window covered, when the pair got as far as placing them.
+    frames: Option<[(usize, usize); 2]>,
 }
 
 #[derive(Clone)]
@@ -757,7 +799,11 @@ fn track_complete(ix: &Index, ke: usize) -> bool {
 }
 
 /// Why the recording `s` cannot support a claim of absence over its window, if it cannot.
-fn limits(s: &Side, region: &str, lo: usize, hi: usize, sname: &str) -> Vec<(String, String)> {
+///
+/// `defect_side` is the recording that shows the defect: there the region's own absence or motion is
+/// the evidence, so only what makes the recording itself unreliable counts (the window, the event
+/// lists, the alignment); on the other side the region must also be tracked and visible.
+fn limits(s: &Side, region: &str, lo: usize, hi: usize, sname: &str, defect_side: bool) -> Vec<(String, String)> {
     let ix = &s.rec.ix;
     let mut v = vec![];
     if !s.covered {
@@ -770,6 +816,7 @@ fn limits(s: &Side, region: &str, lo: usize, hi: usize, sname: &str) -> Vec<(Str
         v.push(reason("alert_lists_incomplete", format!("the {sname} recording's region events are {} for these frames", ix.coverage.track.status)));
     }
     match traj(ix, region, lo.saturating_sub(1), hi + 1) {
+        _ if defect_side => {}
         None => v.push(reason("region_not_tracked", format!("`{region}` is not tracked in the {sname} recording"))),
         Some((tr, complete)) => {
             if !complete {
@@ -867,6 +914,12 @@ fn compare_pair(b: &Rec, a: &Rec, p: &PairIn, rel_action: (f64, f64), blocking: 
         let h = head(&out);
         return (out, h);
     }
+    if let Some((c, d)) = &p.unexamined {
+        out.outcome = "insufficient_evidence".into();
+        out.reasons.push(reason(c, d.clone()));
+        let h = head(&out);
+        return (out, h);
+    }
     let (ub, ua) = match (p.before, p.after) {
         (Some(x), Some(y)) => (x, y),
         (Some(_), None) => {
@@ -904,6 +957,7 @@ fn compare_pair(b: &Rec, a: &Rec, p: &PairIn, rel_action: (f64, f64), blocking: 
     };
     let (sb, sa) = (side(b, ub, rel).unwrap(), side(a, ua, rel).unwrap());
     out.window = json!({"relative_s": [r6(rel.0), r6(rel.1)], "before": side_json(&sb), "after": side_json(&sa)});
+    out.frames = Some([(sb.kb, sb.ke), (sa.kb, sa.ke)]);
     out.elapsed = elapsed(&sb, &sa, p);
     // Shared regions.
     let shared: Vec<String> = b.ix.regions.iter().filter(|r| a.ix.regions.iter().any(|q| q.id == r.id)).map(|r| r.id.clone()).collect();
@@ -944,7 +998,12 @@ fn compare_pair(b: &Rec, a: &Rec, p: &PairIn, rel_action: (f64, f64), blocking: 
             .push(reason("too_many_events", format!("more than {MAX_ANOMALIES} region events in the window of a recording: only the first are compared")));
     }
     let window_ok = out.reasons.is_empty();
-    let slop = 2.0 * b.ix.median_interval_s().max(a.ix.median_interval_s());
+    // What limits the whole window blocks every claim of a fix or a regression in it, whichever
+    // recording shows the event: such an item is evidence of nothing.
+    let pair_block: Vec<(String, String)> = out.reasons.clone();
+    // Two events are the same when their times, relative to each unit's anchor, agree within two frames
+    // and the placement uncertainty of both anchors.
+    let slop = 2.0 * b.ix.median_interval_s().max(a.ix.median_interval_s()) + sb.bound + sa.bound;
     let mut n = 0usize;
     let mut next = |out: &mut Pair| -> String {
         n += 1;
@@ -1013,7 +1072,8 @@ fn compare_pair(b: &Rec, a: &Rec, p: &PairIn, rel_action: (f64, f64), blocking: 
         if x.region == "_global" {
             rs.push(reason("no_independent_check", "a whole-picture event has no region path to check independently"));
         } else {
-            rs.extend(limits(&sa, &x.region, mapped.0, mapped.1, "after"));
+            rs.extend(limits(&sb, &x.region, x.first, x.end, "before", true));
+            rs.extend(limits(&sa, &x.region, mapped.0, mapped.1, "after", false));
             match (corroborated(&x.class, &sb, &x.region, x.first, x.end), clean_here(&x.class, &sa, &x.region, mapped.0, mapped.1)) {
                 (Some((cb, jb)), Some((ca, ja))) => {
                     corr = json!({"before": jb, "after": ja});
@@ -1030,6 +1090,9 @@ fn compare_pair(b: &Rec, a: &Rec, p: &PairIn, rel_action: (f64, f64), blocking: 
                 _ => rs.push(reason("no_independent_check", format!("`{}` events have no independent check of the region's path", x.class))),
             }
         }
+        rs.extend(pair_block.iter().cloned());
+        rs.sort();
+        rs.dedup();
         let oc = if rs.is_empty() { "fixed" } else { "insufficient_evidence" };
         if oc == "fixed" {
             basis.push("the after recording observed the window fully, with complete event lists and no capture gap".into());
@@ -1058,7 +1121,8 @@ fn compare_pair(b: &Rec, a: &Rec, p: &PairIn, rel_action: (f64, f64), blocking: 
         if y.region == "_global" {
             rs.push(reason("no_independent_check", "a whole-picture event has no region path to check independently"));
         } else {
-            rs.extend(limits(&sb, &y.region, mapped.0, mapped.1, "before"));
+            rs.extend(limits(&sa, &y.region, y.first, y.end, "after", true));
+            rs.extend(limits(&sb, &y.region, mapped.0, mapped.1, "before", false));
             match (corroborated(&y.class, &sa, &y.region, y.first, y.end), clean_here(&y.class, &sb, &y.region, mapped.0, mapped.1)) {
                 (Some((ca, ja)), Some((cb, jb))) => {
                     corr = json!({"before": jb, "after": ja});
@@ -1075,6 +1139,9 @@ fn compare_pair(b: &Rec, a: &Rec, p: &PairIn, rel_action: (f64, f64), blocking: 
                 _ => rs.push(reason("no_independent_check", format!("`{}` events have no independent check of the region's path", y.class))),
             }
         }
+        rs.extend(pair_block.iter().cloned());
+        rs.sort();
+        rs.dedup();
         let oc = if rs.is_empty() { "new_regression" } else { "insufficient_evidence" };
         if oc == "new_regression" {
             basis.push("the before recording observed the window fully, with complete event lists and no capture gap".into());
@@ -1124,7 +1191,14 @@ fn elapsed(sb: &Side, sa: &Side, p: &PairIn) -> Value {
             let bound = |u: &Unit| u.at.zip(u.end).map_or(0.0, |(s, e)| (s[2] - s[1]) / 2.0 + (e[2] - e[1]) / 2.0);
             let t = bound(sb.unit) + bound(sa.unit) + tol(sb).max(tol(sa)) - sb.bound.min(sa.bound);
             let d = da - db;
-            trace = json!({"status": verdict(d, t), "before_s": r6(db), "after_s": r6(da), "delta_s": r6(d), "tolerance_s": r6(t), "basis": "the run's start and end placed on each media timeline"});
+            let (eb, ea) = (sb.unit.end.is_some(), sa.unit.end.is_some());
+            if eb && ea {
+                trace = json!({"status": verdict(d, t), "before_s": r6(db), "after_s": r6(da), "delta_s": r6(d), "tolerance_s": r6(t), "basis": "the run's start and end placed on each media timeline"});
+            } else {
+                // A run with no end event has only a declared duration: it says what was meant, not what happened.
+                trace = json!({"status": "unknown", "why": "a run has no end event, so its measured duration is unknown", "declared_before_s": r6(db), "declared_after_s": r6(da),
+                               "end_event": {"before": eb, "after": ea}, "basis": "declared durations are reported, never compared"});
+            }
         }
     }
     // The visible motion of the shared regions inside the window, relative to the unit's anchor.
@@ -1134,12 +1208,16 @@ fn elapsed(sb: &Side, sa: &Side, p: &PairIn) -> Value {
         if let (Some((tb, _)), Some((ta, _))) = (tb, ta) {
             if let (Some(mb), Some(ma)) = (motion_span(&tb), motion_span(&ta)) {
                 let t = tol(sb).max(tol(sa));
+                // A window that ends inside the motion measures the window, not the motion.
+                let clipped = |tr: &[Pt], m: (f64, f64)| tr.len() > 2 && (m.0 <= tr[1].t + 1e-9 || m.1 >= tr[tr.len() - 1].t - 1e-9);
+                let (cb, ca) = (clipped(&tb, mb), clipped(&ta, ma));
                 let (db, da) = (mb.1 - mb.0, ma.1 - ma.0);
                 let (ob, oa) = (mb.0 - sb.anchor, ma.0 - sa.anchor);
                 let d = da - db;
                 let l = oa - ob;
                 visible = json!({
-                    "status": verdict(d, t), "region": r.id,
+                    "status": if cb || ca { "unknown" } else { verdict(d, t) }, "region": r.id,
+                    "clipped": {"before": cb, "after": ca, "note": "true when the window starts or ends inside the motion; the extent is then unknown, not equal"},
                     "before_s": r6(db), "after_s": r6(da), "delta_s": r6(d), "tolerance_s": r6(t),
                     "first_motion_after_anchor_s": {"before": r6(ob), "after": r6(oa), "delta_s": r6(l), "status": verdict(l, t)},
                     "basis": "first to last step of at least 1 px of the region, from the stored presentation times",
@@ -1340,8 +1418,48 @@ fn budget(top: Option<usize>, images: Option<usize>, bytes: Option<u64>) -> Resu
     Ok(Budget { top, images, bytes })
 }
 
-fn check_out(out: &Option<PathBuf>, inputs: &[&Path]) -> Result<()> {
-    let Some(o) = out else { return Ok(()) };
+/// The absolute path `p` has, or would have once created, with every existing part resolved (links,
+/// `.` and `..` included) and the missing tail kept as written. A `..` below a missing directory, or a
+/// link that cannot be resolved, is refused: such a path cannot be told from one inside an input.
+fn resolve_new(p: &Path) -> Result<PathBuf> {
+    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir()?.join(p) };
+    let mut cur = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = vec![];
+    while std::fs::symlink_metadata(&cur).is_err() {
+        match cur.file_name() {
+            Some(n) => {
+                tail.push(n.to_owned());
+                if !cur.pop() {
+                    break;
+                }
+            }
+            None => return Err(usage(format!("{}: a `..` below a missing directory cannot be resolved; give a path without it", p.display()))),
+        }
+    }
+    let mut base = cur.canonicalize().map_err(|_| usage(format!("{}: the path cannot be resolved (a dangling or looping link?)", p.display())))?;
+    for n in tail.iter().rev() {
+        base.push(n);
+    }
+    Ok(base)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    let _ = (a, b);
+    false
+}
+
+/// Refuses an `--out` that exists, or that lies inside an input's directory, before anything is
+/// created. The path is resolved through its nearest existing ancestor, so missing parents, links and
+/// aliases (`x/../y`, a link to the session) cannot hide it. Returns the resolved path.
+fn check_out(out: &Option<PathBuf>, inputs: &[&Path]) -> Result<Option<PathBuf>> {
+    let Some(o) = out else { return Ok(None) };
     if let Ok(m) = std::fs::symlink_metadata(o) {
         let what = if m.file_type().is_symlink() {
             "a symbolic link"
@@ -1355,17 +1473,37 @@ fn check_out(out: &Option<PathBuf>, inputs: &[&Path]) -> Result<()> {
             o.display()
         )));
     }
-    // An output inside an input directory would put files in a session.
-    let canon_parent = o.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize();
-    if let Ok(par) = canon_parent {
-        for i in inputs {
-            let dir = if i.is_dir() { i.to_path_buf() } else { i.parent().map(|p| p.to_path_buf()).unwrap_or_default() };
-            if let Ok(d) = dir.canonicalize() {
-                if par.starts_with(&d) {
-                    return Err(usage("--out must not be inside an input session's directory"));
-                }
+    let resolved = resolve_new(o)?;
+    for i in inputs {
+        let dir = if i.is_dir() { i.to_path_buf() } else { i.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf() };
+        if let Ok(d) = dir.canonicalize() {
+            if resolved.starts_with(&d) {
+                return Err(usage("--out must not be inside an input session's directory"));
             }
         }
+    }
+    Ok(Some(resolved))
+}
+
+/// Refuses index destinations that alias each other or lie inside the output: by resolved path and by
+/// file identity, so `x/../y`, a link or a hard link cannot make two recordings share one index.
+fn check_index_paths(out: &Option<PathBuf>, idx: &[(&str, &Path)]) -> Result<()> {
+    let mut seen: Vec<(&str, PathBuf, &Path)> = vec![];
+    for (name, p) in idx {
+        let r = resolve_new(p)?;
+        if let Some(o) = out {
+            if r.starts_with(o) {
+                return Err(usage(format!("the {name} index path lies inside --out: the output must stay a new directory")));
+            }
+        }
+        for (other, q, qp) in &seen {
+            if *q == r || same_file(p, qp) {
+                return Err(usage(format!(
+                    "the {other} and the {name} recordings resolve to the same index file: give --before-index and --after-index, or two sessions"
+                )));
+            }
+        }
+        seen.push((name, r, p));
     }
     Ok(())
 }
@@ -1404,12 +1542,17 @@ fn conf_rank(s: &str) -> u8 {
 pub fn review(o: &ReviewOpts) -> Result<(Value, i32)> {
     let t0 = Instant::now();
     let bud = budget(o.top, o.max_images, o.max_bytes)?;
-    check_out(&o.out, &[&o.input])?;
+    let out_resolved = check_out(&o.out, &[&o.input])?;
     let src = Source { input: o.input.clone(), media: o.media.clone(), index: o.index.clone() };
     let decl = match precheck(&src)? {
         Ok(d) => d,
         Err(e) => return Ok(e),
     };
+    {
+        let r = index::resolve(&o.input, o.media.as_deref())?;
+        let ip = o.index.clone().unwrap_or(r.default_index.clone());
+        check_index_paths(&out_resolved, &[("review", ip.as_path())])?;
+    }
     let rec = match load(&src, decl)? {
         Ok(r) => r,
         Err((rep, code)) => return Ok((rep, code)),
@@ -1592,6 +1735,14 @@ pub fn review(o: &ReviewOpts) -> Result<(Value, i32)> {
             "status": if total == 0 { "no_findings_in_analysed_frames" } else { "findings" },
             "note": "no finding is not a clean bill: coverage, capture gaps and the detectors' limits apply"});
         report["findings"] = Value::Array(findings);
+        let mut warnings: Vec<Value> = vec![];
+        if rec.units_total > rec.units.len() {
+            warnings.push(json!({"code": "units_not_listed", "effect": "none", "message": format!("only the first {MAX_UNITS} of {} units are listed and used to name animations", rec.units_total)}));
+        }
+        if total > MAX_FINDINGS {
+            warnings.push(json!({"code": "findings_not_listed", "effect": "none", "message": format!("{total} findings were found; the {MAX_FINDINGS} most serious are listed")}));
+        }
+        report["warnings"] = Value::Array(warnings);
         report["evidence"] = evidence_state;
         report["missing_capabilities"] = Value::Array(missing.clone());
         report["limitations"] = json!([
@@ -1604,23 +1755,35 @@ pub fn review(o: &ReviewOpts) -> Result<(Value, i32)> {
     };
     if let Some(out) = &o.out {
         let n_ev = findings.len().min(bud.top);
-        let per_img = if n_ev == 0 { 0 } else { (bud.images / n_ev).max(1).min(bud.images) };
-        let per_bytes = if n_ev == 0 { 0 } else { bud.bytes / n_ev as u64 };
         let res = super::rm03::publish_new_as(out, "retina-review", "evidence", |stage| {
             std::fs::create_dir_all(stage.join("evidence"))?;
             let (mut imgs, mut bytes, mut with) = (0u64, 0u64, 0u64);
             let mut omitted = vec![];
             for (i, f) in findings.iter_mut().enumerate() {
-                if i >= n_ev || per_img == 0 || bud.images == 0 {
-                    omitted.push(
-                        json!({"finding": f["id"], "why": if bud.images == 0 { "the image budget is 0" } else { "beyond --top: no evidence requested" }}),
-                    );
+                if i >= n_ev {
+                    if omitted.len() < MAX_OMISSIONS_LISTED {
+                        omitted.push(json!({"finding": f["id"], "why": "beyond --top: no evidence requested"}));
+                    }
+                    continue;
+                }
+                let (img_left, bytes_left) = (bud.images as u64 - imgs.min(bud.images as u64), bud.bytes - bytes.min(bud.bytes));
+                let left = (n_ev - i) as u64;
+                let (alloc_i, alloc_b) = (img_left.div_ceil(left) as usize, bytes_left / left);
+                if alloc_i == 0 || alloc_b == 0 {
+                    let why = if bud.images == 0 {
+                        "the image budget is 0"
+                    } else if alloc_i == 0 {
+                        "the aggregate image budget is used up"
+                    } else {
+                        "the aggregate byte budget is used up"
+                    };
+                    omitted.push(json!({"finding": f["id"], "why": why}));
                     continue;
                 }
                 let fr = (f["interval"]["frames"][0].as_u64().unwrap() as usize, f["interval"]["frames"][1].as_u64().unwrap() as usize);
                 let id = f["id"].as_str().unwrap().to_string();
                 let region = f["region"].as_str().map(|s| s.to_string());
-                let e = evidence(&rec, fr, region.as_deref(), per_img, per_bytes, &stage.join("evidence").join(&id), &format!("evidence/{id}"));
+                let e = evidence(&rec, fr, region.as_deref(), alloc_i, alloc_b, &stage.join("evidence").join(&id), &format!("evidence/{id}"));
                 if e["status"] == "written" {
                     with += 1;
                     imgs += e["output"]["images"].as_u64().unwrap_or(0);
@@ -1631,7 +1794,8 @@ pub fn review(o: &ReviewOpts) -> Result<(Value, i32)> {
                 f["evidence"] = e;
             }
             evidence_state = json!({"requested": true, "dir": ".", "findings_with_images": with, "images": imgs, "bytes": bytes, "omitted": omitted,
-                                    "limits": {"top": bud.top, "max_images": bud.images, "max_bytes": bud.bytes, "per_finding_images": per_img, "per_finding_bytes": per_bytes}});
+                                    "limits": {"top": bud.top, "max_images": bud.images, "max_bytes": bud.bytes},
+                                    "budget": {"images_left": bud.images as u64 - imgs.min(bud.images as u64), "bytes_left": bud.bytes - bytes.min(bud.bytes), "note": "one budget for every finding"}});
             let mut r = report.clone();
             finish(&mut r, findings.clone(), evidence_state.clone());
             r["output"] = json!({"review": "review.json", "evidence": "evidence/"});
@@ -1667,6 +1831,33 @@ fn parse_rel(s: &str) -> Result<(f64, f64)> {
     Ok((a / 1000.0, b / 1000.0))
 }
 
+/// Region events of each recording that no unit window covers: the comparison never looked at them.
+fn outside_windows(recs: &[(&Rec, &Vec<(usize, usize)>)]) -> Value {
+    let mut total = 0u64;
+    let mut sides = json!({});
+    for (name, (r, wins)) in ["before", "after"].iter().zip(recs) {
+        let mut n = 0u64;
+        let mut cand = 0u64;
+        let mut examples = vec![];
+        for al in r.ix.alerts.iter().filter(|a| a.alert && !is_gap(a) && REGION_CLASSES.contains(&a.class.as_str())) {
+            if wins.iter().any(|&(kb, ke)| al.first < ke && al.end > kb) {
+                continue;
+            }
+            n += 1;
+            cand += (al.status == "candidate") as u64;
+            if examples.len() < 5 {
+                examples.push(
+                    json!({"class": al.class, "region": al.region, "status": al.status, "frames": [al.first, al.end], "pts_s": r6(r.ix.pts_s(al.first))}),
+                );
+            }
+        }
+        total += n;
+        sides[*name] = json!({"events": n, "candidates": cand, "examples": examples});
+    }
+    sides["total"] = json!(total);
+    sides
+}
+
 pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
     let t0 = Instant::now();
     let bud = budget(o.top, o.max_images, o.max_bytes)?;
@@ -1674,7 +1865,7 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
         Some(s) => parse_rel(s)?,
         None => ACTION_WINDOW,
     };
-    check_out(&o.out, &[&o.before, &o.after])?;
+    let out_resolved = check_out(&o.out, &[&o.before, &o.after])?;
     let (sb, sa) = (
         Source { input: o.before.clone(), media: o.before_media.clone(), index: o.before_index.clone() },
         Source { input: o.after.clone(), media: o.after_media.clone(), index: o.after_index.clone() },
@@ -1692,9 +1883,7 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
     let src_b = index::resolve(&o.before, o.before_media.as_deref())?;
     let src_a = index::resolve(&o.after, o.after_media.as_deref())?;
     let (ib, ia) = (o.before_index.clone().unwrap_or(src_b.default_index.clone()), o.after_index.clone().unwrap_or(src_a.default_index.clone()));
-    if ib == ia {
-        return Err(usage("the before and the after recordings resolve to the same index file: give --before-index and --after-index, or two sessions"));
-    }
+    check_index_paths(&out_resolved, &[("before", ib.as_path()), ("after", ia.as_path())])?;
     let load1 = |s: &Source, d: Value, tag: &str| -> Result<std::result::Result<Rec, (Value, i32)>> {
         load(s, d).map_err(|e| e.context(format!("the {tag} recording")))
     };
@@ -1722,10 +1911,15 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
     let mut pairs: Vec<Value> = vec![];
     let mut targets: Vec<(String, EvTarget)> = vec![];
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut wins_b, mut wins_a): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (vec![], vec![]);
     let mut item_counts: BTreeMap<String, usize> = BTreeMap::new();
     for p in &pairs_in {
         let (res, mut head) = compare_pair(&b, &a, p, rel, &blocking);
         *counts.entry(res.outcome.clone()).or_default() += 1;
+        if let Some([fb, fa]) = res.frames {
+            wins_b.push(fb);
+            wins_a.push(fa);
+        }
         for it in &res.items {
             *item_counts.entry(it["outcome"].as_str().unwrap_or("").to_string()).or_default() += 1;
         }
@@ -1741,24 +1935,38 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
     let c = |k: &str| counts.get(k).copied().unwrap_or(0);
     let total = pairs.len();
     let compared = total - c("incomparable");
+    let mut warnings: Vec<Value> = vec![];
+    if total == 0 {
+        warnings.push(json!({"code": "no_units", "effect": "none", "message": "neither recording has an action or an animation run to align: there is nothing to compare"}));
+    }
+    if b.units_total > b.units.len() || a.units_total > a.units.len() {
+        warnings.push(json!({"code": "units_not_compared", "effect": "withholds_success",
+            "message": format!("only the first {MAX_UNITS} units of each recording are compared ({} before, {} after in all): the rest were not examined", b.units_total, a.units_total)}));
+    }
+    if !b.trace_complete || !a.trace_complete {
+        warnings.push(json!({"code": "trace_truncated", "effect": "withholds_success", "message": "the index holds fewer trace rows than the trace has: some units were not examined"}));
+    }
+    if blocking.is_empty() {
+        let outside = outside_windows(&[(&b, &wins_b), (&a, &wins_a)]);
+        if outside["total"].as_u64().unwrap_or(0) > 0 {
+            warnings.push(json!({"code": "events_outside_windows", "effect": "withholds_success",
+                "message": "region events lie outside every unit window of a recording: this comparison did not examine them (run `motion review` on that recording)", "events": outside}));
+        }
+    }
+    let withheld = warnings.iter().any(|w| w["effect"] == "withholds_success");
     let (overall, exit) = if c("new_regression") > 0 {
         ("regression", EXIT_REGRESSION)
     } else if c("insufficient_evidence") > 0 || (c("incomparable") > 0 && compared > 0) {
         ("insufficient_evidence", EXIT_INSUFFICIENT)
     } else if total == 0 || c("incomparable") == total {
         ("incomparable", EXIT_INCOMPARABLE)
+    } else if withheld {
+        ("insufficient_evidence", EXIT_INSUFFICIENT)
     } else if c("fixed") > 0 {
         ("fixed", EXIT_OK)
     } else {
         ("unchanged", EXIT_OK)
     };
-    let mut warnings: Vec<Value> = vec![];
-    if total == 0 {
-        warnings.push(json!({"code": "no_units", "message": "neither recording has an action or an animation run to align: there is nothing to compare"}));
-    }
-    if b.units_total > b.units.len() || a.units_total > a.units.len() {
-        warnings.push(json!({"code": "units_not_compared", "message": format!("only the first {MAX_UNITS} units of each recording are compared ({} before, {} after in all)", b.units_total, a.units_total)}));
-    }
     if pairs.len() > MAX_UNITS * 2 {
         pairs.truncate(MAX_UNITS * 2);
     }
@@ -1767,7 +1975,8 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
     report["exit_status"] = json!(exit);
     report["outcome_basis"] = json!({
         "precedence": ["regression", "insufficient_evidence", "incomparable", "fixed", "unchanged"],
-        "rule": "regression if any pair has a new regression; else insufficient_evidence if any pair is insufficient, or some pairs are incomparable while others were compared; else incomparable if no pair could be compared; else fixed if any pair is fixed; else unchanged",
+        "rule": "regression if any pair has a new regression; else insufficient_evidence if any pair is insufficient, if some pairs are incomparable while others were compared, or if a warning withholds success (part of a recording was not examined); else incomparable if no pair could be compared; else fixed if any pair is fixed; else unchanged",
+        "withheld_by_warning": withheld,
         "pairs": {"total": total, "new_regression": c("new_regression"), "insufficient_evidence": c("insufficient_evidence"), "incomparable": c("incomparable"), "fixed": c("fixed"), "unchanged": c("unchanged")},
         "items": item_counts,
     });
@@ -1805,35 +2014,49 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
         };
         let mut sel: Vec<&(String, EvTarget)> = targets.iter().filter(|(_, t)| t.outcome != "unchanged" && (t.before.is_some() || t.after.is_some())).collect();
         sel.sort_by_key(|(_, t)| order(&t.outcome));
+        let beyond: Vec<(String, String)> = sel.iter().skip(bud.top).map(|(u, t)| (u.clone(), t.id.clone())).collect();
         sel.truncate(bud.top);
-        let per_img = if sel.is_empty() { 0 } else { (bud.images / (2 * sel.len())).max(1).min(bud.images) };
-        let per_bytes = if sel.is_empty() { 0 } else { bud.bytes / (2 * sel.len() as u64) };
+        let slots: Vec<(&String, &EvTarget, &str)> = sel
+            .iter()
+            .flat_map(|(u, t)| [("before", t.before), ("after", t.after)].into_iter().filter(|(_, f)| f.is_some()).map(move |(side, _)| (u, t, side)))
+            .collect();
         let mut written: BTreeMap<String, Value> = BTreeMap::new();
         let mut omitted = vec![];
+        for (u, id) in beyond.iter().take(MAX_OMISSIONS_LISTED) {
+            omitted.push(json!({"item": id, "unit": u, "why": "beyond --top: no evidence requested"}));
+        }
         let (mut imgs, mut bytes) = (0u64, 0u64);
         super::rm03::publish_new_as(out, "retina-compare", "evidence", |stage| {
             std::fs::create_dir_all(stage.join("evidence"))?;
-            if bud.images == 0 {
-                omitted.push(json!({"why": "the image budget is 0"}));
-            } else {
-                for (unit, t) in &sel {
-                    let name = format!("{}-{}", unit.replace([':', '#'], "_"), t.id.rsplit('.').next().unwrap_or("1"));
-                    let mut sides = json!({});
-                    for (side, rec, fr) in [("before", &b, t.before), ("after", &a, t.after)] {
-                        let Some(fr) = fr else { continue };
-                        let rel_dir = format!("evidence/{name}/{side}");
-                        let e = evidence(rec, fr, t.region.as_deref(), per_img, per_bytes, &stage.join(&rel_dir), &rel_dir);
-                        if e["status"] == "written" {
-                            imgs += e["output"]["images"].as_u64().unwrap_or(0);
-                            bytes += e["output"]["bytes"].as_u64().unwrap_or(0);
-                        } else {
-                            omitted.push(json!({"item": t.id, "side": side, "why": e["why"].clone()}));
-                        }
-                        sides[side] = e;
-                    }
-                    written.insert(format!("{unit}|{}", t.id), sides);
+            for (n, (unit, t, side)) in slots.iter().enumerate() {
+                let (img_left, bytes_left) = (bud.images as u64 - imgs.min(bud.images as u64), bud.bytes - bytes.min(bud.bytes));
+                let left = (slots.len() - n) as u64;
+                let (alloc_i, alloc_b) = (img_left.div_ceil(left) as usize, bytes_left / left);
+                let sides = written.entry(format!("{unit}|{}", t.id)).or_insert_with(|| json!({}));
+                if alloc_i == 0 || alloc_b == 0 {
+                    let why = if bud.images == 0 {
+                        "the image budget is 0"
+                    } else if alloc_i == 0 {
+                        "the aggregate image budget is used up"
+                    } else {
+                        "the aggregate byte budget is used up"
+                    };
+                    omitted.push(json!({"item": t.id, "unit": unit, "side": side, "why": why}));
+                    continue;
                 }
+                let name = format!("{}-{}", unit.replace([':', '#'], "_"), t.id.rsplit('.').next().unwrap_or("1"));
+                let (rec, fr) = if *side == "before" { (&b, t.before) } else { (&a, t.after) };
+                let rel_dir = format!("evidence/{name}/{side}");
+                let e = evidence(rec, fr.unwrap(), t.region.as_deref(), alloc_i, alloc_b, &stage.join(&rel_dir), &rel_dir);
+                if e["status"] == "written" {
+                    imgs += e["output"]["images"].as_u64().unwrap_or(0);
+                    bytes += e["output"]["bytes"].as_u64().unwrap_or(0);
+                } else {
+                    omitted.push(json!({"item": t.id, "unit": unit, "side": side, "why": e["why"].clone()}));
+                }
+                sides[*side] = e;
             }
+            written.retain(|_, v| v.as_object().is_some_and(|m| !m.is_empty()));
             for (i, pr) in report["pairs"].as_array_mut().unwrap().iter_mut().enumerate() {
                 let _ = i;
                 let unit = pr["unit"].as_str().unwrap_or("").to_string();
@@ -1846,6 +2069,7 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
                 }
             }
             evid["findings_with_images"] = json!(written.len());
+            evid["budget"] = json!({"images_left": bud.images as u64 - imgs.min(bud.images as u64), "bytes_left": bud.bytes - bytes.min(bud.bytes), "note": "one budget for every image of the run, both recordings included"});
             evid["images"] = json!(imgs);
             evid["bytes"] = json!(bytes);
             evid["omitted"] = json!(omitted);
@@ -1889,6 +2113,57 @@ pub fn contract() -> Value {
         "overall": ["regression", "insufficient_evidence", "incomparable", "fixed", "unchanged"],
         "severity": ["high", "medium", "low"], "confidence": ["high", "medium", "low"],
     });
+    r["reasons"] = json!({
+        "pair": {
+            "recording_differs": "the recordings differ in size, viewport, scale, capture mode or source: incomparable",
+            "repeat_count_differs": "the recordings hold a different number of instances of the action or animation: not matched by guessing; incomparable",
+            "run_id_differs": "the typed run ids differ (1 and \"1\" are different runs): incomparable",
+            "target_differs": "the runs animate different targets: incomparable",
+            "unit_missing_in_after": "only the before trace has the unit: a missing event is not a fix; insufficient_evidence",
+            "unit_missing_in_before": "only the after trace has the unit: there is no baseline; insufficient_evidence",
+            "unit_unplaced": "a unit is not placed on the media timeline (no usable anchors); insufficient_evidence",
+            "units_not_compared": "the instance lies beyond the units kept per recording and was not examined; insufficient_evidence",
+            "trace_truncated": "the index holds fewer trace rows than the trace has, so instances are not matched by position; insufficient_evidence",
+            "window_not_recorded": "a recording does not cover the unit's window",
+            "alert_lists_incomplete": "a recording's region events are partial or not run for the window",
+            "alignment_poor": "a recording's placement bound exceeds 2 median frame intervals",
+            "too_many_events": "more region events in a window than are compared",
+            "window_limited": "the window was not fully observed (no other reason was recorded)",
+        },
+        "item": {
+            "capture_gap_overlaps": "a capture gap overlaps the event: a recorder fault cannot be told from the app",
+            "capture_gap": "a capture gap lies near the interval on the side that must be clean",
+            "undetermined": "the event is not a candidate: the pixels cannot decide",
+            "no_independent_check": "the class, or a whole-picture event, has no independent check of a region's path",
+            "not_corroborated": "the region's own path does not show the defect on the side that has the event",
+            "after_not_clean": "the after path is not clean over the interval",
+            "before_not_clean": "the before path is not clean over the interval",
+            "observations_incomplete": "a region's observations stop before the window's end",
+            "region_not_tracked": "the region is not tracked in a recording",
+            "region_not_visible": "the region is not visible for the whole interval on the side that must be clean",
+        },
+        "note": "every pair-level reason also blocks a fixed or new_regression item inside that pair: such an item is insufficient_evidence with the same reason",
+    });
+    r["statuses"] = json!({
+        "elapsed": ["within_uncertainty", "slower", "faster", "unknown", "inconsistent"],
+        "geometry": ["same", "differs", "unknown", "incomparable"],
+        "continuity_comparison": ["same", "differs", "unknown"],
+        "continuity": ["continuous", "discontinuous", "unknown"],
+        "initial_state": ["same", "differs", "missing_in_after", "missing_in_before"],
+        "difference_effect": ["blocks_comparison", "limits_claims", "info"],
+        "evidence": ["written", "error", "none", "not_requested"],
+        "coverage": ["complete", "unknown"],
+        "warning_effect": ["none", "withholds_success"],
+    });
+    r["warnings"] = json!({
+        "no_units": {"effect": "none", "meaning": "neither recording has a unit: nothing to compare (outcome incomparable)"},
+        "units_not_compared": {"effect": "withholds_success", "meaning": "units beyond the cap were not examined"},
+        "units_not_listed": {"effect": "none", "meaning": "review: units beyond the cap are not listed and do not name animations"},
+        "findings_not_listed": {"effect": "none", "meaning": "review: more findings than the 200 listed"},
+        "trace_truncated": {"effect": "withholds_success", "meaning": "the index holds fewer trace rows than the trace has"},
+        "events_outside_windows": {"effect": "withholds_success", "meaning": "region events lie outside every unit window: this comparison did not examine them"},
+        "rule": "a warning whose effect is withholds_success turns a would-be success (exit 0) into insufficient_evidence (11); it never lowers a regression (10)",
+    });
     r["capabilities"] = json!({
         "review": {"version": 1, "needs": ["a motion/0.1 session or a video"], "degrades": "without a trace there are no units; without --out there are no images"},
         "compare": {"version": 1, "needs": ["two sessions with a trace and two or more consistent anchors each, for units to be placed"], "degrades": "units that cannot be placed or matched are insufficient_evidence or incomparable, never fixed"},
@@ -1931,6 +2206,9 @@ pub fn review_text(r: &Value) -> String {
         m["elapsed_s"].as_f64().unwrap_or(0.0),
         s(&r["recording"]["mode"])
     ));
+    for w in r["warnings"].as_array().into_iter().flatten() {
+        o.push_str(&format!("warning {} [{}]: {}\n", s(&w["code"]), s(&w["effect"]), s(&w["message"])));
+    }
     let c = &r["coverage"];
     o.push_str(&format!("coverage: catalog {}, seen {}, never triggered {}\n", s(&c["catalog"]), s(&c["seen"]), s(&c["never_triggered"])));
     o.push_str(&format!(
@@ -1954,6 +2232,9 @@ pub fn compare_text(r: &Value) -> String {
     o.push_str(&format!("motion compare ({})\noutcome: {} (exit {})\n", r["schema"].as_str().unwrap_or(""), s(&r["outcome"]), s(&r["exit_status"])));
     for d in r["differences"].as_array().into_iter().flatten() {
         o.push_str(&format!("difference {} [{}]: {} -> {}\n", s(&d["field"]), s(&d["effect"]), s(&d["before"]), s(&d["after"])));
+    }
+    for w in r["warnings"].as_array().into_iter().flatten() {
+        o.push_str(&format!("warning {} [{}]: {}\n", s(&w["code"]), s(&w["effect"]), s(&w["message"])));
     }
     for p in r["pairs"].as_array().into_iter().flatten() {
         o.push_str(&format!("  {}: {}", s(&p["unit"]), s(&p["outcome"])));

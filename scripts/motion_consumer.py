@@ -8,10 +8,11 @@ label, no source file of Retina and imports nothing but the standard library.
     python3 scripts/motion_consumer.py --retina BIN verify BEFORE AFTER --out DIR
     python3 scripts/motion_consumer.py --retina BIN demo --work DIR
 
-Exit status of `review`: 0 reviewed. Of `verify`: 0 the correction is verified (fixed, or
-unchanged with no defect), 20 a regression was found, 21 certainty is withheld (insufficient
-evidence or incomparable), 1 an operational error, 2 bad arguments. A contract it does not know
-is refused (22).
+Exit status of `review`: 0 reviewed. Of `verify`: 0 the correction is verified (every defect that
+was there is fixed, or both recordings are clean, and nothing is unresolved or warned about), 20 a
+regression was found, 21 certainty is withheld (a warning, insufficient evidence, incomparable
+recordings, a defect that persists, a fix beside a remaining defect), 1 an operational error,
+2 bad arguments. A contract it does not know is refused (22).
 """
 import argparse
 import json
@@ -125,12 +126,38 @@ def cmd_verify(a):
             for side in ("before", "after"):
                 if ev.get(side, {}).get("status") == "written":
                     verdict["evidence"].setdefault("%s %s" % (u, i["id"]), {})[side] = retrieve(ev[side], a.out)
+    withheld = withheld_reasons(r, items)
+    verdict["withheld"] = withheld
+    status = 20 if r["outcome"] == "regression" else (21 if withheld else 0)
+    verdict["verified"] = status == 0
     print(json.dumps(verdict, indent=2))
-    return {"fixed": 0, "unchanged": 0, "regression": 20, "insufficient_evidence": 21, "incomparable": 21}.get(r["outcome"], 21)
+    return status
+
+
+def withheld_reasons(r, items):
+    """Why a correction cannot be called verified. Empty only for a genuine fix (every item fixed, at
+    least one) or a clean unchanged pair (no defect on either side), with nothing unresolved."""
+    why = []
+    for w in r.get("warnings", []):
+        if w.get("effect") != "none":  # an unknown effect is read as the cautious one
+            why.append("warning:%s" % w.get("code"))
+    for p in r["pairs"]:
+        if p["outcome"] in ("insufficient_evidence", "incomparable"):
+            why.append("%s:%s" % (p["outcome"], p["unit"]))
+    for u, i in items:
+        if i["outcome"] == "unchanged":
+            why.append("defect_persists:%s %s" % (u, i["id"]))
+        elif i["outcome"] != "fixed" and i["outcome"] != "new_regression":
+            why.append("unresolved:%s %s" % (u, i["id"]))
+    if r["outcome"] == "fixed" and not any(i["outcome"] == "fixed" for _, i in items):
+        why.append("no_fixed_item")
+    if r["outcome"] not in ("fixed", "unchanged", "regression"):
+        why.append("outcome:%s" % r["outcome"])
+    return why
 
 
 def demo(a):
-    """Generates the synthetic set and verifies a correction, a regression and a negative control."""
+    """Generates the synthetic set and verifies a correction, a clean pair, a regression, a negative control and two pairs whose defect stays."""
     gen = os.path.join(a.work, "rm06")
     p = subprocess.run([a.retina, "gen", "--scenario", "motion-rm06", "--seed", "1", "--out", gen], capture_output=True, text=True)
     if p.returncode != 0:
@@ -138,7 +165,14 @@ def demo(a):
     rec = lambda n: os.path.join(gen, "recordings", n)
     rows = []
     # (what it shows, before, after, the status the consumer must reach)
-    for what, b, af, want in [("correction", "r03", "r01", 0), ("regression", "r01", "r03", 20), ("negative control (capture gap)", "r03", "r06", 21)]:
+    for what, b, af, want in [
+        ("correction", "r03", "r01", 0),
+        ("clean unchanged", "r01", "r02", 0),
+        ("regression", "r01", "r03", 20),
+        ("negative control (capture gap)", "r03", "r06", 21),
+        ("defect persists", "r03", "r04", 21),
+        ("fix beside a remaining defect", "r18", "r11", 21),
+    ]:
         ns = argparse.Namespace(retina=a.retina, before=rec(b), after=rec(af), out=os.path.join(a.work, "verify-%s-%s" % (b, af)))
         got = cmd_verify(ns)
         rows.append((what, b, af, got, want))

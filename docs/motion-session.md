@@ -685,5 +685,8 @@ Development preview of Retina Motion RM-06. No release includes it. Both command
 - A missing event, a unit one side lacks, a window the recording does not cover, a capture gap, a weak alignment and a pair of different viewport, scale or capture mode are never a fix and never a regression.
 - Positions are region centres, not outlines. Detector classes without an independent path check are never settled as fixed or new.
 - Elapsed time differences are information, not a verdict.
-- At most 500 units per recording and 64 items per pair are compared; more is reported as a limit.
+- At most 500 units per recording and 64 items per pair are compared; more is reported as a warning that withholds success (exit 11), never as a success. Region events outside every unit window are counted in a warning of the same kind.
+- Poor alignment, an incomplete window or incomplete event lists on either recording block a fix and a regression in that pair, whichever recording shows the defect.
+- One image and byte budget covers all the evidence of a run; what did not get images is listed.
+- A pair can be `fixed` while another item of it is `unchanged`. A tool that verifies a correction must read every item.
 - Locking was tested on Linux only.

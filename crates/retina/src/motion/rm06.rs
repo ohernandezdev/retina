@@ -1,5 +1,5 @@
-//! Synthetic controls for RM-06 (`retina gen --scenario motion-rm06 --seed 1`): 17 small
-//! recordings (`r01`..`r17`) of one card sliding over a still background, 16 before/after pairs
+//! Synthetic controls for RM-06 (`retina gen --scenario motion-rm06 --seed 1`): 18 small
+//! recordings (`r01`..`r18`) of one card sliding over a still background, 17 before/after pairs
 //! (`p01`..`p16`) over them, and, apart, the truth of what was drawn and what a comparison must
 //! report. Nothing is recorded from a real application; the scenes are test controls.
 //!
@@ -130,7 +130,7 @@ fn taps(name: &'static str, what: &'static str, jump_in: Option<(f64, f64)>) -> 
     s
 }
 
-/// The 17 recordings. Names are neutral; `what` is for labels and documents only.
+/// The 18 recordings (`r18` and its pair `p17` were added after the independent review of the first 17). Names are neutral; `what` is for labels and documents only.
 fn specs() -> Vec<Spec> {
     let mut v = vec![];
     v.push(base("r01", "smooth slide"));
@@ -165,6 +165,9 @@ fn specs() -> Vec<Spec> {
     v.push(taps("r09", "three taps, three runs, smooth", None));
     v.push(taps("r10", "three taps; the second run jumps 20 px at frame 47", Some((47.0, 20.0))));
     v.push(taps("r11", "three taps; the third run jumps 20 px at frame 77", Some((77.0, 20.0))));
+    let mut s = taps("r18", "three taps; the second run jumps 20 px at frame 47 and the third at frame 77", Some((47.0, 20.0)));
+    s.path = s.path.jump(77.0, 20.0);
+    v.push(s);
     let mut s = taps("r12", "two taps, two runs, smooth", None);
     s.taps.pop();
     s.runs.pop();
@@ -519,6 +522,24 @@ fn pairs() -> Vec<Value> {
                 jump("run:card.slide#2", "fixed"),
                 jump("run:card.slide#3", "new_regression"),
             ],
+            none.clone(),
+        ),
+        p(
+            "p17",
+            "fixed-and-persistent",
+            "r18",
+            "r11",
+            "fixed",
+            0,
+            vec![
+                u("marker", "tap", 1, "unchanged"),
+                u("marker", "tap", 2, "fixed"),
+                u("marker", "tap", 3, "unchanged"),
+                u("run", "card.slide", 1, "unchanged"),
+                u("run", "card.slide", 2, "fixed"),
+                u("run", "card.slide", 3, "unchanged"),
+            ],
+            vec![jump("marker:tap#2", "fixed"), jump("marker:tap#3", "unchanged"), jump("run:card.slide#2", "fixed"), jump("run:card.slide#3", "unchanged")],
             none,
         ),
     ]
@@ -584,7 +605,7 @@ mod tests {
     #[test]
     fn the_scenes_follow_their_parameters() {
         let all = specs();
-        assert_eq!(all.len(), 17);
+        assert_eq!(all.len(), 18);
         let by = |n: &str| all.iter().find(|s| s.name == n).unwrap();
         // Smooth: 3 px a frame from frame 20 to 50, then still.
         let r1 = by("r01");
