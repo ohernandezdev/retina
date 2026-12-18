@@ -41,6 +41,10 @@ pub struct Layer {
     pub tex: Tex,
     /// From this frame on, another texture (a content change, such as a new title).
     pub tex2: Option<(usize, Tex)>,
+    /// Instead of the texture: a title, a flat dark panel with bright glyph columns laid out from
+    /// a seed, short (the middle third of the panel's height and more) or tall (to 3 units from
+    /// its top and bottom edges); from a frame on, another layout.
+    pub glyphs: Option<(Glyphs, Option<(usize, Glyphs)>)>,
     pub half: [f64; 2],
     /// Centre at (frame, time): screen pixels, or world pixels for a world layer.
     pub pos: FP,
@@ -52,6 +56,13 @@ pub struct Layer {
     pub shown: FB,
     pub world: bool,
     pub z: i32,
+}
+
+/// A title's glyph layout: its seed and whether its columns are tall.
+#[derive(Clone, Copy)]
+pub struct Glyphs {
+    pub seed: u64,
+    pub tall: bool,
 }
 
 pub struct Shot {
@@ -102,10 +113,14 @@ pub struct Case {
     pub events: Vec<Value>,
     pub releases: Vec<Value>,
     pub claims: Vec<Value>,
+    /// From a frame on, a rectangle `[x0, y0, x1, y1]` (media pixels, even) whose chroma is set to
+    /// `[u, v]`: a change of colour only, the luma unchanged.
+    pub chroma: Option<(usize, [usize; 4], [u8; 2])>,
 }
 
 /// Seed parameters: the development set (1) and a held-out variant (2) with every texture drawn
-/// again, a different sub-pixel start and speeds 10 % higher. Event frames are the same.
+/// again, a different sub-pixel start and speeds 10 % higher. Event frames are the same. Seed 3
+/// is a separate development set of review regression controls (its own scenes and truth).
 #[derive(Clone, Copy)]
 struct P {
     tex_off: u64,
@@ -144,6 +159,7 @@ fn layer(id: &'static str, tex: Tex, half: [f64; 2], pos: FP) -> Layer {
         id,
         tex,
         tex2: None,
+        glyphs: None,
         half,
         pos,
         scale: Box::new(|_, _| 1.0),
@@ -188,6 +204,7 @@ fn base(name: &'static str, category: &'static str, shots: Vec<Shot>, regions: V
         events: vec![],
         releases: vec![],
         claims: vec![],
+        chroma: None,
     }
 }
 
@@ -205,7 +222,10 @@ fn fade(a: usize, b: usize, to: f64) -> Box<dyn Fn(usize, f64) -> (f64, f64) + S
 
 /// Every scene of a seed.
 pub fn cases_for(seed: u64) -> Result<Vec<Case>> {
-    anyhow::ensure!(seed == 1 || seed == 2, "the {SCENARIO} set has seeds 1 (development) and 2 (held out)");
+    anyhow::ensure!((1..=3).contains(&seed), "the {SCENARIO} set has seeds 1 (development), 2 (held out) and 3 (review regression controls, development)");
+    if seed == 3 {
+        return Ok(review_controls(P { tex_off: 9000, dx: 0.21, speed: 1.0 }));
+    }
     let p = if seed == 1 { P { tex_off: 0, dx: 0.0, speed: 1.0 } } else { P { tex_off: 5000, dx: 0.37, speed: 1.1 } };
     let mut v = vec![];
     v.extend(clean_and_distractors(p));
@@ -1105,6 +1125,353 @@ fn releases(p: P) -> Vec<Case> {
 }
 
 /// The value of layer `l` at screen point `s` and frame `k`, or None outside it.
+/// An object sample row of the trace: its box in media pixels (or null) and its visibility.
+fn obj_row(f: usize, obj: &str, bbox: Option<[f64; 4]>, vis: Option<bool>) -> Value {
+    let mut r = row(f, "obj");
+    r["obj"] = json!(obj);
+    r["bbox_px"] = bbox.map_or(Value::Null, |b| json!([crate::motion::r9(b[0]), crate::motion::r9(b[1]), b[2], b[3]]));
+    if let Some(v) = vis {
+        r["vis"] = json!(v);
+    }
+    r
+}
+
+/// Seed 3: controls for the findings of the RM-04 review (identity with rivals anywhere in the
+/// picture, scale steps between search scales, title changes, long blends, brightness and colour
+/// steps, release responses, typed run ids, placement beyond the anchors, declared boxes and
+/// curves, a late jump in a window with nonzero, irregular timestamps). Development only.
+fn review_controls(p: P) -> Vec<Case> {
+    let dx = p.dx;
+    let mut v = vec![];
+
+    // ---- identity: an identical card near (within four sides) or far (beyond), at 320x180 ----
+    for (name, twin_at, back_at) in [
+        ("twin-near-inplace", [200.0, 90.0], [100.0, 90.0]),
+        ("twin-far-inplace", [270.0, 145.0], [60.0, 40.0]),
+        ("twin-far-elsewhere", [270.0, 145.0], [150.0, 60.0]),
+    ] {
+        let tex = obj_tex(p, 201);
+        let first = if name == "twin-near-inplace" { [100.0, 90.0] } else { [60.0, 40.0] };
+        let mut a = layer("card", tex, [20.0, 20.0], Box::new(move |k, _| if k < 28 { [first[0] + dx, first[1]] } else { [back_at[0] + dx, back_at[1]] }));
+        a.shown = Box::new(|k| !(14..28).contains(&k));
+        let twin = layer("twin", tex, [20.0, 20.0], at(twin_at));
+        let mut c = base(name, "identity", one_shot(bg_tex(p, 200), vec![a, twin]), vec![reg("r1", "card")]);
+        c.events.push(ev("disappearance", Some("r1"), 14, 28));
+        let mut e = ev("reappearance", Some("r1"), 28, 29);
+        e["abstain"] = json!(true);
+        e["why"] = json!("an identical card is in view: the identity of what returns is not observable");
+        c.events.push(e);
+        v.push(c);
+    }
+    // A visually different card in view: the return is the region's own.
+    let mut a = layer("card", obj_tex(p, 203), [20.0, 20.0], Box::new(move |k, _| if k < 28 { [60.0 + dx, 40.0] } else { [150.0 + dx, 60.0] }));
+    a.shown = Box::new(|k| !(14..28).contains(&k));
+    let other = layer("other", obj_tex(p, 204), [20.0, 20.0], at([250.0, 130.0]));
+    let mut c = base("rival-distinct", "positive", one_shot(bg_tex(p, 202), vec![a, other]), vec![reg("r1", "card")]);
+    c.events.push(ev("disappearance", Some("r1"), 14, 28));
+    c.events.push(ev("reappearance", Some("r1"), 28, 29));
+    v.push(c);
+    // 1280x720: a 320x120 card hidden for 10 frames returns 400 px away; an identical card far
+    // away (at two sub-pixel phases of the search grid), or none.
+    for (name, twin) in [("twin-720", Some(1000.0)), ("twin-720-shift7", Some(1007.0)), ("unique-720", None)] {
+        let tex = obj_tex(p, 206);
+        let mut a = layer("card", tex, [160.0, 60.0], Box::new(move |k, _| if k < 25 { [328.0 + dx, 300.0] } else { [728.0 + dx, 300.0] }));
+        a.shown = Box::new(|k| !(15..25).contains(&k));
+        let mut layers = vec![a];
+        if let Some(x) = twin {
+            layers.push(layer("twin", tex, [160.0, 60.0], at([x, 600.0])));
+        }
+        let mut c = base(name, if twin.is_some() { "identity" } else { "positive" }, one_shot(bg_tex(p, 205), layers), vec![reg("r1", "card")]);
+        (c.w, c.h) = (1280, 720);
+        c.events.push(ev("disappearance", Some("r1"), 15, 25));
+        let mut e = ev("reappearance", Some("r1"), 25, 26);
+        if twin.is_some() {
+            e["abstain"] = json!(true);
+            e["why"] = json!("an identical card is in view: the identity of what returns is not observable");
+        }
+        c.events.push(e);
+        v.push(c);
+    }
+
+    // ---- a scale step between the search's scales, without and under a fade ----
+    for (name, fade_too) in [("scale-135", false), ("scale-135-fade", true)] {
+        let mut card = layer("card", obj_tex(p, 208), [28.0, 22.0], Box::new(move |k, _| [70.0 + dx + 1.5 * k as f64, 62.0]));
+        card.scale = Box::new(|k, _| if k >= 13 { 1.35 } else { 1.0 });
+        let mut c = base(name, "positive", one_shot(bg_tex(p, 207), vec![card]), vec![reg("r1", "card")]);
+        if fade_too {
+            c.light = fade(6, 30, 0.55);
+        }
+        c.events.push(ev("scale_jump", Some("r1"), 13, 14));
+        v.push(c);
+    }
+
+    // ---- a title whose glyph layout changes on its panel (a content change, not a removal) ----
+    // The new layout's tall glyphs reach near the panel's edges: the edge contrast against the
+    // texture just inside the box drops, though the panel stays.
+    for (name, at_frame, seeds) in [("title-swap", 30, (211, 212)), ("title-swap-early", 12, (213, 214))] {
+        let mut t = layer("title", obj_tex(p, 210), [75.0, 15.0], at([175.0 + dx, 40.0]));
+        t.glyphs = Some((Glyphs { seed: seeds.0 + p.tex_off, tall: false }, Some((at_frame, Glyphs { seed: seeds.1 + p.tex_off, tall: true }))));
+        let mut c = base(name, "positive", one_shot(tx(p, 209, 105.0, 30.0, 12.0), vec![t]), vec![reg("r1", "title")]);
+        c.events.push(ev("content_change", Some("r1"), at_frame, at_frame + 1));
+        v.push(c);
+    }
+    // And the same title removed: a disappearance.
+    let mut t = layer("title", obj_tex(p, 210), [75.0, 15.0], at([175.0 + dx, 40.0]));
+    t.glyphs = Some((Glyphs { seed: 215 + p.tex_off, tall: false }, None));
+    t.shown = Box::new(|k| k < 30);
+    let mut c = base("title-removed", "positive", one_shot(tx(p, 209, 105.0, 30.0, 12.0), vec![t]), vec![reg("r1", "title")]);
+    c.events.push(ev("disappearance", Some("r1"), 30, 48));
+    v.push(c);
+
+    // ---- a 3-second dissolve (frames 20 to 109) to a scene without the card ----
+    let a = Shot { bg: bg_tex(p, 216), cam: still_cam(), layers: vec![layer("card", obj_tex(p, 217), [20.0, 20.0], at([100.0 + dx, 90.0]))] };
+    let b = Shot { bg: tx(p, 218, 110.0, 55.0, 10.0), cam: still_cam(), layers: vec![] };
+    let mut c = base("dissolve-long", "dissolve", vec![a, b], vec![reg("r1", "card")]);
+    c.times = steady(130, 30.0);
+    c.mix = Box::new(|k| {
+        let a = ((k as f64 - 19.0) / 91.0).clamp(0.0, 1.0);
+        if a <= 0.0 {
+            vec![(0, 1.0)]
+        } else if a >= 1.0 {
+            vec![(1, 1.0)]
+        } else {
+            vec![(0, 1.0 - a), (1, a)]
+        }
+    });
+    c.events.push(ev("dissolve", None, 20, 110));
+    v.push(c);
+
+    // ---- permanent steps of brightness (whole picture, one layer) and of colour only ----
+    let mut c = base(
+        "luma-step-global",
+        "luma_step",
+        one_shot(bg_tex(p, 220), vec![layer("card", obj_tex(p, 221), [20.0, 20.0], Box::new(move |k, _| [100.0 + dx + 2.0 * k as f64, 90.0]))]),
+        vec![reg("r1", "card")],
+    );
+    c.light = Box::new(|k, _| (if k >= 20 { 0.6 } else { 1.0 }, 0.0));
+    v.push(c);
+    let mut card = layer("card", obj_tex(p, 223), [20.0, 20.0], at([160.0 + dx, 90.0]));
+    card.flash = Box::new(|k, _| if k >= 20 { 45.0 } else { 0.0 });
+    v.push(base("luma-step-region", "luma_step", one_shot(bg_tex(p, 222), vec![card]), vec![reg("r1", "card")]));
+    let mut c =
+        base("chroma-step", "chroma", one_shot(bg_tex(p, 224), vec![layer("card", obj_tex(p, 225), [20.0, 20.0], at([160.0, 90.0]))]), vec![reg("r1", "card")]);
+    c.chroma = Some((20, [140, 70, 180, 110], [90, 200]));
+    v.push(c);
+
+    // ---- a late jump, in a window, with nonzero and irregular timestamps ----
+    let cycle = [0.020, 0.033, 0.045, 0.027, 0.040];
+    let mut times = vec![0.5];
+    for k in 1..50 {
+        times.push(times[k - 1] + cycle[k % 5]);
+    }
+    let mut c = base(
+        "jump-late-vfr",
+        "positive",
+        one_shot(
+            bg_tex(p, 226),
+            vec![layer("card", obj_tex(p, 227), [16.0, 16.0], Box::new(move |k, t| [40.0 + dx + 60.0 * t + if k >= 30 { 30.0 } else { 0.0 }, 60.0]))],
+        ),
+        vec![reg("r1", "card")],
+    );
+    c.times = times;
+    c.events.push(ev("position_jump", Some("r1"), 30, 31));
+    v.push(c);
+
+    // ---- release responses ----
+    let anchors = vec![(0, 0.002), (47, 0.002)];
+    let press = |f_down: usize, f_up: usize, pointer: i64| {
+        vec![
+            gesture(f_down, "down", pointer, "button"),
+            {
+                let mut r = row(f_down + 1, "consume");
+                r["pointer"] = json!(pointer);
+                r["target"] = json!("button");
+                r
+            },
+            gesture(f_up, "up", pointer, ""),
+        ]
+    };
+    let rel = |pointer: i64, status: &str, release: usize, first: Option<usize>, settle: Option<usize>| json!({"region": "r1", "pointer": pointer, "status": status, "release_kind": "up", "release_frame": release, "first_return": first, "settle": settle});
+    // Scale: pressed to 0.85, released at 20, then: farther down (0.75), or overshooting (1.06 at
+    // 25, back to 1 at 29).
+    for (name, after) in [("release-wrong-way-scale", 0u8), ("release-overshoot", 1u8)] {
+        let mut b = layer("button", obj_tex(p, 231), [24.0, 24.0], at([180.0 + dx, 90.0]));
+        b.scale = Box::new(move |k, _| {
+            let kf = k as f64;
+            if k <= 20 {
+                return 1.0 - 0.15 * smooth((kf - 10.0) / 4.0);
+            }
+            if after == 0 {
+                0.85 - 0.10 * smooth((kf - 20.0) / 6.0)
+            } else if k <= 25 {
+                0.85 + 0.21 * smooth((kf - 20.0) / 5.0)
+            } else {
+                1.06 - 0.06 * smooth((kf - 25.0) / 4.0)
+            }
+        });
+        let mut c = base(name, "release", one_shot(bg_tex(p, 230), vec![b]), vec![]);
+        c.regions = vec![Reg { id: "r1", shot: 0, layer: "button", role: "target", target: Some("button") }];
+        c.trace = Some(TraceSpec { rows: press(10, 20, 0), animations: vec![], anchors: anchors.clone() });
+        c.releases.push(if after == 0 { rel(0, "moved_away", 20, None, None) } else { rel(0, "returned", 20, Some(21), Some(29)) });
+        v.push(c);
+    }
+    // Position: pressed 6 px down, released at 20, then 8 px farther down.
+    let mut b = layer(
+        "button",
+        obj_tex(p, 233),
+        [24.0, 24.0],
+        Box::new(move |k, _| {
+            let kf = k as f64;
+            let y = if k <= 20 { 90.0 + 6.0 * smooth((kf - 10.0) / 4.0) } else { 96.0 + 8.0 * smooth((kf - 20.0) / 6.0) };
+            [180.0 + dx, y]
+        }),
+    );
+    b.z = 1;
+    let mut c = base("release-wrong-way-pos", "release", one_shot(bg_tex(p, 232), vec![b]), vec![]);
+    c.regions = vec![Reg { id: "r1", shot: 0, layer: "button", role: "target", target: Some("button") }];
+    c.trace = Some(TraceSpec { rows: press(10, 20, 0), animations: vec![], anchors: anchors.clone() });
+    c.releases.push(rel(0, "moved_away", 20, None, None));
+    v.push(c);
+    // The button stays pressed on screen while the camera pans from the release on: the picture
+    // moves, the button does not return.
+    let mut b = layer("button", obj_tex(p, 235), [24.0, 24.0], at([180.0 + dx, 90.0]));
+    b.scale = Box::new(|k, _| button_scale(k, 1, 10, 20));
+    let mut c = base(
+        "release-camera-only",
+        "release",
+        vec![Shot { bg: bg_tex(p, 234), cam: Box::new(|k, _| [3.0 * (k as f64 - 20.0).max(0.0), 0.0]), layers: vec![b] }],
+        vec![],
+    );
+    c.regions = vec![Reg { id: "r1", shot: 0, layer: "button", role: "target", target: Some("button") }];
+    c.trace = Some(TraceSpec { rows: press(10, 20, 0), animations: vec![], anchors: anchors.clone() });
+    c.releases.push(rel(0, "no_return", 20, None, None));
+    v.push(c);
+    // A world button under a steady pan returns normally (its picture-relative position is still).
+    let mut b = layer("button", obj_tex(p, 237), [24.0, 24.0], at([180.0 + dx, 90.0]));
+    b.world = true;
+    b.scale = Box::new(|k, _| button_scale(k, 0, 10, 20));
+    let mut c = base("release-world-pan", "release", vec![Shot { bg: bg_tex(p, 236), cam: Box::new(|k, _| [1.5 * k as f64, 0.0]), layers: vec![b] }], vec![]);
+    c.regions = vec![Reg { id: "r1", shot: 0, layer: "button", role: "target", target: Some("button") }];
+    c.trace = Some(TraceSpec { rows: press(10, 20, 0), animations: vec![], anchors: anchors.clone() });
+    c.releases.push(rel(0, "returned", 20, Some(21), Some(27)));
+    v.push(c);
+    // Pressed again (another pointer) at 23 before it settled; released at 33, back by 40.
+    let mut b = layer("button", obj_tex(p, 239), [24.0, 24.0], at([180.0 + dx, 90.0]));
+    b.scale = Box::new(|k, _| {
+        let s23 = button_scale(23, 0, 10, 20);
+        let kf = k as f64;
+        if k <= 23 {
+            button_scale(k, 0, 10, 20)
+        } else if k <= 33 {
+            s23 - (s23 - 0.85) * smooth((kf - 23.0) / 4.0)
+        } else {
+            0.85 + 0.15 * smooth((kf - 33.0) / 7.0)
+        }
+    });
+    let mut c = base("release-repress", "release", one_shot(bg_tex(p, 238), vec![b]), vec![]);
+    c.regions = vec![Reg { id: "r1", shot: 0, layer: "button", role: "target", target: Some("button") }];
+    let mut rows = press(10, 20, 0);
+    rows.extend(press(23, 33, 1));
+    rows.sort_by_key(|x| x["f"].as_u64().unwrap());
+    c.trace = Some(TraceSpec { rows, animations: vec![], anchors: anchors.clone() });
+    c.releases.push(rel(0, "not_settled", 20, None, None));
+    c.releases.push(rel(1, "no_baseline", 33, None, None));
+    v.push(c);
+
+    // ---- traces ----
+    // Two overlapping runs whose ids differ only by type (1 and "1"): a jump inside both.
+    let mut c = base(
+        "trace-typed-ids",
+        "positive",
+        one_shot(
+            bg_tex(p, 240),
+            vec![layer("card", obj_tex(p, 241), [20.0, 20.0], Box::new(move |k, t| [70.0 + dx + 90.0 * t + if k >= 24 { 30.0 } else { 0.0 }, 90.0]))],
+        ),
+        vec![],
+    );
+    c.regions = vec![Reg { id: "r1", shot: 0, layer: "card", role: "target", target: Some("card") }];
+    let mut s1 = anim(16, true, "card.pulse", 0, "card", 0.8);
+    s1["run"] = json!("1");
+    let mut e1 = end(40, "card.pulse", 0, false);
+    e1["run"] = json!("1");
+    c.trace = Some(TraceSpec {
+        rows: vec![anim(8, true, "card.pulse", 1, "card", 0.8), s1, end(32, "card.pulse", 1, false), e1],
+        animations: vec!["card.pulse"],
+        anchors: anchors.clone(),
+    });
+    let mut e = ev("position_jump", Some("r1"), 24, 25);
+    e["association"] = json!({"expect": "ambiguous", "allowed": ["card.pulse#1", "card.pulse#\"1\""]});
+    c.events.push(e);
+    v.push(c);
+    // Anchors over the first 12 frames only: the runs at the jump cannot be placed.
+    let mut c = base(
+        "trace-unplaced",
+        "positive",
+        one_shot(
+            bg_tex(p, 242),
+            vec![layer("card", obj_tex(p, 243), [20.0, 20.0], Box::new(move |k, t| [70.0 + dx + 90.0 * t + if k >= 30 { 30.0 } else { 0.0 }, 90.0]))],
+        ),
+        vec![],
+    );
+    c.regions = vec![Reg { id: "r1", shot: 0, layer: "card", role: "target", target: Some("card") }];
+    c.trace = Some(TraceSpec {
+        rows: vec![anim(20, true, "card.move", 1, "card", 0.6), end(38, "card.move", 1, false)],
+        animations: vec!["card.move"],
+        anchors: vec![(0, 0.002), (12, 0.002)],
+    });
+    c.events.push(ev("position_jump", Some("r1"), 30, 31));
+    v.push(c);
+    // A declared move over frames 8 to 26 with object boxes: the same pixels, boxes that agree, run
+    // the other way, or are partial, missing and conflicting; and pixels on a smoothstep curve
+    // declared linear, smoothstep, or with an ease the checks do not know.
+    let lin = |k: usize| 80.0 + 4.0 * (k as f64 - 8.0).clamp(0.0, 18.0);
+    let smo = |k: usize| 80.0 + 72.0 * smooth((k as f64 - 8.0) / 18.0);
+    let cases: [(&'static str, u8, &'static str, u8); 6] = [
+        ("trace-boxes-agree", 0, "linear", 0),
+        ("trace-boxes-contradict", 0, "linear", 1),
+        ("trace-boxes-partial", 0, "linear", 2),
+        ("trace-curve-smooth-as-linear", 1, "linear", 3),
+        ("trace-curve-smooth-declared", 1, "smoothstep", 3),
+        ("trace-curve-unknown-ease", 1, "spring", 3),
+    ];
+    for (name, curve, ease, boxes) in cases {
+        let xs = move |k: usize| if curve == 0 { lin(k) } else { smo(k) };
+        let mut c = base(
+            name,
+            "trace",
+            // The same pictures within each group: only the trace differs.
+            one_shot(
+                bg_tex(p, 244 + 2 * curve as u64),
+                vec![layer("card", obj_tex(p, 245 + 2 * curve as u64), [20.0, 20.0], Box::new(move |k, _| [xs(k) + dx, 90.0]))],
+            ),
+            vec![],
+        );
+        c.regions = vec![Reg { id: "r1", shot: 0, layer: "card", role: "target", target: Some("card") }];
+        let mut start = anim(8, true, "card.move", 1, "card", 0.6);
+        start["ease"] = json!(ease);
+        let mut rows = vec![start, end(26, "card.move", 1, false)];
+        for k in 0..48 {
+            let b = |x: f64| Some([x - 20.0 + dx, 70.0, 40.0, 40.0]);
+            match boxes {
+                0 => rows.push(obj_row(k, "card", b(lin(k)), Some(true))),
+                1 => rows.push(obj_row(k, "card", b(232.0 - lin(k)), Some(true))),
+                2 => match k % 6 {
+                    0 => rows.push(obj_row(k, "card", b(lin(k)), Some(true))),
+                    2 => rows.push(obj_row(k, "card", None, Some(true))),
+                    4 => rows.push(obj_row(k, "card", b(lin(k)), Some(false))),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        rows.sort_by_key(|x| x["f"].as_u64().unwrap());
+        c.trace = Some(TraceSpec { rows, animations: vec!["card.move"], anchors: anchors.clone() });
+        c.claims.push(json!({"region": "r1", "run": "card.move#1", "status": "visible", "declared_s": 0.6, "visible_s": 0.6}));
+        v.push(c);
+    }
+    v
+}
+
 fn layer_at(l: &Layer, k: usize, t: f64, cam: [f64; 2], s: [f64; 2]) -> Option<(f64, f64)> {
     if !(l.shown)(k) {
         return None;
@@ -1119,11 +1486,46 @@ fn layer_at(l: &Layer, k: usize, t: f64, cam: [f64; 2], s: [f64; 2]) -> Option<(
     if u[0].abs() > l.half[0] || u[1].abs() > l.half[1] {
         return None;
     }
+    if let Some((g0, swap)) = l.glyphs {
+        let g = match swap {
+            Some((from, g1)) if k >= from => g1,
+            _ => g0,
+        };
+        return Some((glyph_value(g, u, l.half) + (l.flash)(k, t), a));
+    }
     let tex = match l.tex2 {
         Some((from, t2)) if k >= from => t2,
         _ => l.tex,
     };
     Some((tex.eval(u[0], u[1]) + (l.flash)(k, t), a))
+}
+
+/// A title's value at local point `u`: a panel of luma 60 with glyph columns of luma 210, each 3
+/// to 8 units wide, 2 to 5 apart (a seeded layout); short columns span the middle of the panel's
+/// height and a random part above and below, tall ones run to 3 units from its edges.
+fn glyph_value(g: Glyphs, u: [f64; 2], half: [f64; 2]) -> f64 {
+    let seed = g.seed;
+    let rnd = |i: u64, j: u64| {
+        let mut h = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ j.wrapping_mul(0x1656_67B1_9E37_79F9);
+        h ^= h >> 31;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 29;
+        (h >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let (x, y) = (u[0] + half[0], u[1] + half[1]);
+    let (w, h) = (2.0 * half[0], 2.0 * half[1]);
+    let mut gx = 4.0;
+    let mut i = 0;
+    while gx < w - 6.0 {
+        let gw = 3.0 + (rnd(i, 0) * 6.0).floor();
+        let (top, bot) = if g.tall { (3.0, h - 3.0) } else { (h / 3.0 - (rnd(i, 1) * 3.0).floor(), 2.0 * h / 3.0 + (rnd(i, 2) * 3.0).floor()) };
+        if x >= gx && x < gx + gw && y >= top && y < bot {
+            return 210.0;
+        }
+        gx += gw + 2.0 + (rnd(i, 3) * 4.0).floor();
+        i += 1;
+    }
+    60.0
 }
 
 fn centre(l: &Layer, k: usize, t: f64, cam: [f64; 2]) -> [f64; 2] {
@@ -1297,7 +1699,18 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
     }
 
     let ms: Vec<i64> = case.times.iter().map(|t| (t * 1000.0).round() as i64).collect();
-    let yuv: Vec<Yuv> = pics.iter().map(|p| yuv_of(p, case.w, case.h)).collect();
+    let mut yuv: Vec<Yuv> = pics.iter().map(|p| yuv_of(p, case.w, case.h)).collect();
+    if let Some((from, r, uv)) = case.chroma {
+        for y in yuv.iter_mut().skip(from) {
+            let cw = case.w.div_ceil(2);
+            for j in r[1] / 2..r[3] / 2 {
+                for i in r[0] / 2..r[2] / 2 {
+                    y.u[j * cw + i] = uv[0];
+                    y.v[j * cw + i] = uv[1];
+                }
+            }
+        }
+    }
     vp9::write_webm_at(&dir.join("clip.webm"), &yuv, &ms, case.fps as u32, None, None)?;
     let steady = case.times.iter().enumerate().all(|(k, &t)| (t - k as f64 / case.fps).abs() < 1e-9);
     // Neutral region boxes at the first frame, rounded inward.
@@ -1416,7 +1829,29 @@ mod tests {
                 }
             }
         }
-        assert!(cases_for(3).is_err());
+        assert!(cases_for(4).is_err());
+    }
+
+    /// Seed 3 alone (the seed-2 list is not built here): unique names, valid regions, rising
+    /// times, and no fourth seed.
+    #[test]
+    fn review_controls_are_consistent() {
+        let all = cases_for(3).unwrap();
+        let mut names: Vec<&str> = all.iter().map(|c| c.name).collect();
+        names.sort();
+        let n = names.len();
+        names.dedup();
+        assert_eq!(n, names.len(), "duplicate case names");
+        for c in &all {
+            assert!(c.times.len() >= 48 && c.times.windows(2).all(|w| w[1] > w[0]), "{}", c.name);
+            for r in &c.regions {
+                assert!(c.shots[r.shot].layers.iter().any(|l| l.id == r.layer), "{} {}", c.name, r.id);
+            }
+            if let Some(t) = &c.trace {
+                assert!(t.rows.windows(2).all(|w| w[0]["f"].as_u64() <= w[1]["f"].as_u64()), "{}", c.name);
+            }
+        }
+        assert!(cases_for(4).is_err() && cases_for(0).is_err());
     }
 
     #[test]

@@ -422,7 +422,7 @@ fn gen_publishes_only_to_a_new_path() {
     assert!(fresh.join("labels/index.json").is_file() && fresh.join("gap-1f/session.json").is_file());
     let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
     assert!(!names.iter().any(|n| n.contains("retina-gen")), "{names:?}");
-    assert_eq!(run(&["gen", "--scenario", "motion-rm04", "--seed", "3", "--out", s(&dir.join("x"))]).status.code(), Some(2));
+    assert_eq!(run(&["gen", "--scenario", "motion-rm04", "--seed", "4", "--out", s(&dir.join("x"))]).status.code(), Some(2));
     // No session references the labels.
     for e in std::fs::read_dir(&fresh).unwrap() {
         let p = e.unwrap().path().join("session.json");
@@ -446,6 +446,322 @@ fn help_examples_run() {
         let o = run(&a);
         assert!(o.status.success(), "{l}: {}", String::from_utf8_lossy(&o.stderr));
     }
+}
+
+// ---- Regression controls for the review of 6353b98 (seed 3, development) ----
+
+/// The review regression controls (seed 3), generated once.
+fn set3() -> &'static (PathBuf, Value) {
+    static SET: OnceLock<(PathBuf, Value)> = OnceLock::new();
+    SET.get_or_init(|| {
+        let dir = tmp("motion_track", "set3");
+        let index = retina::motion::rm04::write_some_seed(&dir, 3, |_| true).unwrap();
+        (dir, index)
+    })
+}
+
+fn input3(name: &str) -> PathBuf {
+    let (root, index) = set3();
+    let c = index["cases"].as_array().unwrap().iter().find(|c| c["case"] == name).unwrap_or_else(|| panic!("no case {name}"));
+    root.join(c["input"].as_str().unwrap())
+}
+
+fn run3(name: &str, extra: &[&str]) -> Value {
+    let mut a = vec!["--target", "r1"];
+    a.extend_from_slice(extra);
+    let (code, r) = track(&input3(name), &a);
+    assert_eq!(code, 0, "{name}: {r}");
+    r
+}
+
+fn pieces_of(r: &Value) -> Vec<(u64, u64, String, String)> {
+    r["tracks"]["r1"]["pieces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["from"].as_u64().unwrap(),
+                p["to"].as_u64().unwrap(),
+                p["start"]["reason"].as_str().unwrap().to_string(),
+                p["end"]["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A window that starts after the first frame: indices inside the track are relative, frames and
+/// timestamps in the report absolute. A jump at the window's relative index FIRST (and next to
+/// it) is found, the track is one piece, and its velocities use the stored (nonzero, irregular)
+/// timestamps.
+#[test]
+fn a_window_keeps_one_track_and_finds_a_late_jump() {
+    let (root, _) = set3();
+    let labels: Value = serde_json::from_str(&std::fs::read_to_string(root.join("labels/jump-late-vfr.json")).unwrap()).unwrap();
+    for first in [14u64, 15, 16] {
+        let w = format!("{first}..50");
+        // The card's box at the window's first frame, rounded inward (as the user would give it).
+        let b: Vec<f64> = labels["per_frame"][first as usize]["regions"]["r1"]["box"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let (x0, y0) = (b[0].ceil(), b[1].ceil());
+        let spec = format!("r1={},{},{},{}", x0, y0, (b[0] + b[2]).floor() - x0, (b[1] + b[3]).floor() - y0);
+        let (code, r) = track(&input3("jump-late-vfr"), &["--target", &spec, "--frames", &w]);
+        assert_eq!(code, 0, "{r}");
+        assert_eq!(candidates(&r), [("position_jump".to_string(), "r1".to_string(), 30)], "--frames {w}: {}", r["events"]);
+        assert_eq!(pieces_of(&r), [(first, 49, "given".to_string(), "end_of_analysis".to_string())], "--frames {w}");
+        let obs = r["tracks"]["r1"]["observations"].as_array().unwrap();
+        assert_eq!(obs[0]["pos"], first);
+        assert!(obs[0]["pts_s"].as_f64().unwrap() > 0.5, "{}", obs[0]);
+        // About 60 px/s away from the jump, on the stored timestamps.
+        let v: Vec<f64> = obs.iter().filter(|o| !(29..=31).contains(&o["pos"].as_u64().unwrap())).filter_map(|o| o["velocity_px_s"][0].as_f64()).collect();
+        assert!(v.len() >= 30, "--frames {w}: {} velocities", v.len());
+        assert!(v.iter().all(|x| (x - 60.0).abs() < 8.0), "--frames {w}: {v:?}");
+    }
+}
+
+/// Every path inside a track uses window-relative indices: a window that starts after the first
+/// frame gives the same events (re-detection, a timing gap, a layer lag, an irregular rate) as
+/// the whole clip, with absolute frames.
+#[test]
+fn windows_give_the_events_of_the_whole_clip() {
+    let (root, index) = set();
+    for (name, first) in [("disappear-reappear", 5u64), ("reappear-elsewhere", 7), ("timing-gap", 6), ("layer-delay", 9), ("vfr-jump", 4)] {
+        let c = index["cases"].as_array().unwrap().iter().find(|c| c["case"] == name).unwrap();
+        let labels: Value = serde_json::from_str(&std::fs::read_to_string(root.join(c["labels"].as_str().unwrap())).unwrap()).unwrap();
+        let input = root.join(c["input"].as_str().unwrap());
+        let full = run_case(name);
+        // Each region's box at the window's first frame, rounded inward.
+        let mut specs = vec![];
+        for (id, r) in labels["per_frame"][first as usize]["regions"].as_object().unwrap() {
+            let b: Vec<f64> = r["box"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let (x0, y0) = (b[0].ceil(), b[1].ceil());
+            specs.push(format!("{id}={},{},{},{}", x0, y0, (b[0] + b[2]).floor() - x0, (b[1] + b[3]).floor() - y0));
+        }
+        let end = labels["frames"].as_u64().unwrap();
+        let w = format!("{first}..{end}");
+        let mut a: Vec<&str> = vec![];
+        for sp in &specs {
+            a.extend(["--target", sp.as_str()]);
+        }
+        a.extend(["--frames", w.as_str()]);
+        let (code, r) = track(&input, &a);
+        assert_eq!(code, 0, "{name}: {r}");
+        // A layer lag spans the analysed frames: it starts with the window.
+        let at = |r: &Value| -> Vec<(String, String, u64)> { candidates(r).into_iter().map(|c| if c.0 == "layer_lag" { (c.0, c.1, 0) } else { c }).collect() };
+        assert_eq!(at(&r), at(&full), "{name} --frames {w}: {}\n{}", r["events"], full["events"]);
+        assert_eq!(r["tracks"]["r1"]["pieces"][0]["from"], first, "{name}");
+        if name == "layer-delay" {
+            let (l0, l1) = (full["layer_timing"][0]["lag_frames"].as_f64().unwrap(), r["layer_timing"][0]["lag_frames"].as_f64().unwrap());
+            assert!((l0 - l1).abs() < 0.2, "{name}: {l0} {l1}");
+        }
+    }
+}
+
+/// An object that looks like the region, anywhere in the picture (near, beyond four box sides,
+/// in a 1280x720 picture at two phases of the search grid), makes the return's identity
+/// undetermined; a visually different object does not, and a unique return is taken up.
+#[test]
+fn rivals_anywhere_in_the_picture_make_identity_ambiguous() {
+    for (name, back) in [("twin-near-inplace", 28), ("twin-far-inplace", 28), ("twin-far-elsewhere", 28), ("twin-720", 25), ("twin-720-shift7", 25)] {
+        let r = run3(name, &[]);
+        assert!(pieces_of(&r).iter().all(|p| p.2 == "given"), "{name}: {:?}", pieces_of(&r));
+        assert!(!candidates(&r).iter().any(|c| c.0 == "reappearance"), "{name}: {}", r["events"]);
+        let u = r["undetermined"].as_array().unwrap();
+        let e = u.iter().find(|e| e["class"] == "reappearance").unwrap_or_else(|| panic!("{name}: {u:?}"));
+        assert_eq!(e["frames"][0], back, "{name}: {e}");
+        assert_eq!(e["evidence"]["rival_scan"]["rivals_at_loss"], 1, "{name}: {e}");
+    }
+    for (name, back) in [("rival-distinct", 28u64), ("unique-720", 25)] {
+        let r = run3(name, &[]);
+        assert!(candidates(&r).contains(&("reappearance".to_string(), "r1".to_string(), back)), "{name}: {}", r["events"]);
+        let p = pieces_of(&r);
+        assert_eq!((p.len(), p[1].0, p[1].2.as_str()), (2, back, "reacquired"), "{name}: {p:?}");
+        let ev = &r["tracks"]["r1"]["pieces"][1]["start"]["identity"]["rival_scan"];
+        assert_eq!((ev["rivals_at_loss"].as_u64(), ev["rivals_now"].as_u64()), (Some(0), Some(0)), "{name}: {ev}");
+    }
+}
+
+/// A scale step between the search's scales is a scale jump, not an occlusion; a new glyph layout
+/// on a title's panel is a content change, the title removed a disappearance; a long dissolve is
+/// a dissolve and explains the region's change; permanent brightness steps and a change of
+/// colour only are not events (the colour is not read: a documented limitation).
+#[test]
+fn scale_steps_titles_blends_and_steps() {
+    for name in ["scale-135", "scale-135-fade"] {
+        let r = run3(name, &[]);
+        assert_eq!(candidates(&r), [("scale_jump".to_string(), "r1".to_string(), 13)], "{name}: {}", r["events"]);
+    }
+    for (name, at) in [("title-swap", 30u64), ("title-swap-early", 12)] {
+        let r = run3(name, &[]);
+        assert_eq!(candidates(&r), [("content_change".to_string(), "r1".to_string(), at)], "{name}: {}", r["events"]);
+        let e = &r["events"][0]["evidence"]["box_vs_ring"];
+        assert_eq!(e["surroundings_shown"], false, "{name}: {e}");
+    }
+    let r = run3("title-removed", &[]);
+    assert_eq!(candidates(&r), [("disappearance".to_string(), "r1".to_string(), 30)], "{}", r["events"]);
+    let r = run3("dissolve-long", &[]);
+    let c = candidates(&r);
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!((c[0].0.as_str(), c[0].1.as_str()), ("dissolve", "picture"));
+    assert!((19..=22).contains(&c[0].2), "{c:?}");
+    let d = r["events"].as_array().unwrap().iter().find(|e| e["class"] == "dissolve").unwrap();
+    assert!((107..=111).contains(&d["frames"][1].as_u64().unwrap()), "{d}");
+    assert_eq!(d["evidence"]["compared_frames_apart"], 8, "{d}");
+    assert!(r["undetermined"].as_array().unwrap().iter().any(|u| u["region"] == "r1" && u["evidence"]["explained_by"] == "dissolve"));
+    assert_eq!(pieces_of(&r)[0].3, "transition");
+    for name in ["luma-step-global", "luma-step-region", "chroma-step"] {
+        let r = run3(name, &[]);
+        assert!(candidates(&r).is_empty(), "{name}: {}", r["events"]);
+        assert_eq!(pieces_of(&r).len(), 1, "{name}");
+    }
+}
+
+/// Releases measure the return toward the state before the press, in the frame of reference
+/// where the control rested: motion away from rest is not a return, a camera that moves while the
+/// control stays pressed is not one, a world control under a pan returns against the picture, an
+/// overshoot settles at rest, and a second press before settling leaves no baseline.
+#[test]
+fn releases_measure_recovery_toward_rest() {
+    let row = |name: &str, pointer: u64| -> Value {
+        let r = run3(name, &[]);
+        r["releases"].as_array().unwrap().iter().find(|x| x["pointer"] == pointer).unwrap_or_else(|| panic!("{name}: {}", r["releases"])).clone()
+    };
+    let f = |x: &Value| (x["status"].as_str().unwrap().to_string(), x["first_return"]["frame"].as_u64(), x["settle"]["frame"].as_u64());
+    assert_eq!(f(&row("release-wrong-way-scale", 0)), ("moved_away".into(), None, None));
+    assert_eq!(f(&row("release-wrong-way-pos", 0)), ("moved_away".into(), None, None));
+    assert_eq!(f(&row("release-camera-only", 0)), ("no_return".into(), None, None));
+    let w = row("release-world-pan", 0);
+    assert_eq!(f(&w), ("returned".into(), Some(21), Some(27)), "{w}");
+    assert_eq!(w["rest_frame_of_reference"], "picture");
+    let o = row("release-overshoot", 0);
+    assert_eq!(f(&o), ("returned".into(), Some(21), Some(29)), "{o}");
+    assert!(o["overshoot_share"].as_f64().unwrap() > 0.1, "{o}");
+    assert_eq!(f(&row("release-repress", 0)).0, "not_settled");
+    assert_eq!(f(&row("release-repress", 1)).0, "no_baseline");
+}
+
+/// Run ids keep their type: 1 and "1" are two runs, in candidates and keys.
+#[test]
+fn run_ids_keep_their_type() {
+    let r = run3("trace-typed-ids", &[]);
+    let a = &r["events"].as_array().unwrap().iter().find(|e| e["class"] == "position_jump").unwrap()["association"];
+    assert_eq!(a["status"], "ambiguous", "{a}");
+    assert_eq!(a["candidates"], json!(["card.pulse#1", "card.pulse#\"1\""]), "{a}");
+    let keys: Vec<&Value> = a["candidate_keys"].as_array().unwrap().iter().map(|k| &k["run"]).collect();
+    assert_eq!(keys, [&json!(1), &json!("1")], "{a}");
+}
+
+/// Runs beyond the anchors' span are not placed: an event they may overlap gets no confident
+/// answer.
+#[test]
+fn runs_beyond_the_anchors_are_not_placed() {
+    let r = run3("trace-unplaced", &[]);
+    let a = &r["events"].as_array().unwrap().iter().find(|e| e["class"] == "position_jump").unwrap()["association"];
+    assert_eq!(a["status"], "uncertain", "{a}");
+    assert_eq!(a["unplaced"], json!(["card.move#1"]), "{a}");
+    assert_eq!(r["alignment"]["runs_unplaced"], 1, "{}", r["alignment"]);
+}
+
+/// Declared object boxes are compared with the pixels in display pixels: the same pictures with
+/// boxes that agree, run the other way, or are partial, missing and conflicting; and declared
+/// curves against the measured progress, with durations judged under any supported curve.
+#[test]
+fn declared_boxes_and_curves_are_checked_on_pixels() {
+    let agree = run3("trace-boxes-agree", &[]);
+    let contra = run3("trace-boxes-contradict", &[]);
+    assert_eq!(agree["tracks"], contra["tracks"]);
+    let pc = |r: &Value| r["claims"][0]["position_check"].clone();
+    let (a, c) = (pc(&agree), pc(&contra));
+    assert_eq!((a["status"].as_str(), c["status"].as_str()), (Some("consistent"), Some("contradicts")), "{a}\n{c}");
+    assert_eq!(a["path"]["status"], "consistent");
+    assert_eq!(c["path"]["status"], "differs");
+    assert!(a["centre_error_px"]["median"].as_f64().unwrap() < 1.0, "{a}");
+    let d = &agree["declared_positions"][0];
+    assert_eq!((d["region"].as_str(), d["status"].as_str()), (Some("r1"), Some("consistent")), "{d}");
+    assert_eq!(contra["declared_positions"][0]["status"], "contradicts");
+    // Partial: one sample in three has no box, one in three says hidden while the region is seen.
+    let p = &run3("trace-boxes-partial", &[])["declared_positions"][0];
+    // The positions agree, but samples that declare the object hidden while it is seen
+    // contradict the trace.
+    assert_eq!(p["status"], "contradicts", "{p}");
+    assert_eq!((p["compared"].as_u64(), p["skipped"]["no_bbox_px"].as_u64(), p["declared_hidden_but_visible"].as_u64()), (Some(8), Some(8), Some(8)), "{p}");
+    assert!(p["centre_error_px"]["median"].as_f64().unwrap() < 1.0, "{p}");
+    assert!(p["why"].as_str().unwrap().contains("hidden"), "{p}");
+    // Curves.
+    let cc = |name: &str| run3(name, &[])["claims"][0].clone();
+    let x = cc("trace-curve-smooth-as-linear");
+    assert_eq!(x["curve_check"]["status"], "differs", "{x}");
+    assert_eq!(x["curve_check"]["best_fit"]["curve"], "smoothstep", "{x}");
+    assert_eq!(x["duration_check"]["status"], "consistent", "{x}");
+    let x = cc("trace-curve-smooth-declared");
+    assert_eq!(x["curve_check"]["status"], "consistent", "{x}");
+    let x = cc("trace-curve-unknown-ease");
+    assert_eq!(x["curve_check"]["status"], "not_compared", "{x}");
+    assert_eq!(x["curve_check"]["ease"], "spring", "{x}");
+}
+
+/// Many runs, gestures and object samples: exact totals, bounded lists, a bounded report.
+#[test]
+fn large_traces_give_exact_totals_and_bounded_lists() {
+    let dir = tmp("motion_track", "scaling");
+    retina::motion::rm04::write_some_seed(&dir, 1, |c| c.name == "trace-overlap").unwrap();
+    let case = dir.join("trace-overlap");
+    let n_runs = 20_000u64;
+    let n_presses = 5_000u64;
+    let mut rows = String::new();
+    let row = |v: Value| serde_json::to_string(&v).unwrap() + "\n";
+    let t = |f: u64| (f as f64 / 30.0 * 1e6).round() / 1e6;
+    // Runs on the card that all overlap the jump at frame 24, opened and closed in order.
+    let mut lines: Vec<(u64, Value)> = vec![];
+    for i in 0..n_runs {
+        let f0 = 2 + 18 * i / n_runs;
+        lines.push((
+            f0,
+            json!({"f": f0, "t": t(f0), "ev": "anim_start", "id": "card.pulse", "run": i + 1, "target": "card", "dur": 26.0 / 30.0, "ease": "linear"}),
+        ));
+        lines.push((f0 + 26, json!({"f": f0 + 26, "t": t(f0 + 26), "ev": "anim_end", "id": "card.pulse", "run": i + 1, "interrupted": false})));
+    }
+    for i in 0..n_presses {
+        let f0 = 1 + 44 * i / n_presses;
+        lines.push((f0, json!({"f": f0, "t": t(f0), "ev": "down", "pointer": i, "target": "card"})));
+        lines.push((f0 + 1, json!({"f": f0 + 1, "t": t(f0 + 1), "ev": "up", "pointer": i})));
+    }
+    lines.sort_by_key(|a| a.0);
+    for (_, v) in lines {
+        rows.push_str(&row(v));
+    }
+    std::fs::write(case.join("events.jsonl"), rows).unwrap();
+    let started = std::time::Instant::now();
+    let o = run(&["motion", "track", s(&case), "--target", "r1", "--json"]);
+    let secs = started.elapsed().as_secs_f64();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout[..o.stdout.len().min(2000)]));
+    assert!(o.stdout.len() < 4_000_000, "{} bytes", o.stdout.len());
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let a = &r["events"].as_array().unwrap().iter().find(|e| e["class"] == "position_jump").unwrap()["association"];
+    assert_eq!(a["status"], "ambiguous", "{a}");
+    assert_eq!(a["candidates_total"], n_runs, "{a}");
+    assert!(a["candidates"].as_array().unwrap().len() <= 16, "{a}");
+    assert_eq!(r["claims_total"], n_runs);
+    assert!(r["claims"].as_array().unwrap().len() <= 1000);
+    assert_eq!(r["claims_by_status"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum::<u64>(), n_runs);
+    assert_eq!(r["releases_total"], n_presses);
+    assert!(r["releases"].as_array().unwrap().len() <= 1000);
+    assert_eq!(r["releases_by_status"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum::<u64>(), n_presses);
+    assert!(secs < 60.0, "{secs} s");
+}
+
+/// The review regression controls (seed 3) through the evaluation script: `cargo test -p retina
+/// --test motion_track -- --ignored rm04_review_controls`. Development evidence, not an
+/// acceptance gate of the README.
+#[test]
+#[ignore = "the RM-04 review regression controls; run explicitly"]
+fn rm04_review_controls() {
+    let work = tmp("motion_track", "review-controls");
+    std::fs::remove_dir(&work).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/motion_rm04_eval.py");
+    let o = std::process::Command::new("python3").arg(script).args(["--retina", BIN, "--work", s(&work), "--seed", "3", "--strict"]).output().expect("python3");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!out.contains("NOT MET"), "{out}");
 }
 
 /// The acceptance criteria of bench/motion/rm04/README.md on the development set, through the
