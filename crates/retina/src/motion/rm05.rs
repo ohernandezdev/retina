@@ -48,7 +48,7 @@ pub struct Case {
 /// What a scene draws.
 pub enum Scene {
     /// A page scrolling under a screen-fixed title bar that is missing for a few frames.
-    Portfolio { page: Vec<u8>, page_h: usize, title: Vec<u8> },
+    Portfolio { page: Vec<u8>, page_h: usize, title: Vec<u8>, sched: Sched },
     /// Cards that move on a still background.
     Cards { bg: Vec<u8>, cards: Vec<CardSpec> },
 }
@@ -61,23 +61,50 @@ pub struct CardSpec {
     pub at: Vec<Option<[i64; 2]>>,
 }
 
-/// Scroll offset of the portfolio page at slot `k` (pixels): still, down 4 px a frame, back up
-/// from slot 450, still from slot 570.
-pub fn scroll(k: usize) -> i64 {
-    let k = k as i64;
-    if k <= 30 {
-        0
-    } else if k <= 450 {
-        4 * (k - 30)
-    } else if k <= 570 {
-        1680 - 4 * (k - 450)
-    } else {
-        1200
+/// A page's scroll: still until `start`, down `step` px a frame until `reverse`, back up until
+/// `stop`, then still; the title bar is not drawn over `missing` (`[first, end)` slots).
+#[derive(Clone, Copy, Debug)]
+pub struct Sched {
+    pub start: usize,
+    pub reverse: usize,
+    pub stop: usize,
+    pub step: i64,
+    pub missing: [usize; 2],
+}
+
+impl Sched {
+    pub fn offset(&self, k: usize) -> i64 {
+        let (k, a, r, z) = (k as i64, self.start as i64, self.reverse as i64, self.stop as i64);
+        let top = self.step * (r - a);
+        if k <= a {
+            0
+        } else if k <= r {
+            self.step * (k - a)
+        } else if k <= z {
+            top - self.step * (k - r)
+        } else {
+            top - self.step * (z - r)
+        }
+    }
+    /// The page height the scroll needs over a picture `h` tall.
+    pub fn page_h(&self, h: usize) -> usize {
+        h + (self.step * (self.reverse - self.start) as i64) as usize
     }
 }
 
+/// The roadmap scene's schedule (`portfolio-run-02`).
+pub const PORTFOLIO: Sched = Sched { start: 30, reverse: 450, stop: 570, step: 4, missing: [454, 457] };
+/// The 60 s 720p measurement scene (`long-run-720p`): the reversal at 55 s.
+pub const LONG: Sched = Sched { start: 30, reverse: 1650, stop: 1770, step: 2, missing: [1654, 1657] };
+
+/// Scroll offset of the portfolio page at slot `k` (pixels): still, down 4 px a frame, back up
+/// from slot 450, still from slot 570.
+pub fn scroll(k: usize) -> i64 {
+    PORTFOLIO.offset(k)
+}
+
 /// Slots where the portfolio's title bar is not drawn.
-pub const TITLE_MISSING: [usize; 2] = [454, 457];
+pub const TITLE_MISSING: [usize; 2] = PORTFOLIO.missing;
 /// The title bar's box (media pixels).
 pub const TITLE_BOX: [i64; 4] = [40, 16, 240, 48];
 /// Engine clock minus media clock in the portfolio session, seconds.
@@ -126,7 +153,7 @@ pub fn cases_for(seed: u64) -> Result<Vec<Case>> {
     anyhow::ensure!(seed == 1, "the {SCENARIO} set has one seed: 1 (development)");
     let mut v = vec![];
     // The roadmap example: 20 s at 640x360, a key frame every 2 s.
-    let page_h = 360 + 1680;
+    let page_h = PORTFOLIO.page_h(360);
     v.push(Case {
         name: "portfolio-run-02",
         w: 640,
@@ -136,7 +163,20 @@ pub fn cases_for(seed: u64) -> Result<Vec<Case>> {
         ticks: steady(600, 30),
         delay_s: 0.0,
         reorder: false,
-        scene: Scene::Portfolio { page: texture(501, 640, page_h, 118.0, 70.0, 6.0), page_h, title: title_bar(502, 240, 48) },
+        scene: Scene::Portfolio { page: texture(501, 640, page_h, 118.0, 70.0, 6.0), page_h, title: title_bar(502, 240, 48), sched: PORTFOLIO },
+    });
+    // The same flow over 60 s at 1280x720 (measurement only: bench/motion/rm05).
+    let page_h = LONG.page_h(720);
+    v.push(Case {
+        name: "long-run-720p",
+        w: 1280,
+        h: 720,
+        fps: 30,
+        keyint: 60,
+        ticks: steady(1800, 30),
+        delay_s: 0.0,
+        reorder: false,
+        scene: Scene::Portfolio { page: texture(503, 1280, page_h, 118.0, 70.0, 8.0), page_h, title: title_bar(504, 240, 48), sched: LONG },
     });
     // Repeated and overlapping animation runs: a card and a toast.
     let n = 150;
@@ -310,11 +350,11 @@ impl Case {
         let (w, h) = (self.w, self.h);
         let mut luma = vec![0u8; w * h];
         match &self.scene {
-            Scene::Portfolio { page, page_h, title } => {
-                let off = scroll(k) as usize;
+            Scene::Portfolio { page, page_h, title, sched } => {
+                let off = sched.offset(k) as usize;
                 debug_assert!(off + h <= *page_h);
                 luma.copy_from_slice(&page[off * w..(off + h) * w]);
-                if !(TITLE_MISSING[0]..TITLE_MISSING[1]).contains(&k) {
+                if !(sched.missing[0]..sched.missing[1]).contains(&k) {
                     let [x0, y0, tw, th] = TITLE_BOX.map(|v| v as usize);
                     for y in 0..th {
                         luma[(y0 + y) * w + x0..(y0 + y) * w + x0 + tw].copy_from_slice(&title[y * tw..(y + 1) * tw]);
@@ -409,19 +449,22 @@ fn session(c: &Case) -> (Option<Value>, Vec<Value>, Value) {
     let secs = |k: usize| c.pts_ticks()[k] as f64 / TIMESCALE as f64;
     let capture = json!({"source": "offscreen_render", "scope": "target_only", "permission": "not_required"});
     match c.name {
-        "portfolio-run-02" => {
+        "portfolio-run-02" | "long-run-720p" => {
+            let Scene::Portfolio { sched: sc, .. } = &c.scene else { unreachable!("a portfolio scene") };
+            let (a, rv, z, n) = (sc.start, sc.reverse, sc.stop, c.frames());
             let off = PORTFOLIO_ENGINE_OFFSET_S;
             let e = |k: usize| t9(secs(k) + off);
+            let dur = |x: usize, y: usize| t9((y - x) as f64 / c.fps as f64);
             let rows = vec![
-                json!({"t": e(30), "ev": "marker", "name": "scroll-start"}),
-                json!({"t": e(30), "ev": "anim_start", "id": "page.scroll", "run": 1, "target": "page", "dur": 14.0}),
-                json!({"t": e(447), "ev": "down", "pointer": 0, "x": 320, "y": 200, "target": "page"}),
-                json!({"t": e(450), "ev": "marker", "name": "reverse-scroll-1"}),
-                json!({"t": e(450), "ev": "anim_end", "id": "page.scroll", "run": 1, "interrupted": true}),
-                json!({"t": e(450), "ev": "anim_start", "id": "page.scroll", "run": 2, "target": "page", "dur": 4.0}),
-                json!({"t": e(453), "ev": "up", "pointer": 0, "target": "page"}),
-                json!({"t": e(570), "ev": "anim_end", "id": "page.scroll", "run": 2, "interrupted": false}),
-                json!({"t": e(570), "ev": "marker", "name": "scroll-stop"}),
+                json!({"t": e(a), "ev": "marker", "name": "scroll-start"}),
+                json!({"t": e(a), "ev": "anim_start", "id": "page.scroll", "run": 1, "target": "page", "dur": dur(a, rv)}),
+                json!({"t": e(rv - 3), "ev": "down", "pointer": 0, "x": 320, "y": 200, "target": "page"}),
+                json!({"t": e(rv), "ev": "marker", "name": "reverse-scroll-1"}),
+                json!({"t": e(rv), "ev": "anim_end", "id": "page.scroll", "run": 1, "interrupted": true}),
+                json!({"t": e(rv), "ev": "anim_start", "id": "page.scroll", "run": 2, "target": "page", "dur": dur(rv, z)}),
+                json!({"t": e(rv + 3), "ev": "up", "pointer": 0, "target": "page"}),
+                json!({"t": e(z), "ev": "anim_end", "id": "page.scroll", "run": 2, "interrupted": false}),
+                json!({"t": e(z), "ev": "marker", "name": "scroll-stop"}),
             ];
             let m = json!({
                 "schema": "motion/0.1", "mode": "realtime_device", "media": "clip.mp4", "events": "events.jsonl",
@@ -432,22 +475,22 @@ fn session(c: &Case) -> (Option<Value>, Vec<Value>, Value) {
                 "regions": [{"id": "title", "bbox_px": TITLE_BOX, "target": "title"}],
                 "anchors": [
                     {"engine_s": e(15), "media_pts_s": t9(secs(15)), "uncertainty_s": 0.002, "reference": "marker frame shown at 0.5 s"},
-                    {"engine_s": e(585), "media_pts_s": t9(secs(585)), "uncertainty_s": 0.002, "reference": "marker frame shown at 19.5 s"},
+                    {"engine_s": e(n - 15), "media_pts_s": t9(secs(n - 15)), "uncertainty_s": 0.002, "reference": format!("marker frame shown at {} s", t9(secs(n - 15)))},
                 ],
                 "capture": capture,
             });
             let truth = json!({
                 "actions": [
-                    {"kind": "marker", "name": "scroll-start", "occurrence": 1, "media_frame": 30, "media_s": t9(secs(30))},
-                    {"kind": "marker", "name": "reverse-scroll-1", "occurrence": 1, "media_frame": 450, "media_s": t9(secs(450))},
-                    {"kind": "marker", "name": "scroll-stop", "occurrence": 1, "media_frame": 570, "media_s": t9(secs(570))},
-                    {"kind": "input", "name": "page", "occurrence": 1, "media_frame": 447, "media_s": t9(secs(447)), "release_frame": 453},
+                    {"kind": "marker", "name": "scroll-start", "occurrence": 1, "media_frame": a, "media_s": t9(secs(a))},
+                    {"kind": "marker", "name": "reverse-scroll-1", "occurrence": 1, "media_frame": rv, "media_s": t9(secs(rv))},
+                    {"kind": "marker", "name": "scroll-stop", "occurrence": 1, "media_frame": z, "media_s": t9(secs(z))},
+                    {"kind": "input", "name": "page", "occurrence": 1, "media_frame": rv - 3, "media_s": t9(secs(rv - 3)), "release_frame": rv + 3},
                 ],
                 "runs": [
-                    {"animation": "page.scroll", "run": 1, "start_frame": 30, "end_frame": 450, "status": "interrupted"},
-                    {"animation": "page.scroll", "run": 2, "start_frame": 450, "end_frame": 570, "status": "completed"},
+                    {"animation": "page.scroll", "run": 1, "start_frame": a, "end_frame": rv, "status": "interrupted"},
+                    {"animation": "page.scroll", "run": 2, "start_frame": rv, "end_frame": z, "status": "completed"},
                 ],
-                "defects": [{"what": "the title bar is not drawn", "region": "title", "frames": TITLE_MISSING}],
+                "defects": [{"what": "the title bar is not drawn", "region": "title", "frames": sc.missing}],
                 "timing_gaps": [],
             });
             (Some(m), rows, truth)
@@ -566,9 +609,9 @@ pub fn write_case(root: &Path, c: &Case) -> Result<Value> {
         .map(|k| {
             let mut f = json!({"pos": k, "pts": pts[k], "pts_s": t9(pts[k] as f64 / TIMESCALE as f64)});
             match &c.scene {
-                Scene::Portfolio { .. } => {
-                    f["scroll_px"] = json!(scroll(k));
-                    f["title_drawn"] = json!(!(TITLE_MISSING[0]..TITLE_MISSING[1]).contains(&k));
+                Scene::Portfolio { sched, .. } => {
+                    f["scroll_px"] = json!(sched.offset(k));
+                    f["title_drawn"] = json!(!(sched.missing[0]..sched.missing[1]).contains(&k));
                 }
                 Scene::Cards { cards, .. } => {
                     for cs in cards {
@@ -628,10 +671,15 @@ pub fn roadmap_request() -> Value {
 
 /// Writes every case of `seed` under `root`, `labels/index.json` and `request.json`.
 pub fn write_set(root: &Path, seed: u64) -> Result<Value> {
+    write_some(root, seed, |_| true)
+}
+
+/// [`write_set`] with the cases `keep` selects.
+pub fn write_some(root: &Path, seed: u64, keep: impl Fn(&Case) -> bool) -> Result<Value> {
     let all = cases_for(seed)?;
     std::fs::create_dir_all(root.join("labels"))?;
     let mut index = vec![];
-    for c in &all {
+    for c in all.iter().filter(|c| keep(c)) {
         index.push(write_case(root, c)?);
     }
     write(&root.join("request.json"), (serde_json::to_string_pretty(&roadmap_request())? + "\n").as_bytes())?;
@@ -683,5 +731,7 @@ mod tests {
         assert_eq!(at(&p.draw(457)), 36);
         assert_eq!(scroll(450), 1680);
         assert_eq!(scroll(451), 1676);
+        assert_eq!(scroll(600), 1200);
+        assert_eq!((LONG.offset(1650), LONG.offset(1651), LONG.page_h(720)), (3240, 3238, 3960));
     }
 }
