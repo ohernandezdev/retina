@@ -230,7 +230,7 @@ Examples:
   retina inspect video.mp4 --frames 732..756 --stats-only --json
   retina inspect video.mp4 --frames 732..756 --stats-only --repeat-details --json";
 
-const MOTION_HELP: &str = "Retina Motion (format motion/0.1), a development preview of milestones RM-01 to RM-05 of
+const MOTION_HELP: &str = "Retina Motion (format motion/0.1), a development preview of milestones RM-01 to RM-06 of
 docs/retina-motion.md. Not part of a release: the format and the output may change.
   validate   read a session (or a video) and report what it establishes (RM-01)
   cadence    timing and recording quality: gaps, holds, alignment, causes (RM-02)
@@ -239,8 +239,50 @@ docs/retina-motion.md. Not part of a release: the format and the output may chan
   track      region tracks and candidate discontinuities: jumps, flashes, gaps, cuts (RM-04)
   index      analyse a session (or a video) once into a local, versioned index (RM-05)
   query      evidence for chosen moments within an image and byte budget, from the index (RM-05)
+  review     ranked findings and an ordered frame strip for one recording (RM-06)
+  compare    a before/after comparison with exit status 10 for a regression (RM-06)
+  contract   the versioned command line and JSON interface, for a consumer (RM-06)
 
 The format and the reports: docs/motion-session.md.";
+
+const MOTION_REVIEW_HELP: &str = "Reads a session (or a video on its own), builds or reuses its local index (as `motion index`)
+and lists what it found, ranked: severity (high, medium, low), then motion before recording faults,
+then confidence, then time. Each finding has its animation (only when one run explains it), object,
+interval (frames and presentation times), expected, observed, confidence and uncertainty,
+alternatives, and an ordered frame strip: the real positions and times of the frames around it, and,
+with --out, the images (`motion query` writes them) with their crops, bytes and what was omitted.
+The review also reports the recording's viewport, scale, mode, capture and anchors, and the
+animation coverage: declared, seen, interrupted and never triggered (unknown without a catalog and
+a complete trace). No finding is not a clean bill: coverage and the detectors' limits apply.
+
+--out DIR is new (anything there is refused, exit 2): review.json and evidence/F1/... are published
+only when complete. --top, --max-images, --max-bytes bound the images (RM-05's ceilings apply).
+Exit status: 0 reviewed, 1 unreadable input, 2 bad arguments, 3 invalid session.
+docs/motion-contract.md, docs/motion-session.md (RM-06).
+  retina gen --scenario motion-rm06 --seed 1 --out rm06
+  retina motion review rm06/recordings/r03 --json
+  retina motion review rm06/recordings/r03 --out review-r03 --max-images 8 --json";
+
+const MOTION_COMPARE_HELP: &str = "Compares a before and an after recording of the same flow. Units (markers, inputs, animation runs)
+are matched by kind, name and occurrence, only when both recordings have the same number of
+instances, and runs only when their typed ids are equal; nothing is matched by guessing. Time is
+each recording's own presentation timeline, relative to the unit's placed time: an engine clock
+offset or a variable frame rate changes nothing. Reports differences of size, viewport, scale,
+mode, capture, anchors, initial state and coverage; per unit the elapsed time, each shared region's
+path (local geometry, and continuity apart) and the events of both recordings.
+
+Outcomes per item and unit: fixed, unchanged, new_regression, insufficient_evidence (a window not
+recorded, a capture gap, an unobserved region, partial lists, a missing event, no independent
+check), incomparable (different size, viewport, scale, mode, capture, instance counts or run ids).
+Overall: regression > insufficient_evidence > incomparable > fixed > unchanged.
+Exit status: 0 fixed or unchanged, 10 a confirmed regression, 11 insufficient evidence,
+12 incomparable, 1 unreadable input, 2 bad arguments, 3 invalid session.
+--out DIR (new) writes compare.json and the before and after evidence strips.
+docs/motion-contract.md (RM-06).
+  retina gen --scenario motion-rm06 --seed 1 --out rm06
+  retina motion compare rm06/recordings/r03 rm06/recordings/r01 --json
+  retina motion compare rm06/recordings/r01 rm06/recordings/r03 --out cmp --json
+  retina motion contract --json";
 
 const MOTION_VALIDATE_HELP: &str = "Reads a session: session.json (or its directory), the media it names and its optional
 events.jsonl, or a video on its own. Reports, without changing any file:
@@ -903,11 +945,11 @@ enum Cmd {
     /// Retina Motion set (motion-rm01) or the repeat evidence controls (repeats-m05).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "motion-rm04", "motion-rm05", "repeats-m05"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "motion-rm04", "motion-rm05", "motion-rm06", "repeats-m05"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
-        /// Where the files go. motion-rm03, motion-rm04 and motion-rm05 need a new path: anything already there is refused
+        /// Where the files go. motion-rm03 to motion-rm06 need a new path: anything already there is refused
         /// (exit 2) and left as it was, and the set is published there only when complete.
         #[arg(long)]
         out: PathBuf,
@@ -1054,6 +1096,77 @@ enum MotionCmd {
         #[arg(long)]
         force: bool,
         /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ranked findings and an ordered frame strip for one recording (RM-06).
+    #[command(after_help = MOTION_REVIEW_HELP)]
+    Review {
+        /// session.json, the directory that holds it, or a video on its own.
+        input: PathBuf,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// The index file (default as `motion index`).
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// Write review.json and the evidence images to this new directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// How many of the top findings get images (default 4, at most 16).
+        #[arg(long, value_name = "N")]
+        top: Option<usize>,
+        /// Images in all (default 16, at most 64), shared among the top findings.
+        #[arg(long, value_name = "N")]
+        max_images: Option<usize>,
+        /// Bytes of images in all (default 2000000), shared among the top findings.
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare a before and an after recording of the same flow (RM-06).
+    #[command(after_help = MOTION_COMPARE_HELP)]
+    Compare {
+        /// The before recording: session.json, its directory, or a video.
+        before: PathBuf,
+        /// The after recording.
+        after: PathBuf,
+        /// Pair a video with the before manifest, which names no media.
+        #[arg(long)]
+        before_media: Option<PathBuf>,
+        /// Pair a video with the after manifest, which names no media.
+        #[arg(long)]
+        after_media: Option<PathBuf>,
+        /// The before index file (default as `motion index`).
+        #[arg(long)]
+        before_index: Option<PathBuf>,
+        /// The after index file.
+        #[arg(long)]
+        after_index: Option<PathBuf>,
+        /// The window around an action, in milliseconds relative to it (default -250..500).
+        #[arg(long, value_name = "A..B", allow_hyphen_values = true)]
+        relative_ms: Option<String>,
+        /// Write compare.json and the before and after evidence images to this new directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// How many items get images (default 4, at most 16).
+        #[arg(long, value_name = "N")]
+        top: Option<usize>,
+        /// Images in all (default 16, at most 64).
+        #[arg(long, value_name = "N")]
+        max_images: Option<usize>,
+        /// Bytes of images in all (default 2000000).
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// The versioned command line and JSON interface for a consumer (RM-06).
+    Contract {
+        /// Print the contract as JSON on stdout.
         #[arg(long)]
         json: bool,
     },
@@ -1465,6 +1578,8 @@ fn run(cli: Cli) -> Result<()> {
                 retina::motion::rm04::generate(&out, seed)?;
             } else if scenario == retina::motion::rm05::SCENARIO {
                 retina::motion::rm05::generate(&out, seed)?;
+            } else if scenario == retina::motion::rm06::SCENARIO {
+                retina::motion::rm06::generate(&out, seed)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;
@@ -1602,6 +1717,50 @@ fn run(cli: Cli) -> Result<()> {
             }
             if code != 0 {
                 std::process::exit(code);
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Review { input, media, index, out, top, max_images, max_bytes, json } } => {
+            let (r, code) = retina::motion::compare::review(&retina::motion::compare::ReviewOpts { input, media, index, out, top, max_images, max_bytes })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::compare::review_text(&r))
+            }
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Cmd::Motion {
+            cmd: MotionCmd::Compare { before, after, before_media, after_media, before_index, after_index, relative_ms, out, top, max_images, max_bytes, json },
+        } => {
+            let (r, code) = retina::motion::compare::compare(&retina::motion::compare::CompareOpts {
+                before,
+                after,
+                before_media,
+                after_media,
+                before_index,
+                after_index,
+                relative_ms,
+                out,
+                top,
+                max_images,
+                max_bytes,
+            })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::compare::compare_text(&r))
+            }
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Contract { json } } => {
+            let r = retina::motion::compare::contract();
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::compare::contract_text(&r))
             }
         }
         Cmd::Motion { cmd: MotionCmd::Overhead { without, with, json } } => {

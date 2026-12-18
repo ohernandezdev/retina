@@ -12,6 +12,7 @@ import copy
 import rm03_score
 import rm04_score
 import motion_rm05_eval
+import motion_consumer
 
 
 class Benchmark(unittest.TestCase):
@@ -604,6 +605,102 @@ class Rm05Eval(unittest.TestCase):
             r = subprocess.run([sys.executable, os.path.join(HERE, "motion_rm05_eval.py"), "--retina", "/nonexistent", "--work", d], capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertEqual(os.listdir(d), ["keep"])
+
+
+class Rm06Consumer(unittest.TestCase):
+    """scripts/motion_consumer.py reads only the documented CLI and JSON. A stand-in binary that
+    prints canned documents exercises what the real binary cannot be made to do on demand."""
+
+    def fake(self, d, contract_version=1, compare=None, code=0):
+        contract = {"schema": "retina-motion-contract/1", "contract": {"version": contract_version}, "future_field": [1]}
+        path = os.path.join(d, "fake-retina")
+        with open(path, "w") as f:
+            f.write("#!%s\nimport json, sys\nsub = sys.argv[2]\n" % sys.executable)
+            f.write("docs = %r\n" % ({"contract": contract, "compare": compare},))
+            f.write("print(json.dumps(docs[sub]))\nsys.exit(%d if sub == 'compare' else 0)\n" % code)
+        os.chmod(path, 0o755)
+        return path
+
+    def report(self, outcome, status, schema="retina-motion-compare/1", items=None, warnings=None, pair_outcome=None):
+        its = [{"id": "u.%d" % k, "class": "position_jump", "region": "card", "outcome": o, "reasons": []} for k, o in enumerate(items or [])]
+        return {"schema": schema, "outcome": outcome, "exit_status": status, "unknown_new_field": {"x": 1}, "differences": [], "warnings": warnings or [],
+                "pairs": [{"unit": "marker:a#1", "outcome": pair_outcome or outcome, "reasons": [], "items": its}]}
+
+    def verify(self, d, doc, code):
+        binary = self.fake(d, compare=doc, code=code)
+        ns = motion_consumer.argparse.Namespace(retina=binary, before="b", after="a", out=None)
+        return motion_consumer.cmd_verify(ns)
+
+    def test_exit_mapping_and_unknown_fields(self):
+        import contextlib, io
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"]), 0), 0)
+            self.assertEqual(self.verify(d, self.report("unchanged", 0), 0), 0)  # clean on both sides
+            self.assertEqual(self.verify(d, self.report("regression", 10, items=["new_regression"]), 10), 20)
+            self.assertEqual(self.verify(d, self.report("insufficient_evidence", 11), 11), 21)
+            self.assertEqual(self.verify(d, self.report("incomparable", 12), 12), 21)
+
+    def test_only_a_real_correction_is_verified(self):
+        import contextlib, io
+        warn = lambda effect: [{"code": "units_not_compared", "effect": effect, "message": "x"}]
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            # the defect stays: unchanged with an item
+            self.assertEqual(self.verify(d, self.report("unchanged", 0, items=["unchanged"]), 0), 21)
+            # a fix beside a remaining defect, the report's own outcome is `fixed`
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed", "unchanged"]), 0), 21)
+            # a fixed outcome that lists no fixed item is not a correction
+            self.assertEqual(self.verify(d, self.report("fixed", 0), 0), 21)
+            # any item still unresolved
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed", "insufficient_evidence"]), 0), 21)
+            # warnings withhold, and so does an effect the consumer does not know
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], warnings=warn("withholds_success")), 0), 21)
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], warnings=warn("something_new")), 0), 21)
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], warnings=warn("none")), 0), 0)
+            # a pair left unsettled inside a "fixed" report
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], pair_outcome="insufficient_evidence"), 0), 21)
+            # an unknown pair outcome beside a good overall result and good items
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], pair_outcome="partially_examined"), 0), 21)
+            self.assertEqual(self.verify(d, self.report("unchanged", 0, pair_outcome="partially_examined"), 0), 21)
+            # an unknown overall outcome
+            self.assertEqual(self.verify(d, self.report("something_new", 0, items=["fixed"]), 0), 21)
+            # a regression keeps its own status even beside a warning
+            self.assertEqual(self.verify(d, self.report("regression", 10, items=["new_regression"], warnings=warn("withholds_success")), 10), 20)
+
+    def test_unknown_versions_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            ns = motion_consumer.argparse.Namespace(retina=self.fake(d, contract_version=2), before="b", after="a", out=None)
+            with self.assertRaises(motion_consumer.Refused):
+                motion_consumer.cmd_verify(ns)
+            with self.assertRaises(motion_consumer.Refused):
+                self.verify(d, self.report("fixed", 0, schema="retina-motion-compare/2", items=["fixed"]), 0)
+
+    def test_exit_and_report_must_agree(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                self.verify(d, self.report("fixed", 0), 10)
+
+    def test_operational_errors_are_not_verdicts(self):
+        with tempfile.TemporaryDirectory() as d:
+            for code in (1, 2, 3):
+                with self.assertRaises(RuntimeError):
+                    self.verify(d, {"schema": "retina-motion-compare/1", "error": "boom"}, code)
+
+    def test_evidence_must_match_its_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            png = motion_consumer.PNG + b"\x00\x00\x00\rIHDR" + (4).to_bytes(4, "big") + (2).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+            with open(os.path.join(d, "a.png"), "wb") as f:
+                f.write(png)
+            good = {"images": [{"file": "a.png", "pos": 0, "pts_s": 0.0, "size": [4, 2], "bytes": len(png)}]}
+            self.assertEqual(motion_consumer.retrieve(good, d)[0]["size"], [4, 2])
+            for bad in ({"file": "a.png", "pos": 0, "pts_s": 0.0, "size": [5, 2], "bytes": len(png)},
+                        {"file": "a.png", "pos": 0, "pts_s": 0.0, "size": [4, 2], "bytes": len(png) + 1},
+                        {"file": "missing.png", "pos": 0, "pts_s": 0.0, "size": [4, 2], "bytes": 1}):
+                with self.assertRaises((RuntimeError, OSError)):
+                    motion_consumer.retrieve({"images": [bad]}, d)
+            with open(os.path.join(d, "t.png"), "wb") as f:
+                f.write(b"not a png at all, twenty-four bytes")
+            with self.assertRaises(RuntimeError):
+                motion_consumer.retrieve({"images": [{"file": "t.png", "pos": 0, "pts_s": 0.0, "size": [1, 1], "bytes": 1}]}, d)
 
 
 if __name__ == "__main__":

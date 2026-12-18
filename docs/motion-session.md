@@ -674,3 +674,19 @@ An image is written only when it fits both limits: `--max-images` (`budget.max_i
 | 4 | | The index is missing, partial, corrupt, incompatible or stale. |
 
 The synthetic controls, their separate truth, the matching rules, the acceptance criteria and a measurement of index and query costs are in [bench/motion/rm05](../bench/motion/rm05/README.md).
+
+## Comparing runs and reviewing a recording (`motion review`, `motion compare`)
+
+Development preview of Retina Motion RM-06. No release includes it. Both commands read the RM-05 index (built or rebuilt on demand, under its lock) and the declared information of the session. They decode nothing except the frames of the evidence images. The command lines, JSON schemas, field semantics, exit statuses, mixed-outcome precedence and compatibility rules are in [motion-contract.md](motion-contract.md). The synthetic controls, labels, matching rules, acceptance criteria and measurements are in [bench/motion/rm06](../bench/motion/rm06/README.md).
+
+### What they cannot establish
+
+- A `fixed` item needs the defect in the before recording and an independent corroboration in the region's own path of the after recording being clean, with a covered window, no capture gap near it, a visible tracked region and a usable alignment. Anything less is `insufficient_evidence`.
+- A missing event, a unit one side lacks, a window the recording does not cover, a capture gap, a weak alignment and a pair of different viewport, scale or capture mode are never a fix and never a regression.
+- Positions are region centres, not outlines. Detector classes without an independent path check are never settled as fixed or new.
+- Elapsed time differences are information, not a verdict.
+- At most 500 units per recording and 64 items per pair are compared; more is reported as a warning that withholds success (exit 11), never as a success. Events (region or whole-picture) outside every unit window are counted in a warning of the same kind.
+- Poor alignment, an incomplete window or incomplete event lists on either recording block a fix and a regression in that pair, whichever recording shows the defect.
+- One image and byte budget covers all the evidence of a run; what did not get images is listed.
+- A pair can be `fixed` while another item of it is `unchanged`. A tool that verifies a correction must read every item.
+- Locking was tested on Linux only.

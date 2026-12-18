@@ -22,6 +22,8 @@ A development preview of RM-04 is in the source tree too. It is `retina motion t
 
 A development preview of RM-05 is in the source tree too. It is `retina motion index` and `retina motion query` ([a local index and evidence within a budget](motion-session.md#a-local-index-and-evidence-within-a-budget-motion-index-motion-query)), with [synthetic controls, their separate truth, matching rules, acceptance criteria and measured costs](../bench/motion/rm05/README.md). The evidence request below runs as `retina motion query --request`. No release includes it.
 
+A development preview of RM-06 is in the source tree too. It is `retina motion review`, `retina motion compare` and `retina motion contract` ([versioned CLI and JSON contract](motion-contract.md)), with [synthetic controls, their separate truth, matching rules, acceptance criteria and measured results](../bench/motion/rm06/README.md) and a small standalone consumer, `scripts/motion_consumer.py`, that uses only that contract. The contract is versioned (`/1`) and tested, and the checkpoint is demonstrated on synthetic inputs only. It is source only: no release includes it.
+
 ## One recording, several questions
 
 The proposed workflow has four steps.
@@ -131,7 +133,7 @@ Start with the intended behavior. Review a short sequence before, during and aft
 
 **Example review.** On reverse scroll, the title disappears while the camera continues moving. Inspect the title crop and the full scene around the reversal. Replay at the same viewport and scroll speed. If the recording has a gap there, gather another run before attributing the issue to the page.
 
-Here is an evidence request for that example. The times and limits illustrate a possible budget. The RM-05 preview reads it as is (`retina gen --scenario motion-rm05 --seed 1 --out rm05` writes it beside a synthetic session); the stable interface will be defined in [RM-06](#rm-06--compare-runs-and-stabilize-the-interface).
+Here is an evidence request for that example. The times and limits illustrate a possible budget. The RM-05 preview reads it as is (`retina gen --scenario motion-rm05 --seed 1 --out rm05` writes it beside a synthetic session); the interface of the later commands is defined in [RM-06](#rm-06--compare-runs-and-stabilize-the-interface) and [the contract](motion-contract.md).
 
 ```json
 {

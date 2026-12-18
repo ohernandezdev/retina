@@ -323,6 +323,13 @@ These are development previews of Retina Motion RM-05, and no release includes t
 
 The index format, the choice of evidence, the budgets and the exit statuses are in [motion-session.md](motion-session.md).
 
+## `retina motion review`, `motion compare` and `motion contract`
+
+These are development previews of Retina Motion RM-06, and no release includes them. The full contract (JSON schemas `retina-motion-review/1`, `retina-motion-compare/1`, `retina-motion-contract/1`, field semantics, exit statuses and compatibility rules) is in [motion-contract.md](motion-contract.md); `retina motion contract --json` prints it from the binary.
+
+- `retina motion review <session | dir | video> [--out DIR]` ranks the findings of one recording by severity, with animation, object, interval, expected, observed, confidence and an ordered frame strip; with `--out` it writes the evidence images within `--max-images` and `--max-bytes`. It also reports declared, seen, interrupted and never-triggered animations (unknown without a catalog).
+- `retina motion compare BEFORE AFTER [--out DIR]` matches the actions, markers and runs of two recordings, compares elapsed time, action-relative geometry and continuity from real presentation times, and says `fixed`, `unchanged`, `new_regression`, `insufficient_evidence` or `incomparable` for each. Exit status: 0 fixed or unchanged, 10 a confirmed regression, 11 insufficient evidence, 12 incomparable, 1 operational error, 2 bad arguments, 3 an invalid session. A missing event, an unobserved window, a capture gap, poor alignment or an incomparable pair is never read as a fix.
+
 ## Editing: `trim`, `concat`, `mux`, `convert`, `burn`
 
 | Command | What it does |
