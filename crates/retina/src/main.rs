@@ -399,17 +399,23 @@ Examples:
 const MOTION_TRACK_HELP: &str = "Reads a session (or a video on its own) like `motion validate`, decodes its video once on the
 CPU, follows each region through the presented frames in order, and lists what changed:
   tracks      per region and frame: state (visible, partly_visible, hidden, outside,
-              ambiguous_identity, unknown, ended), box, centre, appearance_match, velocity and
-              acceleration from the stored timestamps; track pieces with why each starts and ends
+              ambiguous_identity, in_transition, unknown, ended), box, centre, appearance_match,
+              velocity and acceleration from the stored timestamps; track pieces with why each
+              starts (given, reacquired, continued) and ends (lost, cut, left_the_picture,
+              identity_ambiguous, transition, timing_gap_or_unmeasured_pair, relocated, unknown,
+              end_of_analysis)
   events      candidates with frames [first, end), times, box, evidence and reasons:
               cut, dissolve, flash (of the picture or of one region; brighter or darker),
               position_jump and scale_jump (of the picture or of a region), transient_gap (a layer
               missing for 1 to 3 frames), disappearance, reappearance, content_change, occlusion,
-              layer_lag (one region repeating another's motion later), timing_gap; fade is
-              informational; undetermined entries say where the pixels cannot decide
-  trace       with a trace and two consistent anchors: the runs of a region's declared object
-              each event overlaps (run, ambiguous or none), declared runs checked against the
-              pixels (claims), and each released control's first return and settling (releases)
+              layer_lag (one region repeating another's motion later), timing_gap; fade and
+              partial_blend are informational; undetermined entries say where the pixels cannot
+              decide. Luma only: a change of colour alone is not seen
+  trace       with a trace and two consistent anchors, within the anchors' span: the runs of a
+              region's declared object each event overlaps (run, ambiguous, none, or uncertain
+              when a run that cannot be placed may overlap it), declared runs checked against
+              the pixels (claims: duration, curve, declared bbox_px positions), and each
+              released control's return toward its state before the press (releases)
 A region is a box X,Y,W,H in media pixels at the first analysed frame, NAME=X,Y,W,H, or a manifest
 region id given in bbox_px (its `target` names the trace object it shows).
 
@@ -418,14 +424,17 @@ Read the output with care:
                interpretations are hypotheses. A global change is never blamed on a region.
   identity     a track breaks wherever the region is not observed, at every cut and at every
                timing gap; nothing is filled in between. A region is taken up again only where
-               its appearance returns at its last place, or is found once, and only once, nearby.
+               its appearance returns at its last place, or is found once, and only once, nearby,
+               and a scan of the whole picture finds nothing else that looks like it, at the loss
+               and at the return; without that scan the return stays undetermined.
   trace        a trace is a declaration: without an alignment from two anchors nothing is
                associated, and claims are checked against the pixels.
 
 --method flow (default) or block, --frames FIRST..END, --max-side as `motion regions`. Limits:
 8 targets and one reference, 18000 frames per run, 2000 observations per region, 1000 events,
-claims and releases listed (all counted); memory holds two picture pyramids, a 64 MiB decoding
-queue, 64 thumbnails and a few numbers per region and frame.
+claims and releases listed and 16 runs per association (all counted), 200000 declared object
+boxes kept, 512 whole-picture scans; memory holds two picture pyramids, a 64 MiB decoding
+queue, 64 thumbnails (256 for a slow blend) and a few numbers per region and frame.
 
 Exit status: 0 measured (unknowns allowed), 3 invalid session (nothing measured), 1 missing or
 undecodable input, 2 bad arguments. docs/motion-session.md, bench/motion/rm04 (RM-04).

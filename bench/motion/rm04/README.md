@@ -11,6 +11,8 @@ python3 scripts/rm04_score.py rm04-eval/reports/gap-1f.json rm04/labels/gap-1f.j
 
 Seed 1 is the development set. Seed 2 is a held-out variant: every texture is drawn again, every layer starts 0.37 px further right and moves 10 % faster. Its event frames are the same. It is run once, at the end, and nothing is tuned on it.
 
+Seed 3 is a separate development set of review regression controls (see [Review regression controls](#review-regression-controls-seed-3)): its own scenes and truth, written after the independent review of `6353b98` to exercise what that review found. It is not held out, it is not part of the acceptance criteria, and its results are reported apart.
+
 This file, the renderer, the scorer and the evaluation script were committed before the detector was written or tuned. The criteria below are not relaxed after the evaluation.
 
 ## What the detector gets, and what it never gets
@@ -71,6 +73,31 @@ The category is the false-alarm category of the scene. `positive` scenes hold th
 | `trace-overlap` | positive | Two overlapping runs of `card.pulse` on the card when it jumps at frame 24. | `position_jump` 24, association ambiguous |
 | `trace-live`, `trace-frozen`, `trace-removed` | trace (removed: positive) | The trace declares `card.move` over engine frames 8 to 26; the card moves (live), does not (frozen), or is removed at frame 12. | claim `visible` (0.6 s), `not_visible`, `unknown`; removed: `disappearance` 12 |
 | `release-*` (10 scenes) | release | A 48 px button pressed at engine frame 10 (scale to 0.85), released at 20, back by frame 27. Variants: a second touch on another button at 22 to 30, never returning, cancelled, removed after release, a gesture on an undeclared target, two regions declaring the same target, no trace, a pause on the way back (back by 32), no anchors. | release rows (see below) |
+
+### Review regression controls (seed 3)
+
+`retina gen --scenario motion-rm04 --seed 3 --out DIR`: 31 scenes at 320x180 (three at 1280x720), scored with the same rules (`python3 scripts/motion_rm04_eval.py --seed 3`). Development evidence, not a gate.
+
+| Scene | Category | What happens | Truth |
+| --- | --- | --- | --- |
+| `twin-near-inplace`, `twin-far-inplace`, `twin-far-elsewhere` | identity | The card is gone over frames 14 to 27; an identical card stays 100 px away (within four box sides), or about 220 px away (beyond them); the card returns in place or elsewhere. | `disappearance` 14; `reappearance` 28 `abstain` |
+| `rival-distinct` | positive | As `twin-far-elsewhere`, but the other card looks different. | `disappearance` 14, `reappearance` 28 |
+| `twin-720`, `twin-720-shift7`, `unique-720` | identity (unique: positive) | 1280x720: a 320x120 card gone over frames 15 to 24 returns 400 px away; an identical card about 700 px away at x 1000 or 1007 (two phases of a coarse search grid), or none. | `disappearance` 15; `reappearance` 25 (`abstain` with a twin) |
+| `scale-135`, `scale-135-fade` | positive | A 56x44 card steps to scale 1.35 at frame 13 (between the search's scales), alone or under a fade. | `scale_jump` 13 |
+| `title-swap`, `title-swap-early`, `title-removed` | positive | A 150x30 title panel (dark, bright glyph columns) gets a new glyph layout with tall columns near its edges at frame 30 or 12; or is removed at frame 30. | `content_change` 30 or 12; `disappearance` 30 |
+| `dissolve-long` | dissolve | A 3-second dissolve over frames 20 to 109 (130 frames) to a scene without the card. | `dissolve` 20 |
+| `luma-step-global`, `luma-step-region` | luma_step | The picture steps to 0.6 times its brightness at frame 20 and stays there; the card alone steps 45 luma brighter. | none |
+| `chroma-step` | chroma | The card's colour changes at frame 20, its luma unchanged. | none (colour is not read) |
+| `jump-late-vfr` | positive | Irregular intervals from 0.5 s; the card jumps 30 px at frame 30 (also run with `--frames` windows that start at 14, 15 and 16). | `position_jump` 30 |
+| `release-wrong-way-scale`, `release-wrong-way-pos` | release | Pressed (scale 0.85, or 6 px down), released at 20, then farther from rest (0.75, or 8 px farther down). | `moved_away` |
+| `release-overshoot` | release | Back to 1.06 by frame 25, at rest from 29. | `returned` 21, settle 29 |
+| `release-camera-only` | release | The button stays pressed on screen while the camera pans from the release on. | `no_return` |
+| `release-world-pan` | release | A world button under a steady pan: pressed and returned against the picture. | `returned` 21, settle 27 |
+| `release-repress` | release | Pressed again (another pointer) at 23 before it settled; released at 33. | `not_settled`; second release `no_baseline` |
+| `trace-typed-ids` | positive | Two overlapping runs of `card.pulse` with run ids `1` and `"1"`; the card jumps at 24. | `position_jump` 24, association ambiguous between `card.pulse#1` and `card.pulse#"1"` |
+| `trace-unplaced` | positive | Anchors over the first 12 frames only; a run over 20 to 38; the card jumps at 30. | `position_jump` 30 (association checked by the CLI test: `uncertain`) |
+| `trace-boxes-agree`, `-contradict`, `-partial` | trace | The same pictures (the card moves 72 px right over 8 to 26); the trace's `bbox_px` samples agree, run the other way, or are partial (a third missing, a third declaring the card hidden). | claim `visible` 0.6 s (position checks by the CLI test) |
+| `trace-curve-smooth-as-linear`, `-smooth-declared`, `-unknown-ease` | trace | The card follows smoothstep; the run declares `linear`, `smoothstep` or `spring`. | claim `visible` 0.6 s (curve checks by the CLI test) |
 
 ## Label policy
 
@@ -152,6 +179,7 @@ Determinism (two runs identical) and label independence (labels changed or remov
 
 - **Seed 1** (development), code at `605187b`. The detector was written and its rules were adjusted on this set (see "Development" below). `1e57697`, which only adds stored timestamps to the report, meets every criterion too (`cargo test -p retina --test motion_track -- --ignored rm04_acceptance`).
 - **Seed 2** (held out), code at `c2b30c5`, run once after the code was committed; nothing was changed for it. The later commit `605187b` only bounds the cost of a re-detection search; it left every seed-1 report identical apart from its timing and the thresholds it lists, and seed 2 was not run again.
+- **Review fixes** (after `6353b98`: window indices, a whole-picture rival scan, slow blends, a revealed-background test for disappearances, releases measured toward rest, typed run ids, placement within the anchors, bounded associations, declared positions and curves): seed 1 re-run with every criterion met and the same counts as below (`UNDETERMINED BY CATEGORY`: 2 in `dissolve`, 1 in `identity`, 0 elsewhere). Seed 2 stays sealed: it was not generated or run for these fixes, so no held-out evidence covers them; seed 3 is development evidence only.
 
 | Class | Truth events | Seed 1 detected / missed / abstained | Seed 2 detected / missed / abstained | False positives (both seeds) |
 | --- | --- | --- | --- | --- |
@@ -184,11 +212,13 @@ False positives by category, over the scenes of each (both seeds): `clean` 0 of 
 | CPU time, all scenes (3,216 frames) | 147 s (median 2.1 s per scene) | 160 s (median 2.2 s) |
 | Peak RSS of a run | 91 MiB | 95 MiB |
 
+Seed 3 (review regression controls, development): every criterion met with the review fixes (18 scored events found, 17 at the exact frame, median IoU 0.975; 5 of 5 abstentions; releases 7 of 7; claims 6 of 6; undetermined entries: 5 in `identity`, 1 in `dissolve`, none on the luma-step, colour or other scenes). The build of `6353b98` on the same set: dissolve and one content change missed, two false positives (an occlusion in the long dissolve, a disappearance for the new title layout), 10 fabricated observations and one track across a blind interval in the long dissolve, 6 unearned identities (the three 320x180 twin scenes), releases 3 of 7. Its two 1280x720 twin scenes were right: the review's own 1280x720 scenes, at other grid phases, are what showed that defect.
+
 Every acceptance criterion is met on both seeds. This says little beyond these controls: the scenes are synthetic, small (320x180, 48 or 96 frames), lossless and noise-free; seed 2 keeps the layouts and event frames of seed 1; and the rules were adjusted on seed 1.
 
 ### Time and memory
 
-Measured locally with `/usr/bin/time` on `testsrc2` clips (H.264), not a benchmark:
+Measured locally with `/usr/bin/time` on `testsrc2` clips (H.264) at `605187b`, not a benchmark (not repeated for the review fixes; their own measurements are in the fix report):
 
 | Clip | Regions | Frames | Wall | CPU | Peak RSS |
 | --- | --- | --- | --- | --- | --- |
