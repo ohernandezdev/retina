@@ -2227,9 +2227,13 @@ fn region_events(
             }
         }
         let outside = (s..e).any(|j| r.frames[j].st == St::Outside);
-        if let Some(why) = explained(s, &r.frames[s].bx).or_else(|| runs.first().and_then(|&(h, _)| explained(h, &r.frames[h].bx))) {
-            ctx.undetermined(None, Some(rid), s, e, "the region changed during a change of the whole picture", json!({"explained_by": why}));
-            continue;
+        // Without a missing interval (partly visible, or inside a blend), a change of the whole
+        // picture at the episode's onset explains it; intervals are explained one by one below.
+        if runs.is_empty() {
+            if let Some(why) = explained(s, &r.frames[s].bx) {
+                ctx.undetermined(None, Some(rid), s, e, "the region changed during a change of the whole picture", json!({"explained_by": why}));
+                continue;
+            }
         }
         if outside && runs.is_empty() {
             continue;
@@ -2257,16 +2261,39 @@ fn region_events(
             let rd = r.frames[b].redetect.clone().unwrap_or(Value::Null);
             (rd["why"].as_str().unwrap_or("its identity could not be checked").to_string(), rd)
         };
+        // The appearance is in the box but only in part (an onset or a recovery of a cover).
+        let partial = |j: usize| present(j) && r.frames[j].vis < estimate::MEASURE_VISIBLE;
+        let mut prev_end = s;
         for (i, &(h, b)) in runs.iter().enumerate() {
-            let seg_start = if i == 0 { s } else { h };
-            let seg_end = runs.get(i + 1).map_or(e, |x| x.0);
+            // The interval's onset: the episode's start for the first; for a later one, the
+            // frames just before it where the box showed the appearance only in part.
+            let seg_start = if i == 0 {
+                s
+            } else {
+                let mut a = h;
+                while a > prev_end && partial(a - 1) {
+                    a -= 1;
+                }
+                a
+            };
+            let next_start = runs.get(i + 1).map_or(e, |x| x.0);
             // The return to the box: inside the episode, or the region observed at its end; none
             // at the end of the analysis or at a cut.
             let back = if b < e { Some(b) } else { returned.then_some(e) };
+            // A change of the whole picture from the onset to the loss explains this interval
+            // (and only this one): undetermined up to its return to the box.
+            if let Some(why) = (seg_start..=h).find_map(|j| explained(j, &r.frames[j].bx)) {
+                let end = back.unwrap_or(e);
+                ctx.undetermined(None, Some(rid), seg_start, end, "the region changed during a change of the whole picture", json!({"explained_by": why}));
+                prev_end = end;
+                continue;
+            }
             // Whether the return is the region's: taken up (observed), or not established.
             let verified = back.is_some_and(|x| r.frames[x].st.observed());
             let gradual = h > seg_start;
-            let rc = r.frames[h].ring_change;
+            // The ring's change over the pair into the loss, unless the whole picture changed
+            // over that pair (a flash or a blend changes every ring).
+            let rc = r.frames[h].ring_change.filter(|_| h == 0 || explained(h - 1, &r.frames[h - 1].bx).is_none());
             let recent: Vec<f64> = (h.saturating_sub(8)..h).filter(|&j| present(j)).map(|j| r.frames[j].border).filter(|x| x.is_finite()).collect();
             let ref_border = median(&recent);
             let border_gone = ref_border.is_some_and(|b| r.frames[h].border < BORDER_DROP * b);
@@ -2283,12 +2310,25 @@ fn region_events(
             let end = back.unwrap_or(e);
             let len = end - h;
             let short = back.is_some() && len <= GAP_MAX_FRAMES;
+            // An occlusion lasts until the box shows the appearance fully again: through the
+            // recovery frames where it shows only part of it, never into the next interval.
+            let occ_end = match back {
+                Some(x) => {
+                    let mut z = x;
+                    while z < next_start && partial(z) {
+                        z += 1;
+                    }
+                    z
+                }
+                None => e,
+            };
+            prev_end = if covered { occ_end } else { end };
             if covered {
                 ctx.region(
                     "occlusion",
                     rid,
                     seg_start,
-                    seg_end,
+                    occ_end,
                     r.frames[seg_start].bx,
                     json!({"extent": "full", "onset": ev}),
                     vec![if gradual { "the region's appearance went gradually" } else { "the region's surroundings changed with it: something covered it" }],
@@ -2393,7 +2433,7 @@ fn region_events(
                 None => {
                     // No return to its box: a look-alike found elsewhere, whose identity is not
                     // established, may be the region.
-                    if let Some(j) = (h..seg_end.min(n)).find(|&j| matches!(r.frames[j].st, St::Ambiguous | St::Unverified)) {
+                    if let Some(j) = (h..next_start.min(n)).find(|&j| matches!(r.frames[j].st, St::Ambiguous | St::Unverified)) {
                         let (why, rd) = why_at(j);
                         ctx.undetermined(Some("reappearance"), Some(rid), j, j + 1, &why, rd);
                     }
