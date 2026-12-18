@@ -25,6 +25,7 @@ pub mod rm02;
 pub mod rm03;
 pub mod rm04;
 pub mod rm05;
+pub mod rm06;
 pub mod session;
 pub mod timing;
 pub mod trace;

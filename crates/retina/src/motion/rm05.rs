@@ -110,7 +110,7 @@ pub const TITLE_BOX: [i64; 4] = [40, 16, 240, 48];
 /// Engine clock minus media clock in the portfolio session, seconds.
 pub const PORTFOLIO_ENGINE_OFFSET_S: f64 = 3.2;
 
-fn texture(seed: u64, w: usize, h: usize, base: f64, amp: f64, cell: f64) -> Vec<u8> {
+pub(crate) fn texture(seed: u64, w: usize, h: usize, base: f64, amp: f64, cell: f64) -> Vec<u8> {
     let t = Tex { seed, base, amp, cell, spot: 0.0, band: [0.0, 0.0] };
     let mut v = vec![0u8; w * h];
     for y in 0..h {
@@ -144,7 +144,7 @@ fn title_bar(seed: u64, w: usize, h: usize) -> Vec<u8> {
     v
 }
 
-fn steady(n: usize, fps: u32) -> Vec<i64> {
+pub(crate) fn steady(n: usize, fps: u32) -> Vec<i64> {
     (0..n).map(|k| k as i64 * TIMESCALE as i64 / fps as i64).collect()
 }
 
@@ -402,7 +402,7 @@ impl Case {
     }
 
     /// Writes the MP4: stored picture `s` shows slot `slot_of(s)`.
-    fn write_media(&self, path: &Path) -> Result<()> {
+    pub(crate) fn write_media(&self, path: &Path) -> Result<()> {
         let n = self.frames();
         let mut enc = H264Writer::new(self.w, self.h, self.fps as f64, &EncodeOpts { qp: 18, keyint: self.keyint, screen: false, bt709: false })?;
         for s in 0..n {
@@ -432,7 +432,7 @@ impl Case {
     }
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
