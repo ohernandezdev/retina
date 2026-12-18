@@ -2199,16 +2199,39 @@ fn region_events(
             e += 1;
         }
         let returned = e < n && r.frames[e].st == St::Visible;
-        // Frames where the region is not observed at its place: hidden, or whatever was found has
-        // an identity that is ambiguous or unchecked.
-        let hidden: Vec<usize> = (s..e).filter(|&j| matches!(r.frames[j].st, St::Hidden | St::Ambiguous | St::Unverified)).collect();
-        let outside = (s..e).any(|j| r.frames[j].st == St::Outside);
         k = e.max(s + 1);
-        if let Some(why) = explained(s, &r.frames[s].bx).or_else(|| hidden.first().and_then(|&h| explained(h, &r.frames[h].bx))) {
+        // What the pixels show in the region's own box, apart from whose appearance it is: the
+        // appearance is present when the region is observed, or when it is lost but its
+        // appearance is back in its box (`ambiguous_identity` or `identity_unverified` there);
+        // missing when it is lost and its box does not show it. A look-alike found elsewhere is
+        // not the region's appearance in its box.
+        let present = |j: usize| {
+            let f = &r.frames[j];
+            f.st.observed() || (matches!(f.st, St::Ambiguous | St::Unverified) && f.vis >= estimate::REACQUIRE && f.in_frame > 0.0)
+        };
+        let missing = |j: usize| matches!(r.frames[j].st, St::Hidden | St::Ambiguous | St::Unverified) && !present(j);
+        // Each interval where the appearance is missing from the box, and the frame it comes
+        // back (`e`, the episode's end, when it does not within the episode): one pass.
+        let mut runs: Vec<(usize, usize)> = vec![];
+        let mut j = s;
+        while j < e {
+            if missing(j) {
+                let h = j;
+                j += 1;
+                while j < e && !present(j) {
+                    j += 1;
+                }
+                runs.push((h, j));
+            } else {
+                j += 1;
+            }
+        }
+        let outside = (s..e).any(|j| r.frames[j].st == St::Outside);
+        if let Some(why) = explained(s, &r.frames[s].bx).or_else(|| runs.first().and_then(|&(h, _)| explained(h, &r.frames[h].bx))) {
             ctx.undetermined(None, Some(rid), s, e, "the region changed during a change of the whole picture", json!({"explained_by": why}));
             continue;
         }
-        if outside && hidden.is_empty() {
+        if outside && runs.is_empty() {
             continue;
         }
         // What is missing lies outside the picture: the region is leaving it, nothing covers it.
@@ -2216,7 +2239,7 @@ fn region_events(
         if leaving {
             continue;
         }
-        if hidden.is_empty() {
+        if runs.is_empty() {
             // Partly visible throughout: something covers part of it.
             ctx.region(
                 "occlusion",
@@ -2230,120 +2253,152 @@ fn region_events(
             );
             continue;
         }
-        let h = hidden[0];
-        let gradual = h > s;
-        let rc = r.frames[h].ring_change;
-        let recent: Vec<f64> = (h.saturating_sub(8)..h).filter(|&j| r.frames[j].st.observed()).map(|j| r.frames[j].border).filter(|x| x.is_finite()).collect();
-        let ref_border = median(&recent);
-        let border_gone = ref_border.is_some_and(|b| r.frames[h].border < BORDER_DROP * b);
-        // A layer that went leaves its surroundings showing in its box; new content in its place
-        // (a changed title on the same panel) keeps a box unlike its ring.
-        let fh = &r.frames[h];
-        let (bsd, rsd) = (fh.box_sd.max(REVEAL_SD_FLOOR), fh.ring_sd.max(REVEAL_SD_FLOOR));
-        let mean_gap = (fh.box_mean - fh.ring_mean).abs();
-        let revealed = bsd / rsd <= REVEAL_SD_RATIO && rsd / bsd <= REVEAL_SD_RATIO && mean_gap <= (REVEAL_MEAN_SD * rsd).max(REVEAL_MEAN_FLOOR);
-        let covered = gradual || rc.is_some_and(|x| x >= RING_CHANGED);
-        // Where its appearance is back: observed, or back but with its identity unchecked (no
-        // whole-picture scan could be made: `identity_unverified`).
-        let back = (h..e).find(|&j| r.frames[j].st.observed() || (j > h && r.frames[j].st == St::Unverified)).or(returned.then_some(e));
-        let unverified = back.filter(|&b| b < n && r.frames[b].st == St::Unverified);
-        let unverified_why = |b: usize| {
+        let why_at = |b: usize| {
             let rd = r.frames[b].redetect.clone().unwrap_or(Value::Null);
             (rd["why"].as_str().unwrap_or("its identity could not be checked").to_string(), rd)
         };
-        let ev = json!({"appearance_match": r3(r.frames[h].vis), "ring_changed_share": rc.map(r3), "border_contrast": r3(r.frames[h].border),
-                        "border_contrast_before": ref_border.map(r3), "gradual_onset": gradual,
-                        "box_vs_ring": {"mean_difference": r3(mean_gap), "box_sd": r3(fh.box_sd), "ring_sd": r3(fh.ring_sd), "surroundings_shown": revealed}});
-        let len = back.unwrap_or(n) - h;
-        if covered {
-            ctx.region(
-                "occlusion",
-                rid,
-                s,
-                e,
-                r.frames[s].bx,
-                json!({"extent": "full", "onset": ev}),
-                vec![if gradual { "the region's appearance went gradually" } else { "the region's surroundings changed with it: something covered it" }],
-                vec!["an occluding layer", "an object passing in front"],
-            );
-        } else if let Some(b) = unverified.filter(|_| len <= GAP_MAX_FRAMES) {
-            // The gap is measured; whether what came back is the region is not.
-            let (why, rd) = unverified_why(b);
-            let mut evd = ev.clone();
-            evd["return"] = rd;
-            ctx.undetermined(
-                Some("transient_gap"),
-                Some(rid),
-                h,
-                b,
-                &format!(
-                    "the region's appearance was missing for {} frame(s), its surroundings unchanged, and something that looks like it came back: {why}",
-                    b - h
-                ),
-                evd,
-            );
-        } else if let Some(b) = back.filter(|_| len <= GAP_MAX_FRAMES) {
-            ctx.region(
-                "transient_gap",
-                rid,
-                h,
-                b,
-                r.frames[h].bx,
-                ev,
-                vec!["the region's appearance was missing, its surroundings unchanged, and it came back within a few frames"],
-                vec!["a layer not drawn for a frame or two", "a capture or composition fault", "an intended blink"],
-            );
-        } else if border_gone && revealed {
-            ctx.region(
-                "disappearance",
-                rid,
-                h,
-                back.unwrap_or(n),
-                r.frames[h].bx,
-                ev,
-                vec!["the region's layer and its edges went, its surroundings unchanged, and its box now shows what surrounds it"],
-                vec!["the object was removed or hidden", "an intended despawn"],
-            );
-        } else {
-            ctx.region(
-                "content_change",
-                rid,
-                h,
-                h + 1,
-                r.frames[h].bx,
-                ev,
-                vec![if border_gone {
-                    "the region's appearance and edge contrast went while its surroundings stayed, and its box does not show what surrounds it: new content in the same place"
-                } else {
-                    "the region's appearance went while its edges and surroundings stayed: new content in the same place"
-                }],
-                vec!["a title or label changed", "a texture or state change"],
-            );
-        }
-        // How it came back.
-        if let Some(b) = unverified {
-            if !covered && border_gone && revealed && len > GAP_MAX_FRAMES {
-                let (why, rd) = unverified_why(b);
-                ctx.undetermined(Some("reappearance"), Some(rid), b, b + 1, &format!("the region's appearance returned after it had gone: {why}"), rd);
-            }
-        } else if let Some(b) = back {
-            if !covered && border_gone && revealed && len > GAP_MAX_FRAMES {
-                let start = r.starts.iter().find(|x| x.0 == b);
+        for (i, &(h, b)) in runs.iter().enumerate() {
+            let seg_start = if i == 0 { s } else { h };
+            let seg_end = runs.get(i + 1).map_or(e, |x| x.0);
+            // The return to the box: inside the episode, or the region observed at its end; none
+            // at the end of the analysis or at a cut.
+            let back = if b < e { Some(b) } else { returned.then_some(e) };
+            // Whether the return is the region's: taken up (observed), or not established.
+            let verified = back.is_some_and(|x| r.frames[x].st.observed());
+            let gradual = h > seg_start;
+            let rc = r.frames[h].ring_change;
+            let recent: Vec<f64> = (h.saturating_sub(8)..h).filter(|&j| present(j)).map(|j| r.frames[j].border).filter(|x| x.is_finite()).collect();
+            let ref_border = median(&recent);
+            let border_gone = ref_border.is_some_and(|b| r.frames[h].border < BORDER_DROP * b);
+            // A layer that went leaves its surroundings showing in its box; new content in its
+            // place (a changed title on the same panel) keeps a box unlike its ring.
+            let fh = &r.frames[h];
+            let (bsd, rsd) = (fh.box_sd.max(REVEAL_SD_FLOOR), fh.ring_sd.max(REVEAL_SD_FLOOR));
+            let mean_gap = (fh.box_mean - fh.ring_mean).abs();
+            let revealed = bsd / rsd <= REVEAL_SD_RATIO && rsd / bsd <= REVEAL_SD_RATIO && mean_gap <= (REVEAL_MEAN_SD * rsd).max(REVEAL_MEAN_FLOOR);
+            let covered = gradual || rc.is_some_and(|x| x >= RING_CHANGED);
+            let ev = json!({"appearance_match": r3(r.frames[h].vis), "ring_changed_share": rc.map(r3), "border_contrast": r3(r.frames[h].border),
+                            "border_contrast_before": ref_border.map(r3), "gradual_onset": gradual,
+                            "box_vs_ring": {"mean_difference": r3(mean_gap), "box_sd": r3(fh.box_sd), "ring_sd": r3(fh.ring_sd), "surroundings_shown": revealed}});
+            let end = back.unwrap_or(e);
+            let len = end - h;
+            let short = back.is_some() && len <= GAP_MAX_FRAMES;
+            if covered {
                 ctx.region(
-                    "reappearance",
+                    "occlusion",
                     rid,
-                    b,
-                    b + 1,
-                    r.frames[b].bx,
-                    json!({"identity": start.map(|x| x.2.clone()), "blind_frames": b - h}),
-                    vec!["the region's appearance returned after it had gone; nothing is filled in between"],
-                    vec!["the object returned", "another object that looks the same"],
+                    seg_start,
+                    seg_end,
+                    r.frames[seg_start].bx,
+                    json!({"extent": "full", "onset": ev}),
+                    vec![if gradual { "the region's appearance went gradually" } else { "the region's surroundings changed with it: something covered it" }],
+                    vec!["an occluding layer", "an object passing in front"],
+                );
+            } else if back.is_none() && len <= GAP_MAX_FRAMES {
+                // Cut off by the end of the analysis or a cut: a gap and a disappearance cannot
+                // be told apart.
+                ctx.undetermined(
+                    None,
+                    Some(rid),
+                    h,
+                    end,
+                    &format!(
+                        "the region's appearance is missing from its box over the last {len} frame(s) before {}: whether it comes back is not seen",
+                        if end < n { "a cut" } else { "the end of the analysis" }
+                    ),
+                    ev,
+                );
+            } else if short && !verified {
+                // The gap is measured; whether what came back is the region is not.
+                let (why, rd) = why_at(end);
+                let mut evd = ev.clone();
+                evd["return"] = rd;
+                ctx.undetermined(
+                    Some("transient_gap"),
+                    Some(rid),
+                    h,
+                    end,
+                    &format!(
+                        "the region's appearance was missing from its box for {} frame(s), its surroundings unchanged, and an appearance like it came back there: {why}",
+                        len
+                    ),
+                    evd,
+                );
+            } else if short {
+                ctx.region(
+                    "transient_gap",
+                    rid,
+                    h,
+                    end,
+                    r.frames[h].bx,
+                    ev,
+                    vec!["the region's appearance was missing, its surroundings unchanged, and it came back within a few frames"],
+                    vec!["a layer not drawn for a frame or two", "a capture or composition fault", "an intended blink"],
+                );
+            } else if border_gone && revealed {
+                ctx.region(
+                    "disappearance",
+                    rid,
+                    h,
+                    end,
+                    r.frames[h].bx,
+                    ev,
+                    vec!["the region's layer and its edges went, its surroundings unchanged, and its box now shows what surrounds it"],
+                    vec!["the object was removed or hidden", "an intended despawn"],
+                );
+            } else {
+                ctx.region(
+                    "content_change",
+                    rid,
+                    h,
+                    h + 1,
+                    r.frames[h].bx,
+                    ev,
+                    vec![if border_gone {
+                        "the region's appearance and edge contrast went while its surroundings stayed, and its box does not show what surrounds it: new content in the same place"
+                    } else {
+                        "the region's appearance went while its edges and surroundings stayed: new content in the same place"
+                    }],
+                    vec!["a title or label changed", "a texture or state change"],
                 );
             }
-        } else if let Some(j) = (h..e.min(n)).find(|&j| r.frames[j].st == St::Ambiguous) {
-            let rd = r.frames[j].redetect.clone().unwrap_or(Value::Null);
-            let why = rd["why"].as_str().unwrap_or("its identity is not observable").to_string();
-            ctx.undetermined(Some("reappearance"), Some(rid), j, j + 1, &why, rd);
+            // How it came back.
+            match back {
+                Some(x) if !covered && border_gone && revealed && len > GAP_MAX_FRAMES => {
+                    if verified {
+                        let start = r.starts.iter().find(|y| y.0 == x);
+                        ctx.region(
+                            "reappearance",
+                            rid,
+                            x,
+                            x + 1,
+                            r.frames[x].bx,
+                            json!({"identity": start.map(|y| y.2.clone()), "blind_frames": x - h}),
+                            vec!["the region's appearance returned after it had gone; nothing is filled in between"],
+                            vec!["the object returned", "another object that looks the same"],
+                        );
+                    } else {
+                        let (why, rd) = why_at(x);
+                        ctx.undetermined(
+                            Some("reappearance"),
+                            Some(rid),
+                            x,
+                            x + 1,
+                            &format!("an appearance like the region's came back to its box after it had gone: {why}"),
+                            rd,
+                        );
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    // No return to its box: a look-alike found elsewhere, whose identity is not
+                    // established, may be the region.
+                    if let Some(j) = (h..seg_end.min(n)).find(|&j| matches!(r.frames[j].st, St::Ambiguous | St::Unverified)) {
+                        let (why, rd) = why_at(j);
+                        ctx.undetermined(Some("reappearance"), Some(rid), j, j + 1, &why, rd);
+                    }
+                }
+            }
         }
     }
 }
