@@ -1901,7 +1901,8 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
 /// drawing; not part of any seed): a large card that blinks every other frame at 1280x720 (its
 /// scans cost more than its allowance earns) beside a smaller card that blinks every 8 frames
 /// (`r1`, `r2`); a card among 23 identical ones at 640x360 (a saturated scan); a 16 px card at
-/// 1920x1080 (no level fits a scan).
+/// 1920x1080 (no level fits a scan); short and long gaps of a card with a twin in view; gaps of a
+/// card whose allowance runs out and recovers.
 pub fn stress_controls() -> Vec<Case> {
     let p = P { tex_off: 9500, dx: 0.0, speed: 1.0 };
     let mut v = vec![];
@@ -1935,6 +1936,29 @@ pub fn stress_controls() -> Vec<Case> {
     card.shown = Box::new(|k| k != 20);
     let mut c = base("scan-no-template", "stress", one_shot(bg_tex(p, 7), vec![card]), vec![reg("r1", "card")]);
     (c.w, c.h) = (1920, 1080);
+    v.push(c);
+    // Gaps while identity is uncertain: `r1` has an identical card in view far away and is
+    // missing over 30..31, 50..52, 70..73 (one frame past the gap limit), 100..119 and from 140 on;
+    // `r2`, a unique card, over 40..41 and 100..119. 160 frames.
+    let tex = obj_tex(p, 8);
+    let mut a = layer("card", tex, [20.0, 20.0], at([60.0, 50.0]));
+    a.shown = Box::new(|k| !((30..32).contains(&k) || (50..53).contains(&k) || (70..74).contains(&k) || (100..120).contains(&k) || k >= 140));
+    let twin = layer("twin", tex, [20.0, 20.0], at([270.0, 140.0]));
+    let mut b = layer("other", obj_tex(p, 9), [20.0, 20.0], at([170.0, 60.0]));
+    b.shown = Box::new(|k| !((40..42).contains(&k) || (100..120).contains(&k)));
+    let mut c = base("gaps-with-twin", "stress", one_shot(bg_tex(p, 10), vec![a, twin, b]), vec![reg("r1", "card"), reg("r2", "other")]);
+    c.times = steady(160, 30.0);
+    v.push(c);
+    // Gaps while the scan allowance is spent, then recovered: at 1280x720 a 60 px card (`r1`)
+    // missing every other frame over 21..119, then one frame in 15 from 125; an 80 px card (`r2`)
+    // missing one frame in 10. 200 frames.
+    let mut big = layer("big", obj_tex(p, 11), [30.0, 30.0], at([300.0, 300.0]));
+    big.shown = Box::new(|k| !((21..120).contains(&k) && k % 2 == 1 || k >= 125 && (k - 125) % 15 == 0));
+    let mut small = layer("small", obj_tex(p, 12), [40.0, 40.0], at([900.0, 400.0]));
+    small.shown = Box::new(|k| k % 10 != 5);
+    let mut c = base("gaps-starved-720", "stress", one_shot(bg_tex(p, 13), vec![big, small]), vec![reg("r1", "big"), reg("r2", "small")]);
+    (c.w, c.h) = (1280, 720);
+    c.times = steady(200, 30.0);
     v.push(c);
     v
 }

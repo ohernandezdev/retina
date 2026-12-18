@@ -835,8 +835,12 @@ fn an_exhausted_scan_allowance_is_undetermined_bounded_and_per_region() {
     // r1: every return needs a scan its allowance cannot pay at once.
     let c = classes(&a, "r1");
     assert!(!c.iter().any(|x| x.0 == "disappearance" || x.0 == "occlusion"), "{c:?}");
-    let und: Vec<&Value> = a["undetermined"].as_array().unwrap().iter().filter(|e| e["region"] == "r1").collect();
+    // The last frame analysed is a loss: neither a gap nor a disappearance can be claimed.
+    let und: Vec<&Value> = a["undetermined"].as_array().unwrap().iter().filter(|e| e["region"] == "r1" && !e["class"].is_null()).collect();
     assert!(!und.is_empty());
+    let last: Vec<&Value> = a["undetermined"].as_array().unwrap().iter().filter(|e| e["region"] == "r1" && e["class"].is_null()).collect();
+    assert_eq!(last.len(), 1, "{last:?}");
+    assert_eq!(last[0]["frames"], json!([119, 120]));
     for e in &und {
         assert_eq!(e["class"], "transient_gap", "{e}");
         let why = e["why"].as_str().unwrap();
@@ -874,6 +878,118 @@ fn scans_that_prove_nothing_name_their_cause() {
         assert_eq!(u["evidence"]["return"]["rival_scan"]["not_searched_at_loss"], cause, "{name}: {u}");
         assert!(!u["why"].as_str().unwrap().contains("more than one"), "{name}: {u}");
         assert!(r["tracks"]["r1"]["rival_scans"]["not_made"][cause].as_u64().unwrap() >= 1, "{name}");
+    }
+}
+
+/// Gap events of a region: (class, status, [first, end)).
+fn gap_events(r: &Value, rid: &str) -> Vec<(String, String, (u64, u64))> {
+    r["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["region"] == rid)
+        .map(|e| {
+            (
+                e["class"].as_str().unwrap_or("").to_string(),
+                e["status"].as_str().unwrap().to_string(),
+                (e["frames"][0].as_u64().unwrap(), e["frames"][1].as_u64().unwrap()),
+            )
+        })
+        .collect()
+}
+
+/// An identical card in view makes every return of the region ambiguous, but the box shows the
+/// appearance back: each missing interval ends there. Gaps of up to the gap limit are
+/// undetermined transient gaps with the ambiguity as their reason; a longer one is a disappearance
+/// up to the return plus an undetermined reappearance; the final removal is a disappearance to
+/// the end. A unique card gives candidates and is taken up again. No identity is claimed.
+#[test]
+fn gaps_end_where_the_appearance_returns_to_the_box() {
+    let (code, r) = track(&stress().join("gaps-with-twin"), &["--target", "r1", "--target", "r2"]);
+    assert_eq!(code, 0, "{r}");
+    let und = |a: u64, b: u64, c: &str| (c.to_string(), "undetermined".to_string(), (a, b));
+    let cand = |a: u64, b: u64, c: &str| (c.to_string(), "candidate".to_string(), (a, b));
+    assert_eq!(
+        gap_events(&r, "r1"),
+        [
+            und(30, 32, "transient_gap"),
+            und(50, 53, "transient_gap"),
+            cand(70, 74, "disappearance"),
+            und(74, 75, "reappearance"),
+            cand(100, 120, "disappearance"),
+            und(120, 121, "reappearance"),
+            cand(140, 160, "disappearance"),
+        ]
+    );
+    for e in r["undetermined"].as_array().unwrap().iter().filter(|e| e["region"] == "r1") {
+        let why = e["why"].as_str().unwrap();
+        assert!(why.contains("another object that looked like the region was in view") && !why.contains("allowance"), "{e}");
+    }
+    let t = &r["tracks"]["r1"];
+    assert_eq!(t["pieces"].as_array().unwrap().len(), 1, "{}", t["pieces"]);
+    assert!(t["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["pos"].as_u64().unwrap() >= 30)
+        .all(|o| o["state"] != "visible" && o["velocity_px_s"].is_null()));
+    assert_eq!(gap_events(&r, "r2"), [cand(40, 42, "transient_gap"), cand(100, 120, "disappearance"), cand(120, 121, "reappearance")]);
+    // A window that opens inside an uncertain stretch reports only what it shows.
+    let (code, w) = track(&stress().join("gaps-with-twin"), &["--target", "r1=40,30,40,40", "--frames", "40..90"]);
+    assert_eq!(code, 0, "{w}");
+    assert_eq!(gap_events(&w, "r1"), [und(50, 53, "transient_gap"), cand(70, 74, "disappearance"), und(74, 75, "reappearance")]);
+}
+
+/// While the scan allowance is spent, every loss is still reported once, at its frames: a
+/// candidate where the return was verified, otherwise undetermined with the allowance as its
+/// reason; none is skipped or reported twice, and the region recovers. The other region and
+/// the order of the targets change nothing; a window keeps absolute frames and times.
+#[test]
+fn every_gap_is_reported_while_the_allowance_is_spent() {
+    let input = stress().join("gaps-starved-720");
+    let (code, a) = track(&input, &["--target", "r1", "--target", "r2"]);
+    assert_eq!(code, 0, "{a}");
+    let (code, b) = track(&input, &["--target", "r2", "--target", "r1"]);
+    assert_eq!(code, 0, "{b}");
+    let (code, alone) = track(&input, &["--target", "r2"]);
+    assert_eq!(code, 0, "{alone}");
+    let want: Vec<u64> = (21..120).step_by(2).chain((125..200).step_by(15)).collect();
+    let ev = gap_events(&a, "r1");
+    assert_eq!(ev.iter().map(|x| x.2).collect::<Vec<_>>(), want.iter().map(|&f| (f, f + 1)).collect::<Vec<_>>(), "{ev:?}");
+    assert!(ev.iter().all(|x| x.0 == "transient_gap"), "{ev:?}");
+    let undet = ev.iter().filter(|x| x.1 == "undetermined").count();
+    assert!(undet > 0 && ev.len() - undet > 0, "{ev:?}");
+    // Recovery: after each gap of the sparse phase the region is taken up again (identity checked)
+    // before the next one, though the frame it came back on was not checked yet.
+    let obs_at = |f: u64| a["tracks"]["r1"]["observations"].as_array().unwrap().iter().find(|o| o["pos"] == f).unwrap()["state"].clone();
+    for f in (125..200).step_by(15) {
+        assert!((f + 1..(f + 15).min(200)).any(|g| obs_at(g) == "visible"), "no recovery after {f}");
+    }
+    for e in a["undetermined"].as_array().unwrap().iter().filter(|e| e["region"] == "r1") {
+        assert!(e["why"].as_str().unwrap().contains("allowance"), "{e}");
+        assert_eq!(e["evidence"]["return"]["cause"], "scan_allowance_spent", "{e}");
+    }
+    let obs = a["tracks"]["r1"]["observations"].as_array().unwrap();
+    for o in obs {
+        let f = o["pos"].as_u64().unwrap();
+        assert_eq!(o["state"] == "hidden", want.contains(&f), "{o}");
+    }
+    let r2: Vec<u64> = (5..200).step_by(10).collect();
+    assert_eq!(gap_events(&a, "r2"), r2.iter().map(|&f| ("transient_gap".to_string(), "candidate".to_string(), (f, f + 1))).collect::<Vec<_>>());
+    for rid in ["r1", "r2"] {
+        assert_eq!(a["tracks"][rid], b["tracks"][rid], "{rid}");
+        assert_eq!(gap_events(&a, rid), gap_events(&b, rid), "{rid}");
+    }
+    assert_eq!(a["tracks"]["r2"], alone["tracks"]["r2"]);
+    // A window from 60: the gaps inside it, once each, with the same absolute frames and times.
+    let (code, w) = track(&input, &["--target", "r1", "--target", "r2", "--frames", "60..200"]);
+    assert_eq!(code, 0, "{w}");
+    let ew: Vec<&Value> = w["events"].as_array().unwrap().iter().filter(|e| e["region"] == "r1").collect();
+    assert_eq!(ew.iter().map(|e| e["frames"][0].as_u64().unwrap()).collect::<Vec<_>>(), want.iter().copied().filter(|&f| f > 60).collect::<Vec<_>>());
+    let full: std::collections::HashMap<u64, Value> =
+        a["events"].as_array().unwrap().iter().filter(|e| e["region"] == "r1").map(|e| (e["frames"][0].as_u64().unwrap(), e["pts_s"].clone())).collect();
+    for e in ew {
+        assert_eq!(e["pts_s"], full[&e["frames"][0].as_u64().unwrap()], "{e}");
     }
 }
 
