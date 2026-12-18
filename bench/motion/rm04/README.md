@@ -76,12 +76,14 @@ The category is the false-alarm category of the scene. `positive` scenes hold th
 
 ### Review regression controls (seed 3)
 
-`retina gen --scenario motion-rm04 --seed 3 --out DIR`: 39 scenes at 320x180 (three at 1280x720), scored with the same rules (`python3 scripts/motion_rm04_eval.py --seed 3`). Development evidence, not a gate.
+`retina gen --scenario motion-rm04 --seed 3 --out DIR`: 41 scenes at 320x180 (three at 1280x720), scored with the same rules (`python3 scripts/motion_rm04_eval.py --seed 3`). Development evidence, not a gate.
 
 | Scene | Category | What happens | Truth |
 | --- | --- | --- | --- |
 | `twin-near-inplace`, `twin-far-inplace`, `twin-far-elsewhere` | identity | The card is gone over frames 14 to 27; an identical card stays 100 px away (within four box sides), or about 220 px away (beyond them); the card returns in place or elsewhere. | `disappearance` 14; `reappearance` 28 `abstain` |
 | `rival-distinct` | positive | As `twin-far-elsewhere`, but the other card looks different. | `disappearance` 14, `reappearance` 28 |
+| `twin-arrives` | identity | The card is gone over frames 14 to 27; an identical card appears far away at 20; the card returns in place at 28. | `disappearance` 14; `reappearance` 28 `abstain` |
+| `blink-long` | positive | A card missing one frame in four for 1,200 frames: 300 one-frame gaps (more returns than a fixed number of whole-picture scans per run would check). | `transient_gap` at 1, 5, … 1197 |
 | `twin-720`, `twin-720-shift7`, `unique-720` | identity (unique: positive) | 1280x720: a 320x120 card gone over frames 15 to 24 returns 400 px away; an identical card about 700 px away at x 1000 or 1007 (two phases of a coarse search grid), or none. | `disappearance` 15; `reappearance` 25 (`abstain` with a twin) |
 | `scale-135`, `scale-135-fade` | positive | A 56x44 card steps to scale 1.35 at frame 13 (between the search's scales), alone or under a fade. | `scale_jump` 13 |
 | `title-swap`, `title-swap-early`, `title-removed` | positive | A 150x30 title panel (dark, bright glyph columns) gets a new glyph layout with tall columns near its edges at frame 30 or 12; or is removed at frame 30. | `content_change` 30 or 12; `disappearance` 30 |
@@ -215,13 +217,13 @@ False positives by category, over the scenes of each (both seeds): `clean` 0 of 
 | CPU time, all scenes (3,216 frames) | 147 s (median 2.1 s per scene) | 160 s (median 2.2 s) |
 | Peak RSS of a run | 91 MiB | 95 MiB |
 
-Seed 3 (review regression controls, development, 39 scenes): every criterion met with the review fixes (18 scored events found, 17 at the exact frame, median IoU 0.975; 5 of 5 abstentions; releases 7 of 7; claims 14 of 14; undetermined entries: 5 in `identity`, 1 in `dissolve`, none on the luma-step, colour, trace or other scenes). The eight `trace-path-*` scenes were added after `b3f1d8a`, whose position checks called a detour, one frame declared three times, a conflicting frame and a still declaration of an out-and-back motion (over the whole trace) consistent; the CLI test `declared_paths_are_compared_over_time` checks them. The build of `6353b98` on the first 31 scenes: dissolve and one content change missed, two false positives (an occlusion in the long dissolve, a disappearance for the new title layout), 10 fabricated observations and one track across a blind interval in the long dissolve, 6 unearned identities (the three 320x180 twin scenes), releases 3 of 7. Its two 1280x720 twin scenes were right: the review's own 1280x720 scenes, at other grid phases, are what showed that defect.
+Seed 3 (review regression controls, development, 41 scenes): every criterion met with the review fixes (318 scored events found, 317 at the exact frame, median IoU 0.975; 6 of 6 abstentions; releases 7 of 7; claims 14 of 14; undetermined entries: 6 in `identity`, 1 in `dissolve`, none on the luma-step, colour, trace or other scenes). `blink-long` and `twin-arrives` were added after `e213b01`, whose run-wide limit of 512 whole-picture scans found 256 of `blink-long`'s 300 gaps and then reported a `disappearance` from frame 1025 to the end; it handled `twin-arrives` correctly. The eight `trace-path-*` scenes were added after `b3f1d8a`, whose position checks called a detour, one frame declared three times, a conflicting frame and a still declaration of an out-and-back motion (over the whole trace) consistent; the CLI test `declared_paths_are_compared_over_time` checks them. The build of `6353b98` on the first 31 scenes: dissolve and one content change missed, two false positives (an occlusion in the long dissolve, a disappearance for the new title layout), 10 fabricated observations and one track across a blind interval in the long dissolve, 6 unearned identities (the three 320x180 twin scenes), releases 3 of 7. Its two 1280x720 twin scenes were right: the review's own 1280x720 scenes, at other grid phases, are what showed that defect.
 
 Every acceptance criterion is met on both seeds. This says little beyond these controls: the scenes are synthetic, small (320x180, 48 or 96 frames), lossless and noise-free; seed 2 keeps the layouts and event frames of seed 1; and the rules were adjusted on seed 1.
 
 ### Time and memory
 
-Measured locally with `/usr/bin/time` on `testsrc2` clips (H.264) at `605187b`, not a benchmark (not repeated for the review fixes; their own measurements are in the fix report):
+Measured locally with `/usr/bin/time` on `testsrc2` clips (H.264) at `605187b`, not a benchmark (not repeated for the later fixes):
 
 | Clip | Regions | Frames | Wall | CPU | Peak RSS |
 | --- | --- | --- | --- | --- | --- |

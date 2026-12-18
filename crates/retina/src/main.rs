@@ -399,10 +399,12 @@ Examples:
 const MOTION_TRACK_HELP: &str = "Reads a session (or a video on its own) like `motion validate`, decodes its video once on the
 CPU, follows each region through the presented frames in order, and lists what changed:
   tracks      per region and frame: state (visible, partly_visible, hidden, outside,
-              ambiguous_identity, in_transition, unknown, ended), box, centre, appearance_match,
+              ambiguous_identity, identity_unverified, in_transition, unknown, ended), box,
+              centre, appearance_match,
               velocity and acceleration from the stored timestamps; track pieces with why each
               starts (given, reacquired, continued) and ends (lost, cut, left_the_picture,
-              identity_ambiguous, transition, timing_gap_or_unmeasured_pair, relocated, unknown,
+              identity_ambiguous, identity_unverified, transition, timing_gap_or_unmeasured_pair,
+              relocated, unknown,
               end_of_analysis)
   events      candidates with frames [first, end), times, box, evidence and reasons:
               cut, dissolve, flash (of the picture or of one region; brighter or darker),
@@ -426,14 +428,17 @@ Read the output with care:
                timing gap; nothing is filled in between. A region is taken up again only where
                its appearance returns at its last place, or is found once, and only once, nearby,
                and a scan of the whole picture finds nothing else that looks like it, at the loss
-               and at the return; without that scan the return stays undetermined.
+               and at the return. A look-alike makes it ambiguous_identity; a scan that cannot be
+               made (each region's scan allowance, a saturated scan, no usable template) makes it
+               identity_unverified, with the cause, and is tried again on later frames.
   trace        a trace is a declaration: without an alignment from two anchors nothing is
                associated, and claims are checked against the pixels.
 
 --method flow (default) or block, --frames FIRST..END, --max-side as `motion regions`. Limits:
 8 targets and one reference, 18000 frames per run, 2000 observations per region, 1000 events,
 claims and releases listed and 16 runs per association (all counted), 200000 declared object
-boxes kept, 512 whole-picture scans; memory holds two picture pyramids, a 64 MiB decoding
+boxes kept, whole-picture scans within each region's allowance (it refills with the frames:
+thresholds.rival_scan); memory holds two picture pyramids, a 64 MiB decoding
 queue, 64 thumbnails (256 for a slow blend) and a few numbers per region and frame.
 
 Exit status: 0 measured (unknowns allowed), 3 invalid session (nothing measured), 1 missing or
