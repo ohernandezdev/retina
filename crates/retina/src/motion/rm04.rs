@@ -1902,7 +1902,8 @@ pub fn write_case(root: &Path, case: &Case) -> Result<Value> {
 /// scans cost more than its allowance earns) beside a smaller card that blinks every 8 frames
 /// (`r1`, `r2`); a card among 23 identical ones at 640x360 (a saturated scan); a 16 px card at
 /// 1920x1080 (no level fits a scan); short and long gaps of a card with a twin in view; gaps of a
-/// card whose allowance runs out and recovers.
+/// card whose allowance runs out and recovers; global flashes on gaps with a cover between gaps;
+/// a flash on a gap and a loss before a cut.
 pub fn stress_controls() -> Vec<Case> {
     let p = P { tex_off: 9500, dx: 0.0, speed: 1.0 };
     let mut v = vec![];
@@ -1959,6 +1960,35 @@ pub fn stress_controls() -> Vec<Case> {
     let mut c = base("gaps-starved-720", "stress", one_shot(bg_tex(p, 13), vec![big, small]), vec![reg("r1", "big"), reg("r2", "small")]);
     (c.w, c.h) = (1280, 720);
     c.times = steady(200, 30.0);
+    v.push(c);
+    // Global flashes on gaps, and a cover between gaps: `r1` (an identical card in view) and `r2`
+    // (unique) are both missing at 30, 60..61, 90..91, 130..133, 190 and the last two frames
+    // (218..219); the whole picture is dimmed to 0.55 at 30 and at 90..91; a bar passes down over
+    // `r1` alone around 150..170. 220 frames at 360x200.
+    let gone = |k: usize| k == 30 || (60..62).contains(&k) || (90..92).contains(&k) || (130..134).contains(&k) || k == 190 || k >= 218;
+    let tex = obj_tex(p, 14);
+    let mut a = layer("card", tex, [20.0, 20.0], at([60.0, 60.0]));
+    a.shown = Box::new(move |k| !gone(k));
+    let twin = layer("twin", tex, [20.0, 20.0], at([300.0, 160.0]));
+    let mut b = layer("other", obj_tex(p, 15), [20.0, 20.0], at([200.0, 60.0]));
+    b.shown = Box::new(move |k| !gone(k));
+    let mut bar = layer("bar", obj_tex(p, 16), [45.0, 15.0], Box::new(|k, _| [60.0, -30.0 + 9.0 * (k as f64 - 150.0).max(0.0)]));
+    bar.z = 2;
+    let mut c = base("flash-intervals", "stress", one_shot(bg_tex(p, 17), vec![a, twin, b, bar]), vec![reg("r1", "card"), reg("r2", "other")]);
+    (c.w, c.h) = (360, 200);
+    c.times = steady(220, 30.0);
+    c.light = Box::new(|k, _| (if k == 30 || (90..92).contains(&k) { 0.55 } else { 1.0 }, 0.0));
+    v.push(c);
+    // A flash on a gap, then a loss just before a hard cut: a unique card missing at 40 (dimmed
+    // picture) and at 58..59, cut at 60 to a scene without it. 100 frames.
+    let mut card = layer("card", obj_tex(p, 18), [20.0, 20.0], at([100.0, 90.0]));
+    card.shown = Box::new(|k| k != 40 && !(58..60).contains(&k));
+    let a = Shot { bg: bg_tex(p, 19), cam: still_cam(), layers: vec![card] };
+    let b = Shot { bg: bg_tex(p, 20), cam: still_cam(), layers: vec![] };
+    let mut c = base("flash-then-cut", "stress", vec![a, b], vec![reg("r1", "card")]);
+    c.mix = Box::new(|k| vec![(if k < 60 { 0 } else { 1 }, 1.0)]);
+    c.light = Box::new(|k, _| (if k == 40 { 0.55 } else { 1.0 }, 0.0));
+    c.times = steady(100, 30.0);
     v.push(c);
     v
 }

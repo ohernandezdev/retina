@@ -993,6 +993,102 @@ fn every_gap_is_reported_while_the_allowance_is_spent() {
     }
 }
 
+/// Gap events of a region with the global change that explains them, if any.
+fn explained_events(r: &Value, rid: &str) -> Vec<(String, String, (u64, u64), Option<String>)> {
+    r["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["region"] == rid)
+        .map(|e| {
+            (
+                e["class"].as_str().unwrap_or("").to_string(),
+                e["status"].as_str().unwrap().to_string(),
+                (e["frames"][0].as_u64().unwrap(), e["frames"][1].as_u64().unwrap()),
+                e["evidence"]["explained_by"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// A change of the whole picture explains only the interval it overlaps, on the first gap or a
+/// later one, with or without a look-alike in view; the other intervals are reported as usual;
+/// a cover between gaps is an occlusion that ends where the box shows the region fully again;
+/// losses on the last frames and before a cut stay unclassed. Windows keep all of it.
+#[test]
+fn global_changes_and_covers_are_judged_per_interval() {
+    let input = stress().join("flash-intervals");
+    let (code, r) = track(&input, &["--target", "r1", "--target", "r2"]);
+    assert_eq!(code, 0, "{r}");
+    let flash = |a: u64, b: u64| (String::new(), "undetermined".to_string(), (a, b), Some("global_flash".to_string()));
+    let ev = |c: &str, st: &str, a: u64, b: u64| (c.to_string(), st.to_string(), (a, b), None);
+    let globals: Vec<(u64, u64)> = r["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["scope"] == "global" && e["class"] == "flash")
+        .map(|e| (e["frames"][0].as_u64().unwrap(), e["frames"][1].as_u64().unwrap()))
+        .collect();
+    assert_eq!(globals, [(30, 31), (90, 92)]);
+    // r2, unique: candidates where nothing global happened.
+    assert_eq!(
+        explained_events(&r, "r2"),
+        [
+            flash(30, 31),
+            ev("transient_gap", "candidate", 60, 62),
+            flash(90, 92),
+            ev("disappearance", "candidate", 130, 134),
+            ev("reappearance", "candidate", 134, 135),
+            ev("transient_gap", "candidate", 190, 191),
+            ev("", "undetermined", 218, 220),
+        ]
+    );
+    // r1, a look-alike in view: the same intervals, undetermined where identity is, and the cover.
+    let e1 = explained_events(&r, "r1");
+    let occ: Vec<&(String, String, (u64, u64), Option<String>)> = e1.iter().filter(|x| x.0 == "occlusion").collect();
+    assert_eq!(occ.len(), 1, "{e1:?}");
+    let (oa, ob) = occ[0].2;
+    assert_eq!(occ[0].1, "candidate");
+    assert!((150..=160).contains(&oa) && ob > oa && ob <= 172, "{e1:?}");
+    // The box shows the region fully on the frame the occlusion ends.
+    let obs = |f: u64| r["tracks"]["r1"]["observations"].as_array().unwrap().iter().find(|o| o["pos"] == f).unwrap().clone();
+    assert!(obs(ob)["appearance_match"].as_f64().unwrap() >= 0.75 && obs(ob - 1)["appearance_match"].as_f64().unwrap() < 0.75, "{}", obs(ob));
+    let rest: Vec<_> = e1.iter().filter(|x| x.0 != "occlusion").cloned().collect();
+    assert_eq!(
+        rest,
+        [
+            flash(30, 31),
+            ev("transient_gap", "undetermined", 60, 62),
+            flash(90, 92),
+            ev("disappearance", "candidate", 130, 134),
+            ev("reappearance", "undetermined", 134, 135),
+            ev("transient_gap", "undetermined", 190, 191),
+            ev("", "undetermined", 218, 220),
+        ]
+    );
+    // No identity, piece or motion for r1 after its first loss.
+    let t = &r["tracks"]["r1"];
+    assert_eq!(t["pieces"].as_array().unwrap().len(), 1, "{}", t["pieces"]);
+    assert!(t["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["pos"].as_u64().unwrap() >= 30)
+        .all(|o| o["state"] != "visible" && o["velocity_px_s"].is_null()));
+    // A window from 80: what it shows, at the same frames.
+    let (code, w) = track(&input, &["--target", "r1", "--target", "r2", "--frames", "80..220"]);
+    assert_eq!(code, 0, "{w}");
+    assert_eq!(explained_events(&w, "r2"), explained_events(&r, "r2")[2..].to_vec());
+    let w1 = explained_events(&w, "r1");
+    assert_eq!(w1.iter().filter(|x| x.3.is_some()).map(|x| x.2).collect::<Vec<_>>(), [(90, 92)]);
+    assert_eq!(w1.iter().filter(|x| x.0 == "occlusion").count(), 1, "{w1:?}");
+    // A flash on a gap, then a loss before a hard cut: neither runs past the cut.
+    let (code, c) = track(&stress().join("flash-then-cut"), &["--target", "r1"]);
+    assert_eq!(code, 0, "{c}");
+    assert_eq!(explained_events(&c, "r1"), [flash(40, 41), ev("", "undetermined", 58, 60)]);
+    assert!(c["events"].as_array().unwrap().iter().any(|e| e["class"] == "cut" && e["frames"][0] == 60));
+}
+
 /// Many runs, gestures and object samples: exact totals, bounded lists, a bounded report.
 #[test]
 fn large_traces_give_exact_totals_and_bounded_lists() {
