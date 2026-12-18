@@ -97,6 +97,9 @@ const REDETECT_RADIUS: f64 = 4.0;
 const REDETECT_SCALES: [f64; 6] = [0.8, 0.9, 1.0, 1.12, 1.25, 1.4];
 /// Re-detection runs on every frame for this many frames after a loss, then on every 8th.
 const REDETECT_EVERY_AFTER: usize = 30;
+/// Bounds of one search: samples per template side, and places tried before refinement.
+const TEMPLATE_SIDE: usize = 16;
+const SEARCH_POSITIONS: usize = 4096;
 /// A size found by the search replaces the size the region had only when it matches its
 /// appearance better by this much; a size change found by search is a scale jump only past this
 /// (log scale): the search's scales are 10 % apart.
@@ -242,7 +245,8 @@ impl Template {
             level += 1;
         }
         let k = (1 << level) as f64;
-        let (gw, gh) = (((b.w() / k).round() as usize).max(4), ((b.h() / k).round() as usize).max(4));
+        // At most 16 by 16 samples, whatever the box's shape: the cost of a search is bounded.
+        let (gw, gh) = (((b.w() / k).round() as usize).clamp(4, TEMPLATE_SIDE), ((b.h() / k).round() as usize).clamp(4, TEMPLATE_SIDE));
         let p = &f.levels[level];
         let mut vals = Vec::with_capacity(gw * gh);
         for j in 0..gh {
@@ -285,8 +289,11 @@ impl Template {
         let mut all = vec![];
         let (cx0, cy0) = (((c[0] - radius) / k).floor().max(0.0) as i64, ((c[1] - radius) / k).floor().max(0.0) as i64);
         let (cx1, cy1) = (((c[0] + radius) / k).ceil().min(p.w as f64 - 1.0) as i64, ((c[1] + radius) / k).ceil().min(p.h as f64 - 1.0) as i64);
-        for y in cy0..=cy1 {
-            for x in cx0..=cx1 {
+        // At most SEARCH_POSITIONS places: a coarser stride over a large area, refined below.
+        let count = ((cx1 - cx0 + 1).max(0) * (cy1 - cy0 + 1).max(0)) as f64;
+        let stride = (count / SEARCH_POSITIONS as f64).sqrt().ceil().max(1.0) as i64;
+        for y in (cy0..=cy1).step_by(stride as usize) {
+            for x in (cx0..=cx1).step_by(stride as usize) {
                 let q = [x as f64 * k, y as f64 * k];
                 let mut best: Option<(f64, f64)> = None;
                 for &s in &REDETECT_SCALES {
@@ -308,8 +315,20 @@ impl Template {
         let mut peaks: Vec<([f64; 2], f64, f64)> = vec![];
         for m in all {
             if peaks.iter().all(|p| (p.0[0] - m.0[0]).hypot(p.0[1] - m.0[1]) > sep) {
-                // Refine at full resolution of this level, a pixel either side.
+                // Refine at every place of this level within the stride, then half a pixel either
+                // side.
                 let mut best = m;
+                for dy in -(stride - 1)..stride {
+                    for dx in -(stride - 1)..stride {
+                        let q = [m.0[0] + dx as f64 * k, m.0[1] + dy as f64 * k];
+                        if let Some(v) = self.at(p, q, m.1, &mut buf) {
+                            if v > best.2 {
+                                best = (q, m.1, v);
+                            }
+                        }
+                    }
+                }
+                let m = best;
                 for dy in [-0.5, 0.0, 0.5] {
                     for dx in [-0.5, 0.0, 0.5] {
                         let q = [m.0[0] + dx * k, m.0[1] + dy * k];
@@ -2455,7 +2474,7 @@ fn conventions() -> Value {
 }
 
 fn thresholds() -> Value {
-    json!({
+    let mut t = json!({
         "cut_thumbnail_correlation": CUT_NCC, "blend_rms_luma": BLEND_RMS, "blend_cosine": BLEND_COS, "blend_residual": BLEND_RESIDUAL,
         "blend_spread": BLEND_SPREAD, "fade_endpoint_correlation": FADE_NCC, "dissolve_share": DISSOLVE_SHARE, "flash_global_luma": FLASH_GLOBAL_LUMA,
         "flash_region_luma": FLASH_REGION_LUMA, "flash_return_share": FLASH_RETURN, "flash_spread": FLASH_SPREAD, "flash_max_frames": FLASH_MAX_FRAMES,
@@ -2466,7 +2485,10 @@ fn thresholds() -> Value {
         "size_keep": SIZE_KEEP, "search_scale_jump_log": SEARCH_SCALE_JUMP,
         "still_px": STILL_PX, "still_log_scale": STILL_LOG_SCALE, "curve_tolerance": CURVE_TOLERANCE, "settle_min_s": SETTLE_MIN_S, "response_window_s": RESPONSE_WINDOW_S,
         "appearance_visible": estimate::MEASURE_VISIBLE, "appearance_min": estimate::VIS_MIN, "reacquire_appearance": estimate::REACQUIRE,
-    })
+    });
+    t["redetect_template_side"] = json!(TEMPLATE_SIDE);
+    t["redetect_positions"] = json!(SEARCH_POSITIONS);
+    t
 }
 
 /// A short plain-text summary.
