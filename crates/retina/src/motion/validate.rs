@@ -68,6 +68,12 @@ pub fn validate(o: &Opts) -> Result<(Value, bool)> {
 
 /// Reads and validates a session; `keep_telemetry` keeps every telemetry row's value.
 pub fn load(o: &Opts, keep_telemetry: bool) -> Result<Loaded> {
+    load_full(o, keep_telemetry, false)
+}
+
+/// [`load`], also keeping the trace's object samples' declared boxes when `keep_boxes` is set
+/// (`motion track`); every check, issue and report field is the same.
+pub fn load_full(o: &Opts, keep_telemetry: bool, keep_boxes: bool) -> Result<Loaded> {
     let meta = std::fs::metadata(&o.input).with_context(|| format!("cannot read {}", o.input.display()))?;
     let (session_path, bare) = if meta.is_dir() {
         let p = o.input.join(MANIFEST);
@@ -230,7 +236,7 @@ pub fn load(o: &Opts, keep_telemetry: bool) -> Result<Loaded> {
             Err(e) => issues.error(e.code, e.message, &at),
             Ok(p) => match noted(&mut trace_path, p.clone(), std::fs::File::open(&p)) {
                 Err(e) => issues.error("path_unreadable", format!("`{raw}` cannot be opened: {e}"), &at),
-                Ok(f) => tr = Some(trace::read_with(std::io::BufReader::new(f), &m, raw, &mut issues, keep_telemetry)),
+                Ok(f) => tr = Some(trace::read_full(std::io::BufReader::new(f), &m, raw, &mut issues, keep_telemetry, keep_boxes)),
             },
         }
     }
