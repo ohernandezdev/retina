@@ -432,7 +432,7 @@ fn pairs() -> Vec<Value> {
                 u("run", "card.slide", 2, "fixed"),
                 u("run", "card.slide", 3, "unchanged"),
             ],
-            vec![jump("run:card.slide#2", "fixed")],
+            vec![jump("marker:tap#2", "fixed"), jump("run:card.slide#2", "fixed")],
             none.clone(),
         ),
         p(
@@ -513,7 +513,12 @@ fn pairs() -> Vec<Value> {
                 u("run", "card.slide", 2, "fixed"),
                 u("run", "card.slide", 3, "new_regression"),
             ],
-            vec![jump("run:card.slide#2", "fixed"), jump("run:card.slide#3", "new_regression")],
+            vec![
+                jump("marker:tap#2", "fixed"),
+                jump("marker:tap#3", "new_regression"),
+                jump("run:card.slide#2", "fixed"),
+                jump("run:card.slide#3", "new_regression"),
+            ],
             none,
         ),
     ]
@@ -560,6 +565,11 @@ pub fn generate(out: &Path, seed: u64) -> Result<Value> {
 /// The recordings' names and their descriptions, for tests and documents.
 pub fn recordings() -> Vec<(&'static str, &'static str)> {
     specs().iter().map(|s| (s.name, s.what)).collect()
+}
+
+/// The scene of a recording as the renderer draws it, for pixel comparisons in tests.
+pub fn case(name: &str) -> Option<Case> {
+    specs().iter().find(|s| s.name == name).map(|s| s.case())
 }
 
 /// The expected result of each pair (the truth): read by tests only.

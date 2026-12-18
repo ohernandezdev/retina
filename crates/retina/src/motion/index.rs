@@ -584,6 +584,9 @@ pub fn lock_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Part of the error a held lock gives (`motion review` and `motion compare` wait for it).
+pub const LOCK_HELD: &str = "its lock is held";
+
 /// Takes the index's exclusive lock (released when the file is dropped, also when the process
 /// dies). Another writer holding it is an error: two writers never interleave.
 fn lock(p: &Path) -> Result<std::fs::File> {
@@ -603,7 +606,7 @@ fn lock(p: &Path) -> Result<std::fs::File> {
     match f.try_lock() {
         Ok(()) => Ok(f),
         Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("another `motion index` is writing {} (its lock is held): try again when it has finished", file_label(p))
+            bail!("another `motion index` is writing {} ({LOCK_HELD}): try again when it has finished", file_label(p))
         }
         Err(std::fs::TryLockError::Error(e)) => Err(anyhow!("cannot lock {}: {e}", file_label(&lp))),
     }

@@ -13,6 +13,7 @@
 
 pub mod align;
 pub mod cadence;
+pub mod compare;
 pub mod estimate;
 pub mod fixtures;
 pub mod index;

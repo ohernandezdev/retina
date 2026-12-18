@@ -52,14 +52,14 @@ Every recording is 90 frames at 30 fps of a 320x180 picture (a textured backgrou
 | `p06` | `r03` | `r06` | negative control: the defect's frames fall in a capture gap | `insufficient_evidence` | tap unchanged; run insufficient | `position_jump`, insufficient |
 | `p07` | `r03` | `r07` | negative control: the marker and the run are missing from the after trace | `insufficient_evidence` | both insufficient (unit missing in after) | none |
 | `p08` | `r03` | `r08` | negative control: the after recording ends before the window | `insufficient_evidence` | both insufficient | none |
-| `p09` | `r10` | `r09` | repeated actions, one fixed | `fixed` | taps 1 and 3, runs 1 and 3 unchanged; tap 2, run 2 fixed | `position_jump` in run 2, fixed |
+| `p09` | `r10` | `r09` | repeated actions, one fixed | `fixed` | taps 1 and 3, runs 1 and 3 unchanged; tap 2, run 2 fixed | `position_jump` in tap 2 and run 2, fixed |
 | `p10` | `r09` | `r12` | three instances against two: not matched by guessing | `incomparable` | all six incomparable | none |
 | `p11` | `r03` | `r13` | typed run ids `1` and `"1"` are different runs | `insufficient_evidence` | tap unchanged; run incomparable | none |
 | `p12` | `r16` | `r17` | a different clock offset and variable spacing, the same real motion | `unchanged` | both unchanged | none |
 | `p13` | `r01` | `r14` | the same motion, slower | `unchanged` | both unchanged | none |
 | `p14` | `r01` | `r15` | other geometry, still continuous | `unchanged` | both unchanged | none |
 | `p15` | `r01` | `r16` | a different capture mode | `incomparable` | both incomparable | none |
-| `p16` | `r10` | `r11` | mixed outcomes | `regression` | taps and runs 1 unchanged; 2 fixed; 3 new regression | `position_jump` in run 2 fixed; in run 3 new regression |
+| `p16` | `r10` | `r11` | mixed outcomes | `regression` | taps and runs 1 unchanged; 2 fixed; 3 new regression | `position_jump` fixed in tap 2 and run 2; new regression in tap 3 and run 3 |
 
 Expected measurements: `p12` run elapsed time differs by at most 0.05 s and is `within_uncertainty`, although the engine clocks are 1.7 s apart and the frame counts differ in each window; the card's path against time since the action is `same`. `p13` run elapsed time is `slower` by 0.5 s (tolerance 0.05 s) and the path `differs`. `p14` elapsed time is `within_uncertainty`, the path `differs`, and the continuity of both recordings is `continuous`.
 
@@ -89,6 +89,46 @@ Expected measurements: `p12` run elapsed time differs by at most 0.05 s and is `
 
 The development set is seed 1; there is no held-out seed. RM-12 owns the blind comparison.
 
+## Amendments
+
+- The item lists of `p09` and `p16` named only the run units. Each defect also lies inside the window of the tap unit before it (tap 2 at frame 38 reaches frame 53, tap 3 at frame 68 reaches frame 83), and the unit outcomes of the table already said so (tap 2 fixed). The item lists now name the tap units too. Found while writing the first contract test, before any result was read against the criteria; no criterion was relaxed.
+- The sentence on `overall` named a precedence only; the exact rule (in `docs/motion-contract.md`) is: regression if any pair is a new regression; else insufficient evidence if any pair is insufficient, or some pairs are incomparable while others were compared; else incomparable if none could be compared; else fixed if any pair is fixed; else unchanged. The tables above agree with it.
+
 ## Evaluation
 
-Recorded when the commands exist (see the commit history).
+Reproduce, under a memory cap (the tools allocate little, but the rule is the same for every run):
+
+```sh
+retina gen --scenario motion-rm06 --seed 1 --out DIR/set                       # 17 recordings, 16 pairs, labels apart
+python3 scripts/motion_rm06_eval.py --retina retina --work DIR/eval              # scores every pair against the labels
+python3 scripts/motion_consumer.py --retina retina demo --work DIR/demo          # the standalone consumer, end to end
+cargo test --release -p retina --test motion_compare                             # 16 contract and control tests
+```
+
+Measured on the development set (seed 1), release build, one run on a shared host, 320x180 recordings of 90-150 frames:
+
+| Criterion | Result |
+| --- | --- |
+| 1 Outcomes | 16 of 16 pairs give the expected overall outcome and exit status |
+| 2 Units and items | every expected unit and item matched; false fixes 0, false regressions 0 |
+| 3 Negative controls | `p06`, `p07`, `p08`, `p11` are `insufficient_evidence` (11); none is fixed or a regression |
+| 4-7 | covered by `every_pair_matches_the_frozen_truth`, `elapsed_time_...`, `geometry_and_continuity_...`, `repeats_and_typed_ids_...` and `incomparable_...` in `crates/retina/tests/motion_compare.rs` |
+| 8 Review | `r03` gives `F1` `position_jump` of `card`, frames [35, 36), severity high, 6 pixel-matched images inside the limits |
+| 9 Coverage | `card.slide` seen, `card.fade` never triggered; unknown without a catalog |
+| 10 Determinism | identical JSON apart from `cost` |
+| 11 Safety | existing `--out` refused (2) and untouched; inputs byte-identical; index path equal to an input refused |
+| 12 Consumer | `p01` verified (exit 0), `p02` regression (20), `p06` withheld (21) |
+
+Cost: the first run of a pair builds both indexes, 0.3-1.7 s wall for the two; a pair with fresh indexes takes a few milliseconds and about 13 MiB of resident memory. Index size is the RM-05 one. These are timings of a small synthetic set on a loaded machine, not a performance claim.
+
+Mutation checks (a deliberate break of the production code, reverted after): ignoring capture gaps, ignoring typed run ids and ignoring window coverage each make `every_pair_matches_the_frozen_truth` and `negative_controls_withhold_certainty` fail.
+
+## Open limitations
+
+- Synthetic inputs only, seed 1, no held-out seed; RM-12 owns the blind comparison.
+- Only a region's centre is compared; a change of size or shape is not seen unless the detector reports it.
+- `fixed` and `new_regression` need an independent path check, which exists for `position_jump`, `disappearance`, `transient_gap`, `content_change` and `reappearance`; other classes stay `insufficient_evidence`.
+- At most 500 units per recording, 64 items per pair, 256 anomalies per window.
+- Timing-gap alerts on variable-rate recordings are information, not a verdict.
+- The index lock wait (120 s) and the lock itself were tested on Linux only.
+- Source only: no release, no skill, no capture tool in this milestone.
