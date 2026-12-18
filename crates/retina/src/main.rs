@@ -492,7 +492,7 @@ const MOTION_QUERY_HELP: &str = "Evidence for chosen moments of an indexed recor
 Reads the index, decodes on the CPU only the frames it shows (each from the key picture
 before it), runs no detector, and writes a new directory:
   OUT/images/*.png   original-resolution crops (the overview: the whole picture scaled to
-                     320 px), named by rank, display position and kind
+                     320 px), named eNN_fPOS_KIND.png in display order
   OUT/evidence.json  the report: each image's frame, timestamp, crop, and why it was chosen
 
 Moments (one kind per query; each keeps its own key, so repeated or overlapping runs and actions
@@ -512,7 +512,8 @@ are never merged):
 
 Order of choice (deterministic): critical windows, the overview, images reserved for transitions
 that raised no alert (a third of what is left, at least one, when two or more images are left),
-alerts (critical transitions, then timing gaps: their first frame, the frame before, the frame
+alerts (candidate region events, candidate global events, gaps and holds of motion cadence,
+undetermined entries, possible timing gaps; each: its first frame, the frame before, the frame
 after), ordered consecutive crops around each moment's anchor (0, +1, -1, +2, ...), the rest of
 the reserve. --include limits it (default: all): scene_overview (the overview),
 critical_transitions and ordered_crops (alerts and the reserve; ordered_crops also the crops
