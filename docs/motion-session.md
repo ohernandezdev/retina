@@ -423,9 +423,9 @@ retina motion track rm04/pos-jump/clip.webm --target card=50,70,40,40 --frames 0
 
 | Key | What it holds |
 | --- | --- |
-| `tracks.<id>.observations` | One per frame: `pos`, `pts_s`, `state`, the `box` and where it came from (`box_source`), the centre (only when `visible`), `appearance_match`, `in_frame_fraction`, `velocity_px_s` and `acceleration_px_s2` inside a piece (with `velocity_se_px_s`), `scale_in_piece`, and the pair's status, reasons and confidence. |
+| `tracks.<id>.observations` | One per frame: `pos`, `pts` (stored ticks in the media's `time_base`) and `pts_s`, `state`, the `box` and where it came from (`box_source`), the centre (only when `visible`), `appearance_match`, `in_frame_fraction`, `velocity_px_s` and `acceleration_px_s2` inside a piece (with `velocity_se_px_s`), `scale_in_piece`, and the pair's status, reasons and confidence. |
 | `tracks.<id>.pieces` | Runs of frames where the region is observed without a break: `from`, `to`, why each starts (`given`, `reacquired` with the evidence of its identity) and ends (`lost`, `cut`, `left_the_picture`, `identity_ambiguous`, `timing_gap_or_unmeasured_pair`, `relocated`, `end_of_analysis`). |
-| `events` | Candidates, informational entries and undetermined entries, each with `class`, `status`, `scope` (`global` or `region`), `region`, `frames` (`[first, end)`), `pts_s`, `box`, `evidence`, `reasons` and `interpretations`. |
+| `events` | Candidates, informational entries and undetermined entries, each with `class`, `status`, `scope` (`global` or `region`), `region`, `frames` (`[first, end)`: absolute presentation positions), `pts` and `pts_s` (of the first and last frames), `box` (media pixels), `evidence`, `reasons` and `interpretations`. |
 | `layer_timing` | Per pair of regions: the lag that best aligns their velocities (`lag_frames`, `lag_s`), its correlation and mismatch, and `lag`, `in_step`, `no_clear_lag`, `unobservable` or `unknown`. |
 | `alignment` | Engine time on the media timeline from the manifest's anchors: `aligned`, `offset_only`, `unknown` or `contradictory`. |
 | `claims` | Each animation run of a declared object checked against the pixels. |

@@ -915,7 +915,8 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     // ---- post-pass ----
     let n = end - first;
     let pts_s = |k: usize| r6(pts[k] as f64 * tick);
-    let mut ctx = Ctx { first, n, pts_s: (first..end).map(&pts_s).collect(), events: vec![], undetermined: vec![], next_id: 1 };
+    let mut ctx =
+        Ctx { first, n, pts_s: (first..end).map(&pts_s).collect(), ticks: pts[first..end].to_vec(), events: vec![], undetermined: vec![], next_id: 1 };
     let alignment = Aligned::new(&m, tr.as_ref(), valid && !bare, tick, &ctx.pts_s, first);
 
     // Timing gaps, cuts, blends, global flashes and jumps.
@@ -1105,6 +1106,8 @@ struct Ctx {
     first: usize,
     n: usize,
     pts_s: Vec<f64>,
+    /// Stored timestamps of the analysed frames, in the media's time base.
+    ticks: Vec<i64>,
     events: Vec<Value>,
     undetermined: Vec<Value>,
     next_id: usize,
@@ -1120,7 +1123,15 @@ impl Ctx {
         let last = (b.min(self.n).max(a + 1) - 1).min(self.n - 1);
         json!([self.pts_s[a], self.pts_s[last]])
     }
+    /// The stored timestamps (ticks) of an event's first and last frames.
+    fn stamp(&self, e: &mut Value) {
+        let (Some(a), Some(b)) = (e["frames"][0].as_u64(), e["frames"][1].as_u64()) else { return };
+        let a = (a as usize - self.first).min(self.n - 1);
+        let last = (b as usize - self.first).max(a + 1) - 1;
+        e["pts"] = json!([self.ticks[a], self.ticks[last.min(self.n - 1)]]);
+    }
     fn push(&mut self, mut e: Value) {
+        self.stamp(&mut e);
         e["seq"] = json!(self.next_id);
         self.next_id += 1;
         self.events.push(e);
@@ -1152,6 +1163,8 @@ impl Ctx {
     fn undetermined(&mut self, class: Option<&str>, rid: Option<&str>, a: usize, b: usize, why: &str, evidence: Value) {
         let e = json!({"class": class, "status": "undetermined", "scope": if rid.is_some() { "region" } else { "global" }, "region": rid,
                        "frames": self.span(a, b), "pts_s": self.times(a, b), "why": why, "evidence": evidence});
+        let mut e = e;
+        self.stamp(&mut e);
         self.events.push(e.clone());
         self.undetermined.push(e);
     }
@@ -1946,7 +1959,7 @@ fn track_json(r: &RegionState, ctx: &Ctx, iv: &[f64], g: &[GlobalPair]) -> Value
         let se = pr.filter(|_| same).and_then(|p| p.t_se);
         let pos_known = f.st == St::Visible;
         obs.push(json!({
-            "pos": ctx.first + k, "pts_s": ctx.pts_s[k], "state": f.st.name(), "piece": piece_of[k],
+            "pos": ctx.first + k, "pts": ctx.ticks[k], "pts_s": ctx.pts_s[k], "state": f.st.name(), "piece": piece_of[k],
             "box": rbox(f.bx), "box_source": f.how,
             "centre_px": if pos_known { json!([r3(f.bx[0] + f.bx[2] / 2.0), r3(f.bx[1] + f.bx[3] / 2.0)]) } else { Value::Null },
             "scale_in_piece": if pos_known { cum_scale.map(r6) } else { None },
@@ -2465,7 +2478,7 @@ fn moving(p: &PairRec) -> Option<bool> {
 fn conventions() -> Value {
     json!({
         "space": "media pixels: the decoded picture as displayed, as `retina inspect --crop` counts them; origin at the top-left corner, x right, y down; never engine or manifest coordinates",
-        "positions": "pos is the absolute presentation index (`retina inspect --frame`), pts_s its stored timestamp in seconds; an event's frames are [first, end): first is the first frame that shows it",
+        "positions": "pos is the absolute presentation index (`retina inspect --frame`), pts its stored timestamp in the media's time base and pts_s in seconds; an event's frames are [first, end): first is the first frame that shows it, and its pts and pts_s are those of its first and last frames",
         "velocity": "displacement of the box centre over the pair's own interval between stored timestamps, media pixels per second; acceleration is the change of velocity over the mean of the two intervals; both only inside one track piece",
         "observations": "visible: the region's appearance is found in its box (appearance_match at least 0.75): its centre and box are a pixel observation; partly_visible: 0.25 to 0.75, the box is an estimate; hidden, outside, ambiguous_identity, unknown, ended: no observation, the box is where it was held",
         "scale_in_piece": "the product of the measured scales since the piece started, only while every pair has one; null otherwise (a missing scale is never 1)",
