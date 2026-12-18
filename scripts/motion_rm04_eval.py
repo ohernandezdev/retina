@@ -4,11 +4,12 @@
 Generates the set with the build under test (unless --set names one), runs `motion track` on
 every scene twice in serial order and checks that both reports are identical apart from their
 timing field, scores every report with scripts/rm04_score.py (the rules of
-bench/motion/rm04/README.md), and prints raw counts per class, false positives per category,
+bench/motion/rm04/README.md), and prints raw counts per class, false positives and undetermined
+entries per category (the latter not scored),
 localization errors, failures, release and claim checks, CPU time and peak RSS, then the
 acceptance criteria.
 
-    python3 scripts/motion_rm04_eval.py --retina BUILD --work DIR [--set DIR] [--seed 1|2] \
+    python3 scripts/motion_rm04_eval.py --retina BUILD --work DIR [--set DIR] [--seed 1|2|3] \
         [--cases a,b] [--strict]
 
 Everything is written under DIR, which must not exist or be empty: the set, every report and
@@ -93,7 +94,7 @@ def main():
     ap.add_argument("--retina", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--set", help="an existing motion-rm04 set (default: generate one in WORK)")
-    ap.add_argument("--seed", type=int, default=1, help="1: development; 2: held-out variant")
+    ap.add_argument("--seed", type=int, default=1, help="1: development; 2: held-out variant; 3: review regression controls (development, not an acceptance set)")
     ap.add_argument("--cases", help="comma-separated case names (default: all)")
     ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument("--strict", action="store_true", help="exit 3 when a criterion is not met")
@@ -127,6 +128,7 @@ def main():
     tot = {
         "classes": {c: {"truth": 0, "detected": 0, "missed": 0, "abstained": 0, "false_positive": 0, "duplicate": 0} for c in rm04_score.CLASSES},
         "false_positives_by_category": {},
+        "undetermined_by_category": {},
         "localization": [],
         "failures": {k: 0 for k in FAILURE_KINDS},
         "associations": {"correct": 0, "ambiguous_ok": 0, "missed": 0, "unearned": 0},
@@ -167,6 +169,10 @@ def main():
         nfp = len(s["false_positives"])
         cat = c["category"]
         tot["false_positives_by_category"][cat] = tot["false_positives_by_category"].get(cat, 0) + nfp
+        # Undetermined entries (the pixels cannot decide): counted per category, apart from the
+        # scoring and the criteria, so that a flood of them on clean scenes is seen.
+        und = reports[0].get("undetermined_total", len(reports[0].get("undetermined", [])))
+        tot["undetermined_by_category"][cat] = tot["undetermined_by_category"].get(cat, 0) + und
         tot["localization"].extend({**x, "case": name} for x in s["localization"])
         for f in s["failures"]:
             tot["failures"][f["kind"]] = tot["failures"].get(f["kind"], 0) + 1
@@ -187,6 +193,7 @@ def main():
             "claims_wrong": s["claims"]["wrong"],
             "missed": {k: v["missed"] for k, v in s["classes"].items() if v["missed"]},
             "abstained": {k: v["abstained"] for k, v in s["classes"].items() if v["abstained"]},
+            "undetermined": und,
             "cpu_s": round(statistics.median(x[1] for x in timing), 3),
             "wall_s": round(statistics.median(x[0] for x in timing), 3),
             "max_rss_mib": round(max(x[2] for x in timing), 1),
@@ -204,6 +211,9 @@ def main():
         cats.setdefault(e["category"], []).append(name)
     for cat in sorted(cats):
         print(f"  {cat:<14} {tot['false_positives_by_category'].get(cat, 0):>3} over {len(cats[cat])} scenes")
+    print("\nUNDETERMINED BY CATEGORY (entries where the pixels cannot decide; not scored, not a criterion)")
+    for cat in sorted(cats):
+        print(f"  {cat:<14} {tot['undetermined_by_category'].get(cat, 0):>3} over {len(cats[cat])} scenes")
     loc = tot["localization"]
     print("\nLOCALIZATION (detected events)")
     print("  frame error", dist([abs(x["frame_error"]) for x in loc if x["class"] != "layer_lag"]))
