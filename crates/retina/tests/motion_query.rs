@@ -147,6 +147,13 @@ fn check(c: &Case, out: &Path, r: &Value) {
     }
     let omitted = r["omitted_total"].as_u64().unwrap();
     assert_eq!(omitted + ev.len() as u64, r["candidates_total"].as_u64().unwrap());
+    // The counted total equals the ranked list whenever the list was not cut (it holds 280).
+    let listed = r["candidates_listed"].as_u64().unwrap();
+    if listed < 280 {
+        assert_eq!(listed, r["candidates_total"].as_u64().unwrap(), "{}", r["candidates_note"]);
+    }
+    let by: u64 = r["omitted_by_reason"].as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum();
+    assert_eq!(by, omitted);
     if omitted > 0 {
         assert!(r["next_window"]["frames"].is_array(), "{}", r["next_window"]);
     }
