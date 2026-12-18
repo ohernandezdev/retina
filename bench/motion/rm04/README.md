@@ -148,4 +148,64 @@ Determinism (two runs identical) and label independence (labels changed or remov
 
 ## Results
 
-Not evaluated yet.
+`scripts/motion_rm04_eval.py` with the default tracker (`flow`), each scene run twice: every pair of runs gave the same report apart from its timing field. Local runs on a shared development host under a CPU and memory cap (10 threads); the times are not publishable.
+
+- **Seed 1** (development), code at `605187b`. The detector was written and its rules were adjusted on this set (see "Development" below). `1e57697`, which only adds stored timestamps to the report, meets every criterion too (`cargo test -p retina --test motion_track -- --ignored rm04_acceptance`).
+- **Seed 2** (held out), code at `c2b30c5`, run once after the code was committed; nothing was changed for it. The later commit `605187b` only bounds the cost of a re-detection search; it left every seed-1 report identical apart from its timing and the thresholds it lists, and seed 2 was not run again.
+
+| Class | Truth events | Seed 1 detected / missed / abstained | Seed 2 detected / missed / abstained | False positives (both seeds) |
+| --- | --- | --- | --- | --- |
+| `cut` | 2 | 2 / 0 / 0 | 2 / 0 / 0 | 0 |
+| `dissolve` | 2 | 2 / 0 / 0 | 2 / 0 / 0 | 0 |
+| `flash` (2 global, 2 region) | 4 | 4 / 0 / 0 | 4 / 0 / 0 | 0 |
+| `position_jump` (1 global, 9 region) | 10 | 10 / 0 / 0 | 10 / 0 / 0 | 0 |
+| `scale_jump` | 3 | 3 / 0 / 0 | 3 / 0 / 0 | 0 |
+| `transient_gap` | 3 | 3 / 0 / 0 | 3 / 0 / 0 | 0 |
+| `disappearance` | 6 | 6 / 0 / 0 | 6 / 0 / 0 | 0 |
+| `reappearance` | 2 | 2 / 0 / 0 | 2 / 0 / 0 | 0 |
+| `content_change` | 1 | 1 / 0 / 0 | 1 / 0 / 0 | 0 |
+| `timing_gap` | 1 | 1 / 0 / 0 | 1 / 0 / 0 | 0 |
+| `occlusion` | 3 | 3 / 0 / 0 | 3 / 0 / 0 | 0 |
+| `layer_lag` | 2 | 2 / 0 / 0 | 2 / 0 / 0 | 0 |
+
+Both seeds: 39 scored truth events and 39 candidates, all matched, no duplicate; the one truth event marked `abstain` (`competing-twin`'s return) was left undetermined, as required. Three undetermined entries in all (that return, and two regions changing inside a dissolve), and four informational fades.
+
+False positives by category, over the scenes of each (both seeds): `clean` 0 of 3 scenes, `camera` 0 of 1, `still_title` 0 of 1, `fade` 0 of 2, `hold` 0 of 1, `overshoot` 0 of 1, `reversal` 0 of 3, `occlusion` 0 of 3, `smooth_scale` 0 of 1, `layer_sync` 0 of 1, `composition` 0 of 1, `identity` 0 of 1, `timing` 0 of 2, `hard_cut` 0 of 2, `dissolve` 0 of 2, `trace` 0 of 2, `release` 0 of 10, `positive` 0 of 27.
+
+| Measure | Seed 1 | Seed 2 |
+| --- | --- | --- |
+| Detections at the exact frame (not `layer_lag`) | 36 of 37 (one occlusion a frame early, within its tolerance of 3) | 36 of 37 (the same, on another occlusion scene) |
+| Largest time error | 0.034 s (that occlusion) | 0.034 s |
+| IoU of region detections, median and smallest | 0.9995, 0.818 | 0.975, 0.822 |
+| Layer lag error (frames) | -0.019, +0.056 | -0.005, +0.054 |
+| Failures (fabricated observations, continuity across a blind interval or a cut, unearned identity or attribution) | 0 | 0 |
+| Associations (correct, acceptable ambiguity, missed, unearned) | 4, 0, 0, 0 | 4, 0, 0, 0 |
+| Release responses, trace claims | 11 of 11, 3 of 3 | 11 of 11, 3 of 3 |
+| CPU time, all scenes (3,216 frames) | 147 s (median 2.1 s per scene) | 160 s (median 2.2 s) |
+| Peak RSS of a run | 91 MiB | 95 MiB |
+
+Every acceptance criterion is met on both seeds. This says little beyond these controls: the scenes are synthetic, small (320x180, 48 or 96 frames), lossless and noise-free; seed 2 keeps the layouts and event frames of seed 1; and the rules were adjusted on seed 1.
+
+### Time and memory
+
+Measured locally with `/usr/bin/time` on `testsrc2` clips (H.264), not a benchmark:
+
+| Clip | Regions | Frames | Wall | CPU | Peak RSS |
+| --- | --- | --- | --- | --- | --- |
+| 1920x1080, 30 fps | a 600x150 box that is lost for most of the clip, a flat 64x64 box | 600 | 6.7 s | 26.5 s | 855 MiB (`motion regions` on the same: 773 MiB) |
+| 1280x720, 30 fps | three boxes | 300 | 6.8 s | 14.3 s | 361 MiB |
+| 1280x720, 30 fps | the same | 3,000 | 35.5 s | 104 s | 443 MiB |
+
+Memory is mostly the decoding and the picture pyramids that `motion regions` also holds; a run's own records grow by a few numbers per region and frame, and the listed report stops at 2,000 observations per region.
+
+### Development
+
+A first run on eight scenes read a one-frame gap and a scale step as content changes (the edge measure was noisy, and the region was not searched for on the frame it was lost) and ran a track through a dissolve. The first full run on seed 1 then missed one dissolve (an object moving during the blend kept consecutive changes from looking parallel) and the lag at 60 fps (its rule asked for a gain in correlation that a small lag at a high rate cannot give). It made six false positives: occlusions of a card leaving the picture under a pan (two scenes), an occlusion and a scale jump on the bouncing ball (a second, weaker match counted as a rival, and a size picked from the search's coarse scales), and an occlusion and a misplaced dissolve in the moving dissolve, where one piece also ran through the blend. (Its release rows were scored against a set generated before `8c07f8b` and are not counted.) The fixes, all rules of general reach:
+
+- a lost region is searched for on the frame it is lost (so a step the tracker cannot follow is found at once), and a rival match must be strong in itself; the size found by search is kept only when it matches the region's appearance better than its former size;
+- a missing appearance that returns within 3 frames is a transient gap whatever its edges, and edges are measured as a step across the box's outline;
+- a transition needs most of the picture to change in each pair; parallelism and the blend's residual leave out the 10 % of pixels that change most; a fade is a brightness change fitted over the 90 % of pixels that fit best, and does not explain a region's change;
+- a region whose missing part lies outside the picture is leaving it, not occluded;
+- a lag is claimed when the shift removes at least half of the motions' mismatch;
+- a global flash needs half of the picture to change in its direction;
+- a blend over less than 75 % of the picture is an informational partial blend (an overlay fading in or out), and only regions it covers are inside it. This came from a local sanity check on a private recording, which is not part of this evaluation.
