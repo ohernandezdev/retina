@@ -1379,6 +1379,17 @@ impl Reference {
         self.windows.len()
     }
 
+    /// The shares of the reference windows inside the picture and of those whose appearance is
+    /// found (correlation at least [`VIS_NCC`]) in box `b` on `f`: `(in_frame, visible)`.
+    pub fn visible_share(&self, f: &Frame, b: &WBox) -> (f64, f64) {
+        let n = self.windows.len();
+        if n == 0 {
+            return (0.0, 0.0);
+        }
+        let loc = self.locate(f, b);
+        (loc.iter().filter(|l| l.1).count() as f64 / n as f64, loc.iter().filter(|l| l.2).count() as f64 / n as f64)
+    }
+
     /// The largest window radius that keeps every reference window inside box `b`: they were
     /// sampled `r + 0.5` px or more from the box's edges, and keep their place relative to it.
     pub fn inside_radius(&self, b: &WBox) -> usize {

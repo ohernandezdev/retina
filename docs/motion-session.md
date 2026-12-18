@@ -406,3 +406,85 @@ Each run allows 8 targets and one reference. Working memory holds two picture py
 `retina gen --scenario motion-rm03 --seed 1|2|3|4 --out DIR` writes the synthetic scenes to `DIR`, which must not exist yet. Anything already there (a directory, even an empty one, a file, a symbolic link) is refused with exit status 2 and left exactly as it was, including its mode, owner and inode. The set is built in a hidden directory beside `DIR` (`.DIR.retina-gen-PID-K`, private to the run: mode 0700 on Linux and macOS) and published only when complete, by one move of the whole directory that fails rather than replace anything: `renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with `RENAME_EXCL` on macOS, `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows. The published `DIR` then gets the permissions of a new directory there. There is no other way of publishing: on another system, or a file system without such a move, the run fails (exit status 1) and publishes nothing. A path that another writer creates during the run makes the run fail (exit status 1) and is kept as it was. A failed run removes only its own hidden directory, never anything at `DIR`, and leaves nothing at `DIR`; a run killed outright (SIGKILL) leaves its hidden directory beside `DIR`, which later runs neither reuse nor remove.
 
 The synthetic scenes, their exported truth, the tolerances and the tracker comparison are in [bench/motion/rm03](../bench/motion/rm03/README.md).
+
+## Region tracks and discontinuities (`motion track`)
+
+**Development preview of [RM-04](retina-motion.md#rm-04--track-regions-and-detect-discontinuities). No release includes it; the report may change.**
+
+```sh
+retina gen --scenario motion-rm04 --seed 1 --out rm04
+retina motion track rm04/gap-1f --target r1 --json
+retina motion track rm04/layer-delay --target r1 --target r2
+retina motion track rm04/release-return --target r1 --json
+retina motion track rm04/pos-jump/clip.webm --target card=50,70,40,40 --frames 0..40
+```
+
+`motion track` reads a session (or a video on its own) the way `motion validate` does, with the same path checks, errors and warnings, and `--media` to pair a video with a manifest that names none. It decodes the video once, on the CPU, follows each region through the presented frames in order with the trackers of `motion regions`, and lists what changed. Regions are given as for `motion regions` (`--target`, at most 8, and one `--reference`); a manifest region's `target` names the trace object it shows. The report is `report_version` 1. It writes no file.
+
+| Key | What it holds |
+| --- | --- |
+| `tracks.<id>.observations` | One per frame: `pos`, `pts_s`, `state`, the `box` and where it came from (`box_source`), the centre (only when `visible`), `appearance_match`, `in_frame_fraction`, `velocity_px_s` and `acceleration_px_s2` inside a piece (with `velocity_se_px_s`), `scale_in_piece`, and the pair's status, reasons and confidence. |
+| `tracks.<id>.pieces` | Runs of frames where the region is observed without a break: `from`, `to`, why each starts (`given`, `reacquired` with the evidence of its identity) and ends (`lost`, `cut`, `left_the_picture`, `identity_ambiguous`, `timing_gap_or_unmeasured_pair`, `relocated`, `end_of_analysis`). |
+| `events` | Candidates, informational entries and undetermined entries, each with `class`, `status`, `scope` (`global` or `region`), `region`, `frames` (`[first, end)`), `pts_s`, `box`, `evidence`, `reasons` and `interpretations`. |
+| `layer_timing` | Per pair of regions: the lag that best aligns their velocities (`lag_frames`, `lag_s`), its correlation and mismatch, and `lag`, `in_step`, `no_clear_lag`, `unobservable` or `unknown`. |
+| `alignment` | Engine time on the media timeline from the manifest's anchors: `aligned`, `offset_only`, `unknown` or `contradictory`. |
+| `claims` | Each animation run of a declared object checked against the pixels. |
+| `releases` | Each release of a declared control: its first return and settling. |
+| `undetermined` | Where the pixels cannot decide (also listed in `events`). |
+
+### States
+
+| `state` | Meaning |
+| --- | --- |
+| `visible` | The region's appearance is found in its box (`appearance_match` at least 0.75). Its centre and box are a pixel observation. |
+| `partly_visible` | 0.25 to 0.75 of its appearance: the box is an estimate, not an observation. |
+| `hidden` | Its appearance is not found at its box, nor once nearby. The box is held where it was; nothing is measured. |
+| `outside` | Its box has left the picture. |
+| `ambiguous_identity` | More than one place nearby matches its appearance, or the only match is an object that was already in view when the region was lost. |
+| `in_transition` | Inside a dissolve (or a partial blend over the region): each picture blends two others. |
+| `unknown` | Too little texture to follow. |
+| `ended` | The track ended at a cut. |
+
+### Identity
+
+A piece starts where the region was given, or where it is taken up again. Two things count as taking it up again: its appearance returns at its last place (60 % of its reference windows), or it is found once, and only once, within four box sides of its last place, at one of six sizes from 0.8 to 1.4. A second strong match makes the identity ambiguous, and so does an object that already matched the region's appearance when it was lost. A track never continues across a cut, and nothing is filled in across a frame where the region is not observed: velocities and accelerations exist only between frames of one piece, and a timing gap breaks the piece too. A missing scale is never taken as 1: `scale_in_piece` is the product of measured scales, and `null` once a pair has none.
+
+### Events
+
+| `class` | What the pixels show |
+| --- | --- |
+| `cut` | Consecutive pictures share no content after the picture's own motion. |
+| `dissolve` | Every picture between two endpoints is a linear blend of them, over at least 75 % of the picture. Both endpoints are inspected: a region present in one only is not reported as disappearing. |
+| `fade`, `partial_blend` | Informational: endpoints that differ by brightness only; a blend over part of the picture (an overlay fading in or out), with its `changed_box`. |
+| `flash` | Brightness leaves and returns within 3 frames, brighter or darker (`direction`). `global`: the picture's mean, with most of the picture changing that way. `region`: the region against its ring of surroundings, while its appearance stays and the ring does not change. A global flash is never blamed on a region. |
+| `position_jump` | A displacement unlike the motion on the pairs before and after: its excess over their average must pass 6 px, 15 % of the region's size and 1.5 times the faster neighbour (twice it with one side). For a region, the displacement is taken after the picture's own motion when that is measured on the three pairs; when it is measured on none, the region's own; otherwise the entry is `undetermined`. `global`: the whole picture jumped (no region is blamed). A one-sample pause, a reversal, a bounce or an overshoot stays below the bound. |
+| `scale_jump` | The same rule on the log of the region's measured scale (0.06 at least), or a size found by search at least 0.15 away. |
+| `transient_gap` | The region's appearance is missing for 1 to 3 frames, its surroundings unchanged, and it returns. |
+| `disappearance`, `reappearance` | Missing longer, with the layer's edges gone; its return, with the evidence of its identity. A return whose identity is not observable is `undetermined`. |
+| `content_change` | The appearance went while the box's edges and surroundings stayed: new content in the same place. |
+| `occlusion` | Something covers the region: partly (`partial`), or fully after a gradual loss or with its surroundings changing at once (`full`). Not an anomaly. A region leaving the picture is not an occlusion. |
+| `layer_lag` | One region repeats another's motion later: the shift (at most 6 frames) correlates at least 0.9 and removes at least half of their mismatch, which is at least 10 % without it. |
+| `timing_gap` | An interval over 1.5 times the median: nothing is carried across it. |
+
+Thresholds are listed in `thresholds`. An event is a measurement, not a verdict: `interpretations` lists hypotheses (an intended snap, a capture fault), and no event says whether something was intended. A region change during a dissolve, a partial blend over it or a global flash is `undetermined` (`explained_by`).
+
+### Trace
+
+Without anchors, or with one, engine time is not placed on the media: nothing is associated, claims are `unknown` and releases `unaligned`. With two consistent anchors (`aligned`), engine times within the anchors' span are mapped with their bounds:
+
+- **Association.** A region event is given the runs of the object its region declares whose certain interval (start's upper bound to end's lower bound) overlaps the change into its first frame: `run` (one), `ambiguous` (several, listed in `candidates`) or `none`; runs that only touch it within the bounds are listed in `boundary`. Global events are not associated.
+- **Claims.** Each run of a declared object: `visible` with the time the region moved (`visible_s`), a `duration_check` against `dur`, and a `curve_check` for a `linear` ease (the share of the path covered against the share of time elapsed, within 0.1); `not_visible` when the region is visible and still throughout; `unknown` when it is not observed during part of the run; `no_region` or `ambiguous_owner` when no region, or several, declare the object. Positions in the trace are not compared: engine coordinates are never mapped to media pixels.
+- **Releases.** Each release (`up`, `tap` or `cancel`, `release_kind`) of a control a single region declares: `first_return`, the first frame after the release whose pair shows the region moving or changing scale, and `settle`, the first frame from which it stays still for at least 0.25 s, each with its time after the release (and after the next consuming update when the trace has one after it). The window ends at the next press on the same object or after 5 s: a touch on another control does not reset it. Other statuses: `no_return` (visible and still), `not_visible`, `not_settled`, `no_region`, `ambiguous_owner`, `unaligned`, `unknown`, and `no_trace` (one row per declared region when the session has no trace).
+
+### What it cannot establish
+
+- Pixels show what changed, not why. A camera move, a scroll and a moving layer give the same pictures; a missing layer, a capture fault and an intended blink give the same frame.
+- A trace is a declaration. It is related to the pixels only through anchors, and checked against them.
+- A fixed-step offscreen capture shows authored motion, not device fluency or capture artefacts.
+- Identity is an appearance match. Two objects that look alike cannot be told apart, and the command says so instead of choosing.
+
+### Limits and exit status
+
+Each run allows 8 targets and one reference, and 18,000 frames (`--frames` chooses a range). It lists 2,000 observations per region and 1,000 events, claims and releases, and counts them all. Working memory holds two picture pyramids, a 64 MiB decoding queue, 64 thumbnails and a few numbers per region and frame. Exit status as `motion regions`: 0 measured, 3 invalid session, 1 unreadable input or an image sequence, 2 bad arguments.
+
+`retina gen --scenario motion-rm04 --seed 1|2 --out DIR` writes the synthetic controls to a new `DIR`, as `motion-rm03` does. The scenes, their separate truth, the matching rules, the acceptance criteria and the evaluation are in [bench/motion/rm04](../bench/motion/rm04/README.md).

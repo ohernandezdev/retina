@@ -45,7 +45,7 @@ pub const LONG_FACTOR: f64 = 1.5;
 pub const DEFAULT_MAX_SIDE: usize = 1920;
 pub const MAX_SIDE_RANGE: (usize, usize) = (64, 4096);
 /// Bytes of decoded frames (pyramids) waiting for the estimator, at most.
-const QUEUE_BYTES: usize = 64 << 20;
+pub(crate) const QUEUE_BYTES: usize = 64 << 20;
 /// A differential displacement needs the zoom to be below this (|s - 1|): under a zoom a
 /// displacement depends on where it is measured.
 const ZOOM_FREE: f64 = 0.002;
@@ -66,12 +66,12 @@ pub struct Opts {
 }
 
 #[derive(Clone, Debug)]
-struct Spec {
-    id: String,
-    role: &'static str,
-    source: &'static str,
+pub(crate) struct Spec {
+    pub(crate) id: String,
+    pub(crate) role: &'static str,
+    pub(crate) source: &'static str,
     /// x, y, w, h in media pixels.
-    bx: [f64; 4],
+    pub(crate) bx: [f64; 4],
 }
 
 fn valid_name(s: &str) -> bool {
@@ -79,7 +79,7 @@ fn valid_name(s: &str) -> bool {
 }
 
 /// Parses `[NAME=]X,Y,W,H` or a manifest region id.
-fn parse_spec(raw: &str, role: &'static str, n: usize, manifest_regions: Option<&Vec<Value>>) -> Result<Spec, UsageError> {
+pub(crate) fn parse_spec(raw: &str, role: &'static str, n: usize, manifest_regions: Option<&Vec<Value>>) -> Result<Spec, UsageError> {
     let bad = |m: String| UsageError(m);
     let (name, rest) = match raw.split_once('=') {
         Some((a, b)) => (Some(a), b),
@@ -130,7 +130,7 @@ fn parse_spec(raw: &str, role: &'static str, n: usize, manifest_regions: Option<
     Ok(Spec { id: raw.to_string(), role, source: "manifest", bx: [b[0], b[1], b[2], b[3]] })
 }
 
-fn parse_frames(s: &str, total: usize) -> Result<(usize, usize), UsageError> {
+pub(crate) fn parse_frames(s: &str, total: usize) -> Result<(usize, usize), UsageError> {
     let err = || UsageError(format!("--frames `{}`: give FIRST..END (display positions, END exclusive, END - FIRST >= 2)", super::quote(s)));
     let (a, b) = s.split_once("..").ok_or_else(err)?;
     let a: usize = a.trim().parse().map_err(|_| err())?;
@@ -156,26 +156,26 @@ fn r6(x: f64) -> f64 {
 
 /// Working-to-media conversion: media = (index + 0.5) * f, per axis.
 #[derive(Clone, Copy)]
-struct Scale {
-    fx: f64,
-    fy: f64,
+pub(crate) struct Scale {
+    pub(crate) fx: f64,
+    pub(crate) fy: f64,
 }
 
 impl Scale {
-    fn to_working(self, b: [f64; 4]) -> WBox {
+    pub(crate) fn to_working(self, b: [f64; 4]) -> WBox {
         WBox { x0: b[0] / self.fx - 0.5, y0: b[1] / self.fy - 0.5, x1: (b[0] + b[2]) / self.fx - 0.5, y1: (b[1] + b[3]) / self.fy - 0.5 }
     }
-    fn to_media(self, b: &WBox) -> [f64; 4] {
+    pub(crate) fn to_media(self, b: &WBox) -> [f64; 4] {
         let (x0, y0) = ((b.x0 + 0.5) * self.fx, (b.y0 + 0.5) * self.fy);
         [x0, y0, (b.x1 + 0.5) * self.fx - x0, (b.y1 + 0.5) * self.fy - y0]
     }
     /// A working-pixel model in media pixels: `Q = s P + T`.
-    fn sim(self, m: &estimate::Sim) -> (f64, [f64; 2]) {
+    pub(crate) fn sim(self, m: &estimate::Sim) -> (f64, [f64; 2]) {
         (m.s, [self.fx * (m.t[0] + 0.5 * (1.0 - m.s)), self.fy * (m.t[1] + 0.5 * (1.0 - m.s))])
     }
 }
 
-fn disp(m: (f64, [f64; 2]), c: [f64; 2]) -> [f64; 2] {
+pub(crate) fn disp(m: (f64, [f64; 2]), c: [f64; 2]) -> [f64; 2] {
     [(m.0 - 1.0) * c[0] + m.1[0], (m.0 - 1.0) * c[1] + m.1[1]]
 }
 
