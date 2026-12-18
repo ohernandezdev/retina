@@ -5,7 +5,8 @@
 //!
 //! 1. **Observations**, one per frame: where the region's appearance is found (box, centre,
 //!    size), how much of it (`appearance_match`, in-picture share), its state (`visible`,
-//!    `partly_visible`, `hidden`, `outside`, `ambiguous_identity`, `in_transition`, `unknown`,
+//!    `partly_visible`, `hidden`, `outside`, `ambiguous_identity`, `identity_unverified`,
+//!    `in_transition`, `unknown`,
 //!    `ended`) and, between
 //!    frames of one track piece, its velocity and acceleration from the stored timestamps.
 //! 2. **Track pieces**: runs of frames where the region is observed without a break. A piece ends
@@ -126,12 +127,19 @@ const REDETECT_EVERY_AFTER: usize = 30;
 const TEMPLATE_SIDE: usize = 16;
 const SEARCH_POSITIONS: usize = 4096;
 /// The rival scan: places of the whole picture at most (at stride 1 of its level), the
-/// correlation a coarse peak needs, the peaks verified at full resolution at most, and the scans
-/// one run may make (later losses and returns are ambiguous: the evidence is not gathered).
+/// correlation a coarse peak needs, and the peaks verified at full resolution at most.
 const SCAN_POSITIONS: usize = 65_536;
 const SCAN_NCC: f64 = 0.6;
 const SCAN_PEAKS: usize = 16;
-const MAX_SCANS: usize = 512;
+/// The work of one scan is counted in template samples correlated (places x 3 sizes x template
+/// samples): at most SCAN_WORK_MAX. Each region has its own allowance of that work: it starts at
+/// SCAN_ALLOWANCE_CAP and earns SCAN_ALLOWANCE_PER_FRAME with every analysed frame, up to the
+/// cap. A scan is made only when the allowance covers its work; a scan at a return must also
+/// leave enough for a scan at the next loss. So the scan work of a run is at most, per region,
+/// the cap plus the per-frame allowance times the frames, and at most two scans per frame.
+const SCAN_WORK_MAX: f64 = (SCAN_POSITIONS * 3 * TEMPLATE_SIDE * TEMPLATE_SIDE) as f64;
+const SCAN_ALLOWANCE_PER_FRAME: f64 = SCAN_WORK_MAX / 8.0;
+const SCAN_ALLOWANCE_CAP: f64 = SCAN_WORK_MAX * 2.0;
 /// A size found by the search replaces the size the region had only when it matches its
 /// appearance better by this much; a size change found by search is a scale jump only past this
 /// (log scale): the search's scales are 10 % apart.
@@ -180,6 +188,47 @@ enum St {
     Ended,
     /// Inside a dissolve: the picture blends two others, so no frame is an observation.
     InTransition,
+    /// The region's appearance is back, but whether it is the region could not be checked: a
+    /// whole-picture scan for look-alikes could not be made (see [`Miss`]). Not an observation.
+    Unverified,
+}
+
+/// A region's scan allowance left (template samples), and the scans made, their work, and the
+/// scans not made by cause.
+#[derive(Default)]
+struct ScanBudget {
+    allow: f64,
+    made: u64,
+    work: f64,
+    missed: [u64; 3],
+}
+
+/// Why a whole-picture scan for look-alikes was not made.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Miss {
+    /// The region's scan allowance did not cover the scan's work (it refills with the frames).
+    Allowance,
+    /// The coarse scan found SCAN_PEAKS peaks or more: it cannot single out the matches.
+    Saturated,
+    /// No pyramid level gives a usable template (too small or too flat a region).
+    NoTemplate,
+}
+
+impl Miss {
+    fn code(self) -> &'static str {
+        match self {
+            Miss::Allowance => "scan_allowance_spent",
+            Miss::Saturated => "scan_saturated",
+            Miss::NoTemplate => "no_scan_template",
+        }
+    }
+    fn why(self) -> &'static str {
+        match self {
+            Miss::Allowance => "the region's allowance for whole-picture scans did not cover a scan (it refills with the frames analysed)",
+            Miss::Saturated => "the whole-picture scan found too many look-alike places to single out the matches",
+            Miss::NoTemplate => "the region is too small or too flat for a whole-picture scan",
+        }
+    }
 }
 
 impl St {
@@ -193,6 +242,7 @@ impl St {
             St::Unknown => "unknown",
             St::Ended => "ended",
             St::InTransition => "in_transition",
+            St::Unverified => "identity_unverified",
         }
     }
     fn observed(self) -> bool {
@@ -370,6 +420,12 @@ impl Template {
         peaks
     }
 
+    /// The work of a scan of `f`: places of its level x 3 sizes x template samples.
+    fn scan_work(&self, f: &Frame) -> f64 {
+        let p = &f.levels[self.level];
+        (p.w * p.h * 3 * self.gw * self.gh) as f64
+    }
+
     /// Matches around `c` within `radius` (working pixels), the best per place over the scales,
     /// strongest first, kept at least 0.6 template sides apart: (centre, scale, correlation).
     fn search(&self, f: &Frame, c: [f64; 2], radius: f64) -> Vec<([f64; 2], f64, f64)> {
@@ -468,10 +524,11 @@ struct RegionState {
     ended: Option<&'static str>,
     /// Places where the region's appearance was also found when it was lost: other objects.
     competitors: Vec<[f64; 2]>,
-    /// The template for scans of the whole picture, and whether the scan at the last loss could
-    /// be made (no level fits, or the run's scan budget was spent).
+    /// The template for scans of the whole picture, and why the scan at the last loss was not
+    /// made (`None`: it was made).
     scan_t: Option<Template>,
-    loss_scanned: bool,
+    loss_miss: Option<Miss>,
+    scan: ScanBudget,
     frames: Vec<FrameRec>,
     pairs: Vec<PairRec>,
     /// Pieces: (first frame index, start reason, identity evidence).
@@ -998,7 +1055,8 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
             ended: None,
             competitors: vec![],
             scan_t: None,
-            loss_scanned: false,
+            loss_miss: None,
+            scan: ScanBudget { allow: SCAN_ALLOWANCE_CAP, made: 0, work: 0.0, missed: [0; 3] },
             frames: vec![],
             pairs: vec![],
             starts: vec![],
@@ -1019,7 +1077,6 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
         transitions: vec![],
     };
     let mut prev: Option<(usize, Frame)> = None;
-    let mut scans = MAX_SCANS;
 
     v.hwaccel = crate::media::hwdec::Request::parse(Some("none"), None).expect("none is a known hwaccel");
     v.mapped_buffer = Some(regions::QUEUE_BYTES);
@@ -1078,7 +1135,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
                 for (ri, r) in regs.iter_mut().enumerate() {
                     pair_region(method, &a, &f, pd, ri, r, gsim.filter(|_| gpairs.last().unwrap().status != "unknown"), gpairs.last().unwrap(), &sc, cut);
                 }
-                frame_features(&mut regs, Some(&a), &f, &sc, gsim.filter(|_| gpairs.last().unwrap().status == "measured"), cut, &mut scans);
+                frame_features(&mut regs, Some(&a), &f, &sc, gsim.filter(|_| gpairs.last().unwrap().status == "measured"), cut);
             } else {
                 for r in regs.iter_mut() {
                     r.reference = Some(Reference::new(&f, &r.bx));
@@ -1086,7 +1143,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
                     r.scan_t = Template::for_scan(&f, &r.bx);
                     r.starts.push((0, "given", json!({"basis": "the box given for the first analysed frame"})));
                 }
-                frame_features(&mut regs, None, &f, &sc, None, false, &mut scans);
+                frame_features(&mut regs, None, &f, &sc, None, false);
             }
             th.ring.push_back((d, t));
             while th.ring.len() > THUMB_RING {
@@ -1290,7 +1347,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
         "an event is a measurement of the pixels: its interpretations are hypotheses, and no event says whether something was intended",
         "pixels give how content changed, not why: a camera move, a scroll and a moving layer give the same pictures",
         "a track is broken wherever the region is not observed, at every cut and at every timing gap; nothing is interpolated across a blind interval",
-        "a region is taken up again only where its appearance returns at its last place, or is found once, and only once, nearby, and a scan of the whole picture (bounded: thresholds.rival_scan) finds no other object that looks like it at the loss or at the return; such an object, or a scan that could not be made, leaves the identity ambiguous. Look-alikes are judged on luma appearance only",
+        "a region is taken up again only where its appearance returns at its last place, or is found once, and only once, nearby, and a scan of the whole picture (bounded: thresholds.rival_scan) finds no other object that looks like it at the loss or at the return; such an object leaves the identity ambiguous (ambiguous_identity), and a scan that could not be made leaves it unchecked (identity_unverified, with the cause). Look-alikes are judged on luma appearance only",
         "a trace is the application's declaration: it is related to pixels only through an alignment from anchors, and is checked against them, never taken as a measurement",
         "a global change (cut, dissolve, fade, flash of the picture, jump of the picture) is never blamed on a region",
         "a fixed-step offscreen capture shows authored motion, not device fluency or capture artefacts",
@@ -1298,9 +1355,11 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     Ok((r, true))
 }
 
-/// Events and undetermined entries, with the frame timeline. At most 2 x MAX_EVENTS of each are
-/// held at a time: [`Ctx::prune`] keeps the first MAX_EVENTS in report order; the counts cover
-/// them all.
+/// Events and undetermined entries, with the frame timeline. [`Ctx::prune`] keeps the first
+/// MAX_EVENTS in report order once a list holds twice as many; it runs after the global events and
+/// after each region's, so while one region's events (or the global ones) are produced a list
+/// can grow past 2 x MAX_EVENTS, by at most that region's events (bounded by the frames
+/// analysed). The counts cover them all.
 struct Ctx {
     first: usize,
     n: usize,
@@ -1546,20 +1605,26 @@ fn pair_region(
 
 /// Verified matches of a region's appearance over the whole picture `f`: the coarse scan's peaks,
 /// each refined by the finer template near it and kept when the region's reference windows are
-/// found there (at least REACQUIRE of them). `None` when the scan cannot be made: no pyramid level
-/// fits SCAN_POSITIONS, the run's MAX_SCANS are spent, or the coarse scan saturates (SCAN_PEAKS
-/// peaks: it cannot single out the matches).
-fn rivals(r: &RegionState, f: &Frame, scans: &mut usize) -> Option<Vec<([f64; 2], f64, f64)>> {
-    let st = r.scan_t.as_ref()?;
-    let rf = r.reference.as_ref()?;
-    if *scans == 0 {
-        return None;
+/// found there (at least REACQUIRE of them). The scan is charged to the region's allowance;
+/// `reserve` asks that a scan of the same work stay covered after it (a return keeps one for the
+/// next loss). `Err` says why no scan was made, or why it proves nothing (saturation).
+fn rivals(r: &RegionState, b: &mut ScanBudget, f: &Frame, reserve: bool) -> Result<Vec<([f64; 2], f64, f64)>, Miss> {
+    let miss = |b: &mut ScanBudget, m: Miss| {
+        b.missed[m as usize] += 1;
+        Err(m)
+    };
+    let (Some(st), Some(rf)) = (r.scan_t.as_ref(), r.reference.as_ref()) else { return miss(b, Miss::NoTemplate) };
+    let work = st.scan_work(f);
+    if b.allow < work * if reserve { 2.0 } else { 1.0 } {
+        return miss(b, Miss::Allowance);
     }
-    *scans -= 1;
+    b.allow -= work;
+    b.made += 1;
+    b.work += work;
     let s0 = r.bx.w() / st.size[0];
     let peaks = st.scan(f, s0);
     if peaks.len() >= SCAN_PEAKS {
-        return None;
+        return miss(b, Miss::Saturated);
     }
     let k = (1 << st.level) as f64;
     let mut out = vec![];
@@ -1577,7 +1642,7 @@ fn rivals(r: &RegionState, f: &Frame, scans: &mut usize) -> Option<Vec<([f64; 2]
             out.push((c2, s2, share));
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// A box resized about its centre to the size, within 12 % either way in 4 % steps, at which the
@@ -1599,8 +1664,12 @@ fn refine_size(rf: &Reference, f: &Frame, b: WBox) -> WBox {
 
 /// What each region shows on frame `d` (at the box the pair left it), its state, and, when it
 /// is lost, whether its appearance returns at its place or is found once nearby.
-fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, sc: &Scale, g: Option<estimate::Sim>, cut: bool, scans: &mut usize) {
+fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, sc: &Scale, g: Option<estimate::Sim>, cut: bool) {
     for r in regs.iter_mut() {
+        // Each region earns its own scan allowance with every analysed frame.
+        if a.is_some() {
+            r.scan.allow = (r.scan.allow + SCAN_ALLOWANCE_PER_FRAME).min(SCAN_ALLOWANCE_CAP);
+        }
         if r.ended.is_some() {
             r.frames.push(FrameRec {
                 st: St::Ended,
@@ -1649,14 +1718,20 @@ fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, sc: &S
             r.lost_since = r.frames.len();
             // What else looks like the region on the last frame it was seen, anywhere in the
             // picture: other objects. Without that evidence, no later return is attributed.
-            r.loss_scanned = false;
+            r.loss_miss = Some(Miss::NoTemplate);
             r.competitors.clear();
             if let Some(a) = a {
                 let own = r.bx.centre();
                 let sep = 0.5 * r.bx.w().min(r.bx.h());
-                if let Some(v) = rivals(r, a, scans) {
-                    r.competitors = v.into_iter().map(|m| m.0).filter(|c| (c[0] - own[0]).hypot(c[1] - own[1]) > sep).collect();
-                    r.loss_scanned = true;
+                let mut bud = std::mem::take(&mut r.scan);
+                let found = rivals(r, &mut bud, a, false);
+                r.scan = bud;
+                match found {
+                    Ok(v) => {
+                        r.competitors = v.into_iter().map(|m| m.0).filter(|c| (c[0] - own[0]).hypot(c[1] - own[1]) > sep).collect();
+                        r.loss_miss = None;
+                    }
+                    Err(m) => r.loss_miss = Some(m),
                 }
             }
         }
@@ -1727,25 +1802,64 @@ fn frame_features(regs: &mut [RegionState], a: Option<&Frame>, f: &Frame, sc: &S
                     // Rivals now, anywhere in the picture, other than the candidate itself.
                     let c = nb.centre();
                     let sep = 0.5 * nb.w().min(nb.h());
-                    // (Not scanned again when rivals at the loss already decide it.)
-                    let decided = r.loss_scanned && !r.competitors.is_empty();
-                    let now = if r.loss_scanned && !decided { rivals(r, f, scans) } else { None };
-                    let others: Option<Vec<[f64; 2]>> = now.map(|v| v.into_iter().map(|m| m.0).filter(|q| (q[0] - c[0]).hypot(q[1] - c[1]) > sep).collect());
-                    let why = if decided {
-                        Some("another object that looked like the region was in view when it was lost: what returns may be that object")
+                    // Rivals at the loss decide it (no scan now); a scan not made at the loss
+                    // cannot be made up; otherwise scan now, keeping a scan for the next loss.
+                    let decided = r.loss_miss.is_none() && !r.competitors.is_empty();
+                    let now: Option<Result<Vec<[f64; 2]>, Miss>> = if decided || r.loss_miss.is_some() {
+                        None
                     } else {
-                        match &others {
-                            None => Some("the whole picture could not be searched for other objects that look like the region (at the loss or now): its identity is not established"),
-                            Some(o) if !o.is_empty() => Some("another object that looks like the region is in view: its identity is not observable"),
+                        let mut bud = std::mem::take(&mut r.scan);
+                        let found = rivals(r, &mut bud, f, true);
+                        r.scan = bud;
+                        Some(found.map(|v| v.into_iter().map(|m| m.0).filter(|q| (q[0] - c[0]).hypot(q[1] - c[1]) > sep).collect()))
+                    };
+                    let rivals_now = now.as_ref().and_then(|x| x.as_ref().ok().map(Vec::len));
+                    let mut scan = json!({"rivals_at_loss": if r.loss_miss.is_none() { json!(r.competitors.len()) } else { Value::Null },
+                                          "searched_at_loss": r.loss_miss.is_none(), "rivals_now": rivals_now, "searched_now": rivals_now.is_some()});
+                    if let Some(m) = r.loss_miss {
+                        scan["not_searched_at_loss"] = json!(m.code());
+                    }
+                    if let Some(Err(m)) = &now {
+                        scan["not_searched_now"] = json!(m.code());
+                    }
+                    // A decision: look-alikes seen (ambiguous), a scan not made (unverified), or
+                    // none anywhere (taken up).
+                    let verdict: Option<(St, &str, String)> = if decided {
+                        Some((
+                            St::Ambiguous,
+                            "ambiguous",
+                            "another object that looked like the region was in view when it was lost: what returns may be that object".into(),
+                        ))
+                    } else if let Some(m) = r.loss_miss {
+                        Some((
+                            St::Unverified,
+                            m.code(),
+                            format!("no whole-picture scan was made when the region was lost: {}; its identity is not established", m.why()),
+                        ))
+                    } else {
+                        match &now {
+                            Some(Err(m)) => Some((
+                                St::Unverified,
+                                m.code(),
+                                format!("no whole-picture scan could be made now: {}; its identity is not established yet", m.why()),
+                            )),
+                            Some(Ok(o)) if !o.is_empty() => Some((
+                                St::Ambiguous,
+                                "ambiguous",
+                                "another object that looks like the region is in view: its identity is not observable".into(),
+                            )),
                             _ => None,
                         }
                     };
-                    let scan = json!({"rivals_at_loss": r.competitors.len(), "rivals_now": others.as_ref().map(Vec::len), "searched_at_loss": r.loss_scanned, "searched_now": others.is_some()});
                     ev["rival_scan"] = scan.clone();
-                    match why {
-                        Some(w) => {
-                            st = St::Ambiguous;
-                            redetect = Some(json!({"result": "ambiguous", "why": w, "candidates": local, "rival_scan": scan}));
+                    match verdict {
+                        Some((state, code, w)) => {
+                            st = state;
+                            redetect = Some(if state == St::Ambiguous {
+                                json!({"result": "ambiguous", "why": w, "candidates": local, "rival_scan": scan})
+                            } else {
+                                json!({"result": "unverified", "cause": code, "why": w, "candidates": local, "rival_scan": scan})
+                            });
                         }
                         None => {
                             r.bx = nb;
@@ -2085,7 +2199,9 @@ fn region_events(
             e += 1;
         }
         let returned = e < n && r.frames[e].st == St::Visible;
-        let hidden: Vec<usize> = (s..e).filter(|&j| matches!(r.frames[j].st, St::Hidden | St::Ambiguous)).collect();
+        // Frames where the region is not observed at its place: hidden, or whatever was found has
+        // an identity that is ambiguous or unchecked.
+        let hidden: Vec<usize> = (s..e).filter(|&j| matches!(r.frames[j].st, St::Hidden | St::Ambiguous | St::Unverified)).collect();
         let outside = (s..e).any(|j| r.frames[j].st == St::Outside);
         k = e.max(s + 1);
         if let Some(why) = explained(s, &r.frames[s].bx).or_else(|| hidden.first().and_then(|&h| explained(h, &r.frames[h].bx))) {
@@ -2127,7 +2243,14 @@ fn region_events(
         let mean_gap = (fh.box_mean - fh.ring_mean).abs();
         let revealed = bsd / rsd <= REVEAL_SD_RATIO && rsd / bsd <= REVEAL_SD_RATIO && mean_gap <= (REVEAL_MEAN_SD * rsd).max(REVEAL_MEAN_FLOOR);
         let covered = gradual || rc.is_some_and(|x| x >= RING_CHANGED);
-        let back = (h..e).find(|&j| r.frames[j].st.observed()).or(returned.then_some(e));
+        // Where its appearance is back: observed, or back but with its identity unchecked (no
+        // whole-picture scan could be made: `identity_unverified`).
+        let back = (h..e).find(|&j| r.frames[j].st.observed() || (j > h && r.frames[j].st == St::Unverified)).or(returned.then_some(e));
+        let unverified = back.filter(|&b| b < n && r.frames[b].st == St::Unverified);
+        let unverified_why = |b: usize| {
+            let rd = r.frames[b].redetect.clone().unwrap_or(Value::Null);
+            (rd["why"].as_str().unwrap_or("its identity could not be checked").to_string(), rd)
+        };
         let ev = json!({"appearance_match": r3(r.frames[h].vis), "ring_changed_share": rc.map(r3), "border_contrast": r3(r.frames[h].border),
                         "border_contrast_before": ref_border.map(r3), "gradual_onset": gradual,
                         "box_vs_ring": {"mean_difference": r3(mean_gap), "box_sd": r3(fh.box_sd), "ring_sd": r3(fh.ring_sd), "surroundings_shown": revealed}});
@@ -2143,12 +2266,28 @@ fn region_events(
                 vec![if gradual { "the region's appearance went gradually" } else { "the region's surroundings changed with it: something covered it" }],
                 vec!["an occluding layer", "an object passing in front"],
             );
-        } else if back.is_some() && len <= GAP_MAX_FRAMES {
+        } else if let Some(b) = unverified.filter(|_| len <= GAP_MAX_FRAMES) {
+            // The gap is measured; whether what came back is the region is not.
+            let (why, rd) = unverified_why(b);
+            let mut evd = ev.clone();
+            evd["return"] = rd;
+            ctx.undetermined(
+                Some("transient_gap"),
+                Some(rid),
+                h,
+                b,
+                &format!(
+                    "the region's appearance was missing for {} frame(s), its surroundings unchanged, and something that looks like it came back: {why}",
+                    b - h
+                ),
+                evd,
+            );
+        } else if let Some(b) = back.filter(|_| len <= GAP_MAX_FRAMES) {
             ctx.region(
                 "transient_gap",
                 rid,
                 h,
-                back.unwrap(),
+                b,
                 r.frames[h].bx,
                 ev,
                 vec!["the region's appearance was missing, its surroundings unchanged, and it came back within a few frames"],
@@ -2182,7 +2321,12 @@ fn region_events(
             );
         }
         // How it came back.
-        if let Some(b) = back {
+        if let Some(b) = unverified {
+            if !covered && border_gone && revealed && len > GAP_MAX_FRAMES {
+                let (why, rd) = unverified_why(b);
+                ctx.undetermined(Some("reappearance"), Some(rid), b, b + 1, &format!("the region's appearance returned after it had gone: {why}"), rd);
+            }
+        } else if let Some(b) = back {
             if !covered && border_gone && revealed && len > GAP_MAX_FRAMES {
                 let start = r.starts.iter().find(|x| x.0 == b);
                 ctx.region(
@@ -2197,14 +2341,9 @@ fn region_events(
                 );
             }
         } else if let Some(j) = (h..e.min(n)).find(|&j| r.frames[j].st == St::Ambiguous) {
-            ctx.undetermined(
-                Some("reappearance"),
-                Some(rid),
-                j,
-                j + 1,
-                "more than one place matches the region's appearance: its identity is not observable",
-                r.frames[j].redetect.clone().unwrap_or(Value::Null),
-            );
+            let rd = r.frames[j].redetect.clone().unwrap_or(Value::Null);
+            let why = rd["why"].as_str().unwrap_or("its identity is not observable").to_string();
+            ctx.undetermined(Some("reappearance"), Some(rid), j, j + 1, &why, rd);
         }
     }
 }
@@ -2260,6 +2399,7 @@ fn track_json(r: &RegionState, ctx: &Ctx, iv: &[f64], g: &[GlobalPair]) -> Value
                 St::Hidden => "lost",
                 St::Outside => "left_the_picture",
                 St::Ambiguous => "identity_ambiguous",
+                St::Unverified => "identity_unverified",
                 St::Unknown => "unknown",
                 St::InTransition => "transition",
                 _ => {
@@ -2346,6 +2486,9 @@ fn track_json(r: &RegionState, ctx: &Ctx, iv: &[f64], g: &[GlobalPair]) -> Value
         "role": r.spec.role, "declared_target": r.target,
         "states": counts,
         "pieces": pieces_json,
+        "rival_scans": {"made": r.scan.made, "work_samples": r.scan.work, "not_made": {
+            Miss::Allowance.code(): r.scan.missed[Miss::Allowance as usize], Miss::Saturated.code(): r.scan.missed[Miss::Saturated as usize],
+            Miss::NoTemplate.code(): r.scan.missed[Miss::NoTemplate as usize]}},
         "kinematics": {"speed_max_px_s": max(&speeds), "acceleration_max_px_s2": max(&accels), "pairs_with_velocity": speeds.len(), "pairs_with_acceleration": accels.len()},
         "observations_total": total, "observations_listed": obs.len(),
         "observations": obs,
@@ -2473,7 +2616,7 @@ fn conventions() -> Value {
         "space": "media pixels: the decoded picture as displayed, as `retina inspect --crop` counts them; origin at the top-left corner, x right, y down; never engine or manifest coordinates",
         "positions": "pos is the absolute presentation index (`retina inspect --frame`), pts its stored timestamp in the media's time base and pts_s in seconds; an event's frames are [first, end): first is the first frame that shows it, and its pts and pts_s are those of its first and last frames",
         "velocity": "displacement of the box centre over the pair's own interval between stored timestamps, media pixels per second; acceleration is the change of velocity over the mean of the two intervals; both only inside one track piece",
-        "observations": "visible: the region's appearance is found in its box (appearance_match at least 0.75): its centre and box are a pixel observation; partly_visible: 0.25 to 0.75, the box is an estimate; hidden, outside, ambiguous_identity, in_transition (inside a blend: each picture mixes two), unknown, ended: no observation, the box is where it was held",
+        "observations": "visible: the region's appearance is found in its box (appearance_match at least 0.75): its centre and box are a pixel observation; partly_visible: 0.25 to 0.75, the box is an estimate; hidden, outside, ambiguous_identity, identity_unverified (back, but no scan could check its identity: redetection.cause), in_transition (inside a blend: each picture mixes two), unknown, ended: no observation, the box is where it was held",
         "scale_in_piece": "the product of the measured scales since the piece started, only while every pair has one; null otherwise (a missing scale is never 1)",
         "identity": "a piece starts where the region was given or where it was taken up again: its appearance at its last place, or found once, and only once, nearby, with no look-alike anywhere in the picture at the loss or at the return; never across a cut",
     })
@@ -2500,7 +2643,9 @@ fn thresholds() -> Value {
     t["slow_blend"] = json!({"frames_apart": SLOW_LAG, "kept_thumbnails": RUN_STORE, "edge_weight": BLEND_EDGE, "step_max": BLEND_STEP_MAX});
     t["surroundings_shown"] =
         json!({"sd_ratio": REVEAL_SD_RATIO, "sd_floor_luma": REVEAL_SD_FLOOR, "mean_sds": REVEAL_MEAN_SD, "mean_floor_luma": REVEAL_MEAN_FLOOR});
-    t["rival_scan"] = json!({"positions": SCAN_POSITIONS, "correlation": SCAN_NCC, "max_peaks": SCAN_PEAKS, "max_scans": MAX_SCANS});
+    t["rival_scan"] = json!({"positions": SCAN_POSITIONS, "correlation": SCAN_NCC, "max_peaks": SCAN_PEAKS, "work_max_samples": SCAN_WORK_MAX,
+        "allowance_per_frame_samples": SCAN_ALLOWANCE_PER_FRAME, "allowance_cap_samples": SCAN_ALLOWANCE_CAP,
+        "allowance": "per region: earned with each analysed frame up to the cap; a scan at a return leaves enough for one at the next loss"});
     t["curve_floor"] = json!(checks::CURVE_FLOOR);
     t["list_sample"] = json!(checks::SAMPLE_LIST);
     t["redetect_template_side"] = json!(TEMPLATE_SIDE);
