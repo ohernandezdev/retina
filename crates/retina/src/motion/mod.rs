@@ -7,8 +7,9 @@
 //! [`validate`] puts the facts side by side. [`cadence`] (RM-02) measures timing and recording
 //! quality; [`regions`] (RM-03) measures global and regional motion from pixels with the
 //! trackers of [`estimate`]; [`track`] (RM-04) follows regions through the frames and lists
-//! candidate discontinuities. Nothing here downloads or executes anything, and nothing calls
-//! FFmpeg.
+//! candidate discontinuities; [`index`] (RM-05) keeps what those stages found in a local,
+//! versioned index, and [`query`] chooses evidence from it within an image and byte budget.
+//! Nothing here downloads or executes anything, and nothing calls FFmpeg.
 
 pub mod align;
 pub mod cadence;
