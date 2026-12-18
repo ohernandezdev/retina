@@ -312,7 +312,7 @@ pub fn regions(o: &Opts) -> Result<(Value, bool)> {
     if o.targets.len() > MAX_TARGETS {
         return Err(UsageError(format!("at most {MAX_TARGETS} --target regions (and one --reference)")).into());
     }
-    let l = validate::load(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false }, false)?;
+    let l = validate::load(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false, pinned: None }, false)?;
     let Loaded { report: vr, valid, manifest: m, video, media_path, sequence, bare, .. } = l;
     let session = json!({"valid": valid, "errors": vr["errors"], "warnings": vr["warnings"], "issue_counts": vr["issue_counts"]});
     let manifest_regions = (!bare).then(|| m.echo.get("regions").and_then(Value::as_array).cloned().unwrap_or_default());

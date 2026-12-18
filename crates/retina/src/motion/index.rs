@@ -948,7 +948,7 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
     let mut stages = serde_json::Map::new();
     let mut decoded = std::collections::BTreeMap::new();
     let t = Instant::now();
-    let l = validate::load_full(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false }, false, false)?;
+    let l = validate::load_full(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false, pinned: None }, false, false)?;
     stages.insert("session_read".into(), json!(r6(t.elapsed().as_secs_f64())));
     if !l.valid {
         return Ok(Err(json!({
@@ -998,6 +998,7 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
         timing_only: false,
         search_window: None,
         events: None,
+        pinned: None,
     })?;
     stages.insert("cadence".into(), json!(r6(t.elapsed().as_secs_f64())));
     decoded.insert("cadence".into(), n);
@@ -1077,6 +1078,7 @@ fn analyse(o: &BuildOpts, src: &Sources, want: &Settings, fp: &Source) -> Result
             frames: (track_end < n).then(|| format!("0..{track_end}")),
             method: Some(want.method.clone()),
             max_side: Some(want.max_side),
+            pinned: None,
         }) {
             Ok(r) => Ok(r),
             // A region given on the command line that the tracker refuses is the caller's mistake.

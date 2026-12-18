@@ -31,6 +31,18 @@ pub struct Opts {
     pub media: Option<PathBuf>,
     /// List every frame's timestamps.
     pub timeline: bool,
+    /// Read the manifest, the media and the trace through these paths instead (RM-05: the
+    /// descriptors a run holds open, see `motion::pin`). Paths are still resolved, checked and
+    /// reported from the session as written; only the bytes come from here.
+    pub pinned: Option<Pinned>,
+}
+
+/// Where to read a session's files from, when not from their paths.
+#[derive(Clone, Debug, Default)]
+pub struct Pinned {
+    pub manifest: Option<PathBuf>,
+    pub media: Option<PathBuf>,
+    pub trace: Option<PathBuf>,
 }
 
 /// The name of the manifest in a session directory.
@@ -103,8 +115,9 @@ pub fn load_full(o: &Opts, keep_telemetry: bool, keep_boxes: bool) -> Result<Loa
             let base = p.parent().filter(|b| !b.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or(MANIFEST).to_string();
             let at = At::file(&name);
-            let len = std::fs::metadata(p).with_context(|| format!("cannot read {}", p.display()))?.len();
-            let m = match crate::media::read_limited(p, session::MAX_MANIFEST_BYTES) {
+            let read_p = o.pinned.as_ref().and_then(|x| x.manifest.clone()).unwrap_or_else(|| p.clone());
+            let len = std::fs::metadata(&read_p).with_context(|| format!("cannot read {}", p.display()))?.len();
+            let m = match crate::media::read_limited(&read_p, session::MAX_MANIFEST_BYTES) {
                 _ if len > session::MAX_MANIFEST_BYTES => {
                     issues.error("manifest_too_large", format!("the manifest is larger than {} KiB", session::MAX_MANIFEST_BYTES >> 10), &at);
                     Manifest::bare()
@@ -156,16 +169,19 @@ pub fn load_full(o: &Opts, keep_telemetry: bool, keep_boxes: bool) -> Result<Loa
     let mut sequence: Option<timing::Sequence> = None;
     let mut sequence_files: Option<(PathBuf, Pattern)> = None;
     let mut trace_path: Option<PathBuf> = None;
+    let pinned_media = |p: &Path| o.pinned.as_ref().and_then(|x| x.media.clone()).unwrap_or_else(|| p.to_path_buf());
     if bare {
-        media_path = Some(o.input.clone());
-        video = read_video(&o.input, &mut issues, &At::default());
+        let p = pinned_media(&o.input);
+        video = read_video(&p, &mut issues, &At::default());
+        media_path = Some(p);
     } else if let Some(p) = &o.media {
         let md = std::fs::metadata(p).with_context(|| format!("--media {}", p.display()))?;
         if !md.is_file() {
             return Err(UsageError(format!("--media {} is not a regular file", p.display())).into());
         }
-        media_path = Some(p.clone());
-        video = read_video(p, &mut issues, &At::default().field("--media"));
+        let p = pinned_media(p);
+        video = read_video(&p, &mut issues, &At::default().field("--media"));
+        media_path = Some(p);
     } else if let (Some(raw), Some(base)) = (&m.media, &base) {
         match Pattern::parse(raw) {
             Err(e) => issues.error(e.code, e.message, &at_media),
@@ -196,6 +212,7 @@ pub fn load_full(o: &Opts, keep_telemetry: bool, keep_boxes: bool) -> Result<Loa
             Ok(None) => match paths::resolve_file(base, raw) {
                 Err(e) => issues.error(e.code, e.message, &at_media),
                 Ok(p) => {
+                    let p = pinned_media(&p);
                     video = read_video(&p, &mut issues, &at_media);
                     media_path = Some(p);
                 }
@@ -234,7 +251,8 @@ pub fn load_full(o: &Opts, keep_telemetry: bool, keep_boxes: bool) -> Result<Loa
         let at = At::file(&manifest_file).field("events");
         match paths::resolve_file(base, raw) {
             Err(e) => issues.error(e.code, e.message, &at),
-            Ok(p) => match noted(&mut trace_path, p.clone(), std::fs::File::open(&p)) {
+            Ok(p) => match noted(&mut trace_path, p.clone(), std::fs::File::open(o.pinned.as_ref().and_then(|x| x.trace.clone()).unwrap_or_else(|| p.clone())))
+            {
                 Err(e) => issues.error("path_unreadable", format!("`{raw}` cannot be opened: {e}"), &at),
                 Ok(f) => tr = Some(trace::read_full(std::io::BufReader::new(f), &m, raw, &mut issues, keep_telemetry, keep_boxes)),
             },

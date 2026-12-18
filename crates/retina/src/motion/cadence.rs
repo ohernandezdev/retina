@@ -62,6 +62,8 @@ pub struct Opts {
     pub timing_only: bool,
     pub search_window: Option<usize>,
     pub events: Option<PathBuf>,
+    /// Read the session's files through these paths (`motion index`; see `validate::Opts`).
+    pub pinned: Option<validate::Pinned>,
 }
 
 /// A presented frame's time, in ticks of `tick_s`.
@@ -405,7 +407,7 @@ fn engine_range(fit: &Fit, m: f64) -> (f64, f64) {
 
 /// Reads a session and reports its timing and recording quality. Returns (report, valid).
 pub fn cadence(o: &Opts) -> Result<(Value, bool)> {
-    let l = validate::load(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false }, true)?;
+    let l = validate::load(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false, pinned: o.pinned.clone() }, true)?;
     let Loaded { report: vr, valid, manifest: m, video, media_path, sequence, trace: tr, bare, manifest_path, trace_path, sequence_files } = l;
     // The event file is checked against everything the session reads before anything is
     // written: the manifest, the trace, the video (or the --media override) and an image

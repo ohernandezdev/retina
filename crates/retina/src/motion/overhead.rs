@@ -50,7 +50,7 @@ fn pct(v: &[f64], p: f64) -> Option<f64> {
 }
 
 fn read(path: &Path) -> Result<Run> {
-    let l: Loaded = validate::load(&validate::Opts { input: path.to_path_buf(), media: None, timeline: false }, true)?;
+    let l: Loaded = validate::load(&validate::Opts { input: path.to_path_buf(), media: None, timeline: false, pinned: None }, true)?;
     let m = &l.manifest;
     let ri = m.roles.iter().position(|r| *r == Some("render_frame"));
     let ci = m.roles.iter().position(|r| *r == Some("capture_frame"));

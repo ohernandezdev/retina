@@ -1468,6 +1468,7 @@ fn run(cli: Cli) -> Result<()> {
                 timing_only,
                 search_window: repeat_search_window,
                 events: repeat_events,
+                pinned: None,
             })?;
             if json {
                 println!("{r}")
@@ -1491,7 +1492,16 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Motion { cmd: MotionCmd::Track { input, media, target, reference, frames, method, max_side, json } } => {
-            let (r, valid) = retina::motion::track::track(&retina::motion::track::Opts { input, media, targets: target, reference, frames, method, max_side })?;
+            let (r, valid) = retina::motion::track::track(&retina::motion::track::Opts {
+                input,
+                media,
+                targets: target,
+                reference,
+                frames,
+                method,
+                max_side,
+                pinned: None,
+            })?;
             if json {
                 println!("{r}")
             } else {
@@ -1596,7 +1606,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Motion { cmd: MotionCmd::Validate { input, media, timeline, json } } => {
-            let (r, valid) = retina::motion::validate::validate(&retina::motion::validate::Opts { input, media, timeline })?;
+            let (r, valid) = retina::motion::validate::validate(&retina::motion::validate::Opts { input, media, timeline, pinned: None })?;
             if json {
                 println!("{r}")
             } else {
