@@ -142,7 +142,8 @@ def withheld_reasons(r, items):
         if w.get("effect") != "none":  # an unknown effect is read as the cautious one
             why.append("warning:%s" % w.get("code"))
     for p in r["pairs"]:
-        if p["outcome"] in ("insufficient_evidence", "incomparable"):
+        if p["outcome"] not in ("fixed", "unchanged", "new_regression"):
+            # insufficient_evidence, incomparable, and any value this consumer does not know (read as the cautious one)
             why.append("%s:%s" % (p["outcome"], p["unit"]))
     for u, i in items:
         if i["outcome"] == "unchanged":

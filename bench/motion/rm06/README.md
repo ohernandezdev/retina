@@ -94,7 +94,7 @@ Expected measurements: `p12` run elapsed time differs by at most 0.05 s and is `
 Criteria 1 to 12 are unchanged. These were added with `r18` and `p17`; each has a test in `crates/retina/tests/motion_compare.rs` that fails on the first implementation.
 
 13. **Alignment limits bind both recordings.** Anchors that are honest but poor (uncertainty 0.3 s or 0.5 s, shifted by 0.2 s) on either recording never give a `fixed` or `new_regression` item or pair, in either direction, whichever recording shows the defect.
-14. **No success from an incomplete comparison.** Units cut by the cap, a trace the index cut, and region events outside every unit window are warnings that withhold success (exit 11, never 0); a group cut by the cap is never matched by position; an independently supported regression stays exit 10.
+14. **No success from an incomplete comparison.** Units cut by the cap, a trace the index cut, and events outside every unit window (region or whole-picture, not capture gaps) are warnings that withhold success (exit 11, never 0); a group cut by the cap is never matched by position; an independently supported regression stays exit 10.
 15. **One image and byte budget.** The files on disk and the report never exceed `--max-images` or `--max-bytes` (0, 1, odd and large values), for `review` across findings and for `compare` across both recordings and all items, and every omission is explained.
 16. **The consumer verifies only a real correction.** `p01` and the clean pair `p04` are verified (0); the regression (`p02`, 20); `p03` (the defect stays), `p17` (a fix beside a defect that stays), `p06`, an incomparable pair, a warned comparison and poor anchors are withheld (21).
 17. **The contract is the interface.** Every reason code, status and warning the commands emit is in `contract --json`; every one listed is emitted by the source and documented in `docs/motion-contract.md`.
@@ -150,5 +150,6 @@ Mutation checks (a deliberate break of the production code, reverted after): ign
 - Timing-gap alerts on variable-rate recordings are information, not a verdict.
 - The index lock wait (120 s) and the lock itself were tested on Linux only.
 - Source only: no release, no skill, no capture tool in this milestone.
-- A comparison reports region events that no unit window covers as a warning that withholds success (exit 11). A real session with sparse actions will often have such events: run `motion review` on it, or add the marker that covers them.
+- A comparison reports events, region or whole-picture, that no unit window covers as a warning that withholds success (exit 11). A real session with sparse actions will often have such events: run `motion review` on it, or add the marker that covers them.
 - Poor anchors (a placement bound over 2 median frame intervals) make every fix or regression in the pair `insufficient_evidence`, by design; the same pictures with honest, tight anchors are judged.
+- The declared `uncertainty_s` of the anchors is trusted. Anchors that are consistently wrong by more than they declare (for example +0.2 s declared as ±0.002 s) cannot be detected from the input and can give a false fix or regression.

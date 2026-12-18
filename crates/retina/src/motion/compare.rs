@@ -1831,7 +1831,8 @@ fn parse_rel(s: &str) -> Result<(f64, f64)> {
     Ok((a / 1000.0, b / 1000.0))
 }
 
-/// Region events of each recording that no unit window covers: the comparison never looked at them.
+/// Alerts of each recording (region or whole-picture, every non-gap alert: the same filter `anoms` applies inside a
+/// window) that no unit window covers: the comparison never looked at them.
 fn outside_windows(recs: &[(&Rec, &Vec<(usize, usize)>)]) -> Value {
     let mut total = 0u64;
     let mut sides = json!({});
@@ -1839,7 +1840,7 @@ fn outside_windows(recs: &[(&Rec, &Vec<(usize, usize)>)]) -> Value {
         let mut n = 0u64;
         let mut cand = 0u64;
         let mut examples = vec![];
-        for al in r.ix.alerts.iter().filter(|a| a.alert && !is_gap(a) && REGION_CLASSES.contains(&a.class.as_str())) {
+        for al in r.ix.alerts.iter().filter(|a| a.alert && !is_gap(a)) {
             if wins.iter().any(|&(kb, ke)| al.first < ke && al.end > kb) {
                 continue;
             }
@@ -1950,7 +1951,7 @@ pub fn compare(o: &CompareOpts) -> Result<(Value, i32)> {
         let outside = outside_windows(&[(&b, &wins_b), (&a, &wins_a)]);
         if outside["total"].as_u64().unwrap_or(0) > 0 {
             warnings.push(json!({"code": "events_outside_windows", "effect": "withholds_success",
-                "message": "region events lie outside every unit window of a recording: this comparison did not examine them (run `motion review` on that recording)", "events": outside}));
+                "message": "events (region or whole-picture) lie outside every unit window of a recording: this comparison did not examine them (run `motion review` on that recording)", "events": outside}));
         }
     }
     let withheld = warnings.iter().any(|w| w["effect"] == "withholds_success");
@@ -2161,7 +2162,7 @@ pub fn contract() -> Value {
         "units_not_listed": {"effect": "none", "meaning": "review: units beyond the cap are not listed and do not name animations"},
         "findings_not_listed": {"effect": "none", "meaning": "review: more findings than the 200 listed"},
         "trace_truncated": {"effect": "withholds_success", "meaning": "the index holds fewer trace rows than the trace has"},
-        "events_outside_windows": {"effect": "withholds_success", "meaning": "region events lie outside every unit window: this comparison did not examine them"},
+        "events_outside_windows": {"effect": "withholds_success", "meaning": "events, region or whole-picture, lie outside every unit window: this comparison did not examine them; capture gaps are judged by their own rules"},
         "rule": "a warning whose effect is withholds_success turns a would-be success (exit 0) into insufficient_evidence (11); it never lowers a regression (10)",
     });
     r["capabilities"] = json!({

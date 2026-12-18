@@ -1252,3 +1252,118 @@ fn every_emitted_value_is_in_the_contract_and_the_docs() {
     // Reachable and unlisted would have failed above; the capability list names the classes it can settle.
     assert!(c["capabilities"]["trajectory"]["classes_with_independent_check"].as_array().unwrap().len() >= 5);
 }
+
+/// A copy of `r01` whose clip is re-encoded by Retina's own `drawbox`: a white full-frame flash on frames
+/// `[n0, n1]`, or none (`None`, a re-encode of the same pictures).
+fn flash_copy(to: &str, flash: Option<(u32, u32)>) -> PathBuf {
+    let d = tmp("motion_compare", to).join("rec");
+    std::fs::create_dir_all(&d).unwrap();
+    for f in ["session.json", "events.jsonl"] {
+        std::fs::copy(rec("r01").join(f), d.join(f)).unwrap();
+    }
+    let vf = match flash {
+        Some((a, b)) => format!("drawbox=x=0:y=0:w=iw:h=ih:color=white:t=fill:enable='between(n,{a},{b})'"),
+        None => "drawbox=x=0:y=0:w=0:h=0:color=white:t=fill".to_string(),
+    };
+    let o = run(&["-v", "error", "-i", s(&rec("r01").join("clip.mp4")), "-vf", &vf, "-an", "-y", s(&d.join("clip.mp4"))]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    d
+}
+
+/// B1: a whole-picture event outside every unit window is as unexamined as a region event. At d999ed5 the
+/// flash at frames 70-71 gave `unchanged` (0) with no warning, and the consumer verified it.
+#[test]
+fn a_whole_picture_event_outside_every_window_is_not_a_success() {
+    let (outside, inside, plain) = (flash_copy("b1-out", Some((70, 71))), flash_copy("b1-in", Some((25, 26))), flash_copy("b1-plain", None));
+    // Control: the same re-encode without a flash is a clean `unchanged`, and the consumer verifies it.
+    let (code, r) = compare(&rec("r01"), &plain, &[]);
+    assert_eq!((code, r["outcome"].as_str().unwrap()), (0, "unchanged"), "{r}");
+    assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(consumer_verify(&rec("r01"), &plain).0, 0);
+    // The flash after the windows, after side and before side: withheld, with the event counted.
+    for (b, a, side) in [(rec("r01"), outside.clone(), "after"), (outside.clone(), rec("r01"), "before")] {
+        let (code, r) = compare(&b, &a, &[]);
+        assert_eq!((code, r["outcome"].as_str().unwrap()), (11, "insufficient_evidence"), "{side}: {r}");
+        let w = r["warnings"].as_array().unwrap().iter().find(|w| w["code"] == "events_outside_windows").unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(w["effect"], "withholds_success");
+        assert!(w["events"][side]["events"].as_u64().unwrap() >= 1, "{w}");
+        assert!(w["events"][side]["examples"].as_array().unwrap().iter().any(|e| e["scope"] != "region"), "{w}");
+        assert!(w["events"][side]["examples"].as_array().unwrap().len() <= 5);
+        assert!(r["outcome_basis"]["withheld_by_warning"] == true);
+        assert!(all_items(&r).iter().all(|(_, i)| i["outcome"] != "fixed" && i["outcome"] != "new_regression"));
+        let (c, v) = consumer_verify(&b, &a);
+        assert_eq!((c, v["verified"].clone()), (21, json!(false)), "{v}");
+        assert!(v["withheld"].as_array().unwrap().iter().any(|x| x == "warning:events_outside_windows"), "{v}");
+    }
+    // Inside the windows the same flash is an item, withheld by its own rule (no independent check).
+    let (code, r) = compare(&rec("r01"), &inside, &[]);
+    assert_eq!(code, 11, "{r}");
+    assert!(all_items(&r).iter().any(|(_, i)| codes(i).contains(&"no_independent_check".to_string())), "{r}");
+    assert_eq!(consumer_verify(&rec("r01"), &inside).0, 21);
+    // The text output prints the warning.
+    let o = run(&["motion", "compare", s(&rec("r01")), s(&outside)]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("warning events_outside_windows"), "{}", String::from_utf8_lossy(&o.stdout));
+    // A supported regression keeps exit 10 beside the unexamined flash: r03's jump is inside the run window.
+    let (code, r) = compare(&outside, &rec("r03"), &[]);
+    assert_eq!(code, 10, "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w["code"] == "events_outside_windows"));
+    assert_eq!(consumer_verify(&outside, &rec("r03")).0, 20);
+}
+
+/// B2: the consumer, run through its CLI against a stand-in `retina` that renames outcomes in the real
+/// report, reads every outcome it does not know as unresolved. At d999ed5 an unknown pair outcome was verified.
+#[test]
+fn the_consumer_withholds_on_outcomes_it_does_not_know() {
+    let dir = tmp("motion_compare", "b2");
+    let wrapper = dir.join("retina-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/usr/bin/env python3\nimport json, os, subprocess, sys\nr = subprocess.run([{bin:?}] + sys.argv[1:], capture_output=True, text=True)\n\
+             mode = os.environ.get('WRAP', '')\nout = r.stdout\n\
+             if mode and 'compare' in sys.argv:\n    d = json.loads(out)\n    where, old, new = mode.split(':')\n\
+             \x20   if where == 'pair':\n        for p in d['pairs']:\n            if p['outcome'] == old:\n                p['outcome'] = new\n\
+             \x20   elif where == 'item':\n        for p in d['pairs']:\n            for i in p['items']:\n                if i['outcome'] == old:\n                    i['outcome'] = new\n\
+             \x20   elif where == 'overall':\n        d['outcome'] = new\n    out = json.dumps(d)\n\
+             sys.stdout.write(out); sys.stderr.write(r.stderr); sys.exit(r.returncode)\n",
+            bin = BIN
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/motion_consumer.py");
+    let verify = |wrap: &str, b: &Path, a: &Path| -> (i32, Value) {
+        let o = std::process::Command::new("python3")
+            .args(["-I", s(&script), "--retina", s(&wrapper), "verify", s(b), s(a)])
+            .env("WRAP", wrap)
+            .output()
+            .expect("python3 is needed for the consumer tests");
+        let text = String::from_utf8_lossy(&o.stdout);
+        let v = serde_json::from_str(text.trim()).unwrap_or_else(|e| panic!("{wrap}: {e}: {text} {}", String::from_utf8_lossy(&o.stderr)));
+        (o.status.code().unwrap_or(-1), v)
+    };
+    let (b, a) = (rec("r03"), rec("r01")); // a genuine fix: tap unchanged, run fixed
+                                           // Controls: the wrapper alone changes nothing.
+    let (c, v) = verify("", &b, &a);
+    assert_eq!((c, v["verified"].clone()), (0, json!(true)), "{v}");
+    // An unknown pair outcome, beside a good overall result and good items.
+    let (c, v) = verify("pair:unchanged:partially_examined", &b, &a);
+    assert_eq!((c, v["verified"].clone()), (21, json!(false)), "{v}");
+    assert!(v["withheld"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("partially_examined:")), "{v}");
+    // The same on a clean pair, and on a fixed pair.
+    let (c, v) = verify("pair:unchanged:partially_examined", &rec("r01"), &rec("r02"));
+    assert_eq!((c, v["verified"].clone()), (21, json!(false)), "{v}");
+    let (c, v) = verify("pair:fixed:partially_examined", &b, &a);
+    assert_eq!((c, v["verified"].clone()), (21, json!(false)), "{v}");
+    // Unknown item and overall outcomes.
+    assert_eq!(verify("item:fixed:partially_examined", &b, &a).0, 21);
+    assert_eq!(verify("overall:fixed:partially_examined", &b, &a).0, 21);
+    // A persistent defect stays withheld, a regression keeps its precedence even beside an unknown pair outcome.
+    assert_eq!(verify("", &rec("r03"), &rec("r04")).0, 21);
+    assert_eq!(verify("", &rec("r01"), &rec("r03")).0, 20);
+    assert_eq!(verify("pair:unchanged:partially_examined", &rec("r01"), &rec("r03")).0, 20);
+}

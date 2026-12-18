@@ -658,6 +658,9 @@ class Rm06Consumer(unittest.TestCase):
             self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], warnings=warn("none")), 0), 0)
             # a pair left unsettled inside a "fixed" report
             self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], pair_outcome="insufficient_evidence"), 0), 21)
+            # an unknown pair outcome beside a good overall result and good items
+            self.assertEqual(self.verify(d, self.report("fixed", 0, items=["fixed"], pair_outcome="partially_examined"), 0), 21)
+            self.assertEqual(self.verify(d, self.report("unchanged", 0, pair_outcome="partially_examined"), 0), 21)
             # an unknown overall outcome
             self.assertEqual(self.verify(d, self.report("something_new", 0, items=["fixed"]), 0), 21)
             # a regression keeps its own status even beside a warning

@@ -79,7 +79,7 @@ any effect it does not know as `withholds_success`. The text output prints every
 | `units_not_listed` | none | `review` only: units beyond the 500 kept are not listed |
 | `findings_not_listed` | none | `review` only: more findings than the 200 listed |
 | `trace_truncated` | withholds_success | the index holds fewer trace rows than the trace has |
-| `events_outside_windows` | withholds_success | region events lie outside every unit window of a recording; the report counts them per side (`events.before/after`, with a few examples). Run `motion review` on that recording |
+| `events_outside_windows` | withholds_success | events (region or whole-picture, every non-gap alert, the same ones a window would compare) lie outside every unit window of a recording; capture gaps keep their own rules; the report counts them per side (`events.before/after`, with a few examples). Run `motion review` on that recording |
 
 Instance counts come from the whole trace, not from the units kept, so a group cut by the cap is never matched by
 position: equal totals are compared instance by instance up to the cap and the rest is `units_not_compared`;
@@ -200,6 +200,8 @@ that has an effect and no pair left `insufficient_evidence` or `incomparable`. A
 21 (withheld): a warning, insufficient evidence, an incomparable pair, a defect that persists (`unchanged` item), a
 fix beside a remaining defect. The report's own `outcome` stays `fixed` for such a mixed pair: the remaining defect
 is an `unchanged` item, listed.
+
+**Trust assumption.** `uncertainty_s` of an anchor is trusted: the placement bound, the alignment check and the matching slop are derived from it. Anchors that are wrong by more than they declare are not detectable from the input and can give a false `fixed` or `new_regression`.
 
 ## Examples
 
