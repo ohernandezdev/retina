@@ -230,13 +230,15 @@ Examples:
   retina inspect video.mp4 --frames 732..756 --stats-only --json
   retina inspect video.mp4 --frames 732..756 --stats-only --repeat-details --json";
 
-const MOTION_HELP: &str = "Retina Motion (format motion/0.1), a development preview of milestones RM-01 to RM-04 of
+const MOTION_HELP: &str = "Retina Motion (format motion/0.1), a development preview of milestones RM-01 to RM-05 of
 docs/retina-motion.md. Not part of a release: the format and the output may change.
   validate   read a session (or a video) and report what it establishes (RM-01)
   cadence    timing and recording quality: gaps, holds, alignment, causes (RM-02)
   overhead   capture overhead from matched runs (RM-02)
   regions    global motion and the motion of chosen regions, from pixels (RM-03)
   track      region tracks and candidate discontinuities: jumps, flashes, gaps, cuts (RM-04)
+  index      analyse a session (or a video) once into a local, versioned index (RM-05)
+  query      evidence for chosen moments within an image and byte budget, from the index (RM-05)
 
 The format and the reports: docs/motion-session.md.";
 
@@ -450,6 +452,112 @@ Examples:
   retina motion track rm04/layer-delay --target r1 --target r2
   retina motion track rm04/release-return --target r1 --json
   retina motion track rm04/pos-jump/clip.webm --target card=50,70,40,40 --frames 0..40";
+
+const MOTION_INDEX_HELP: &str = "Analyses a session (or a video on its own) once, on the CPU, and keeps what it found in a
+local index file that `motion query` reads instead of decoding the video again:
+  timeline    the presentation timestamps as stored (display order, the media's own ticks,
+              key pictures): variable spacing, a late first frame and reordered pictures kept
+  activity    per frame, how many pixels of a small luma picture changed since the frame
+              before, and where; runs of changing frames are transitions
+  alerts      the events of `motion track` (on the manifest's regions, or --target; on the whole
+              picture's global events when no region is named) and the timing gaps and
+              attributed holds of `motion cadence`, each with its frames [first, end) and box
+  regions     the regions followed and their observed boxes
+  trace       markers, inputs and animation runs with typed run ids (1 and \"1\" differ), placed
+              on the media only through two or more consistent anchors, inside their span, with
+              bounds; otherwise unplaced, with the reason
+Lists the earlier stages cut (1000 events, 2000 observations per region) and frames they did
+not analyse (motion track reads at most 18000) are recorded in `coverage`, never read as
+nothing found.
+
+The index is one file (default: .retina-motion-index beside session.json, or VIDEO.retina-motion-index
+beside a video): a header line with the format, the body's length and SHA-256, then the body. It
+is written to a temporary file beside it and renamed over the old one under an exclusive lock
+(INDEX.lock, kept): readers see the old index or the new one, never a part, and a second writer
+fails instead of interleaving. It records the SHA-256 of the media, the manifest and the trace,
+the analysis settings (--method, --max-side, --target) and the format and algorithm versions;
+any change makes it stale. A fresh index is reused unless --force is given. An existing file is
+replaced only when it starts like a Retina index; anything else (and an --index that is a symbolic
+link, a directory, an input, or anywhere inside an evidence directory) is refused with exit status 2 before
+any lock or file is created. An existing index is replaced by an atomic swap that is undone if the
+file swapped out is not the one checked; without such a swap, it is never replaced. Every stage
+reads the sources from the files held open (Linux, macOS), and a source changed or replaced
+while it was read fails the run. An invalid session is not indexed.
+
+Exit status: 0 indexed (or reused), 3 invalid session, 1 unreadable input, a source changed while
+read, a held lock or a failed write, 2 bad arguments or a path that may not be replaced.
+docs/motion-session.md (RM-05).
+
+Examples:
+  retina gen --scenario motion-rm05 --seed 1 --out rm05
+  retina motion index rm05/portfolio-run-02 --json
+  retina motion index rm05/bare-vfr-reorder/clip.mp4 --index rm05/bare.index
+  retina motion index rm05/quiet-gaps --target card --method block --force";
+
+const MOTION_QUERY_HELP: &str = "Evidence for chosen moments of an indexed recording, within an image and a byte budget.
+Reads the index, decodes on the CPU only the frames it shows (each from the key picture
+before it), runs no detector, and writes a new directory:
+  OUT/images/*.png   original-resolution crops (the overview: the whole picture scaled to
+                     320 px), named eNN_fPOS_KIND.png in display order
+  OUT/evidence.json  the report: each image's frame, timestamp, crop, and why it was chosen
+
+Moments (one kind per query; each keeps its own key, so repeated or overlapping runs and actions
+are never merged):
+  --window A..B      media seconds: every frame on screen at some time inside [A, B]
+  --frames A..B      display positions [A, B)
+  --action NAME      a marker's name or an input's target, each occurrence (or --occurrence K),
+                     with --relative-ms A..B around it (default -250..500), widened by the
+                     alignment's bounds; unplaced without two consistent anchors
+  --animation NAME   its runs (or --instance ID, typed: 1 is a number, '\"1\"' a string), from
+                     start to end plus --relative-ms (default 0..0); a run without an end runs to
+                     the end of the recording, and says so
+  --object OBJ       the runs of a trace object, cropped to the region that declares it
+  (none)             the whole recording
+--region ID|X,Y,W,H crops to a region (the index's tracked boxes, or the box) and keeps its alerts.
+--critical A..B (seconds, repeatable) protects every frame of a window: chosen first.
+
+Order of choice (deterministic): critical windows, the overview, images reserved for transitions
+that raised no alert (a third of what is left, at least one, when two or more images are left),
+alerts (candidate region events, candidate global events, gaps and holds of motion cadence,
+undetermined entries, possible timing gaps; each: its first frame, the frame before, the frame
+after), ordered consecutive crops around each moment's anchor (0, +1, -1, +2, ...), the rest of
+the reserve. --include limits it (default: all): scene_overview (the overview),
+critical_transitions and ordered_crops (alerts and the reserve; ordered_crops also the crops
+around each anchor), timing_gaps (timing-gap alerts). An image is written only when it fits both --max-images (default 6, at most 64)
+and the bytes left of --max-bytes (default 2000000), measured on the encoded PNG; 0 writes none.
+Everything not written is listed (`omitted`, with the reason), and `next_window` names the window
+to inspect next. Coverage per moment counts the frames shown against the frames in the window,
+and the transitions and alerts shown against those in it, and says whether the alert lists are
+complete there. Candidates are counted exactly (candidates_total), the first 280 ranked and
+listed. Each PNG is encoded only until it passes --max-bytes; at most 64 MiB of encoded images,
+plus the one being encoded, are held in memory (the others are encoded again straight into their
+files when written, and must equal the first encoding). evidence.json is metadata, not
+counted in --max-bytes. Model tokens are never estimated: `tokens.measured` is false.
+
+The index must be fresh: a missing, stale (another media, manifest, trace, setting or version),
+partial, corrupt or incompatible index is refused with exit status 4 and the reasons, unless
+--reindex rebuilds it first (the build cost is reported; only a file that starts like a Retina
+index is replaced). The media is read through the descriptor that was hashed, and its picture
+size, frame count and timestamps must equal the index's (exit status 1 otherwise). --method, --max-side and --target are
+analysis settings: given here, they must equal the index's. A request file (--request) holds the
+same choices as JSON: session (a path relative to the request file, kept inside its directory),
+action, occurrence, animation, instance, object, region, window_s, frames,
+window_ms_relative_to_action, critical_s, include, budget {max_images, max_bytes}, description;
+a choice given in both is refused. --out must not exist; it is published by one move, only when
+complete. Costs are reported by stage: input validation and hashing, index read, decode, encode,
+detector (0), write.
+
+Exit status: 0 evidence written (a moment may be unplaced), 4 the index cannot be used,
+1 unreadable input or undecodable media, 2 bad arguments. docs/motion-session.md (RM-05).
+
+Examples:
+  retina gen --scenario motion-rm05 --seed 1 --out rm05
+  retina motion index rm05/portfolio-run-02
+  retina motion query --request rm05/request.json --out evidence --json
+  retina motion query rm05/portfolio-run-02 --action reverse-scroll-1 --relative-ms -250..500 --region title --max-images 3 --max-bytes 750000 --out ev1
+  retina motion query rm05/repeat-overlap --animation card.open --instance '\"1\"' --out ev2 --json
+  retina motion query rm05/quiet-gaps --window 0..6.1 --max-images 4 --out ev3
+  retina motion query rm05/bare-vfr-reorder/clip.mp4 --frames 40..48 --critical 1.6..1.7 --out ev4";
 
 #[derive(Parser)]
 #[command(name = "retina", version, about = ABOUT, long_about = LONG_ABOUT)]
@@ -795,11 +903,11 @@ enum Cmd {
     /// Retina Motion set (motion-rm01) or the repeat evidence controls (repeats-m05).
     #[command(hide = true)]
     Gen {
-        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "motion-rm04", "repeats-m05"])]
+        #[arg(long, value_parser = ["g1", "motion-rm01", "motion-rm02", "motion-rm03", "motion-rm04", "motion-rm05", "repeats-m05"])]
         scenario: String,
         #[arg(long)]
         seed: u64,
-        /// Where the files go. motion-rm03 and motion-rm04 need a new path: anything already there is refused
+        /// Where the files go. motion-rm03, motion-rm04 and motion-rm05 need a new path: anything already there is refused
         /// (exit 2) and left as it was, and the set is published there only when complete.
         #[arg(long)]
         out: PathBuf,
@@ -915,6 +1023,106 @@ enum MotionCmd {
         #[arg(long, value_name = "block|flow")]
         method: Option<String>,
         /// Scale pictures down to this longer side, pixels.
+        #[arg(long, value_name = "PIXELS")]
+        max_side: Option<usize>,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Analyse a session (or a video) once into a local, versioned index for `motion query` (RM-05).
+    #[command(after_help = MOTION_INDEX_HELP)]
+    Index {
+        /// session.json, the directory that holds it, or a video on its own.
+        input: PathBuf,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// The index file (default: .retina-motion-index beside the manifest, VIDEO.retina-motion-index beside a video).
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// A region to track: [NAME=]X,Y,W,H in media pixels or a manifest region id (repeatable,
+        /// at most 8; default: the manifest's regions in bbox_px).
+        #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
+        target: Vec<String>,
+        /// The point tracker: block or flow.
+        #[arg(long, value_name = "block|flow")]
+        method: Option<String>,
+        /// Scale pictures down to this longer side for tracking, pixels.
+        #[arg(long, value_name = "PIXELS")]
+        max_side: Option<usize>,
+        /// Rebuild even when the index is fresh.
+        #[arg(long)]
+        force: bool,
+        /// Print the report as JSON on stdout (errors as {"error": ...}).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evidence for chosen moments within an image and byte budget, from the index (RM-05).
+    #[command(after_help = MOTION_QUERY_HELP)]
+    Query {
+        /// session.json, the directory that holds it, or a video on its own (or `session` in --request).
+        input: Option<PathBuf>,
+        /// Pair this video with a manifest that names no media (nothing is edited).
+        #[arg(long)]
+        media: Option<PathBuf>,
+        /// The index file (default as `motion index`).
+        #[arg(long)]
+        index: Option<PathBuf>,
+        /// A JSON request: the same choices as the flags (see below).
+        #[arg(long, value_name = "FILE")]
+        request: Option<PathBuf>,
+        /// Media seconds A..B.
+        #[arg(long, value_name = "A..B", allow_hyphen_values = true)]
+        window: Option<String>,
+        /// Display positions FIRST..END (END exclusive).
+        #[arg(long, value_name = "FIRST..END")]
+        frames: Option<String>,
+        /// A marker's name or an input's target in the trace.
+        #[arg(long, value_name = "NAME")]
+        action: Option<String>,
+        /// Which occurrence of --action (1 for the first).
+        #[arg(long, value_name = "K")]
+        occurrence: Option<usize>,
+        /// An animation id of the trace: its runs.
+        #[arg(long, value_name = "NAME")]
+        animation: Option<String>,
+        /// A run id of --animation, typed: 1 is a number, '"1"' a string.
+        #[arg(long, value_name = "RUN", allow_hyphen_values = true)]
+        instance: Option<String>,
+        /// A trace object: its runs, cropped to the region that declares it.
+        #[arg(long, value_name = "OBJ")]
+        object: Option<String>,
+        /// Milliseconds A..B around an action (default -250..500) or a run (default 0..0).
+        #[arg(long, value_name = "A..B", allow_hyphen_values = true)]
+        relative_ms: Option<String>,
+        /// Crop to a region: an id of the index, or [NAME=]X,Y,W,H in media pixels.
+        #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
+        region: Option<String>,
+        /// A critical window in media seconds A..B, whose frames are chosen first (repeatable).
+        #[arg(long, value_name = "A..B", allow_hyphen_values = true)]
+        critical: Vec<String>,
+        /// What to include: scene_overview, critical_transitions, timing_gaps, ordered_crops (comma separated; default all).
+        #[arg(long, value_name = "LIST")]
+        include: Vec<String>,
+        /// Most images written (default 6, at most 64).
+        #[arg(long, value_name = "N")]
+        max_images: Option<usize>,
+        /// Most bytes of images written, measured on the encoded files (default 2000000).
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
+        /// A new directory for the evidence (refused if anything is there).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Rebuild a missing or unusable index first.
+        #[arg(long)]
+        reindex: bool,
+        /// Analysis setting: must equal the index's (or is used by --reindex).
+        #[arg(long, value_name = "REGION", allow_hyphen_values = true)]
+        target: Vec<String>,
+        /// Analysis setting: must equal the index's (or is used by --reindex).
+        #[arg(long, value_name = "block|flow")]
+        method: Option<String>,
+        /// Analysis setting: must equal the index's (or is used by --reindex).
         #[arg(long, value_name = "PIXELS")]
         max_side: Option<usize>,
         /// Print the report as JSON on stdout (errors as {"error": ...}).
@@ -1255,6 +1463,8 @@ fn run(cli: Cli) -> Result<()> {
                 retina::motion::rm03::generate(&out, seed)?;
             } else if scenario == retina::motion::rm04::SCENARIO {
                 retina::motion::rm04::generate(&out, seed)?;
+            } else if scenario == retina::motion::rm05::SCENARIO {
+                retina::motion::rm05::generate(&out, seed)?;
             } else if scenario == retina::gen::repeats::SCENARIO {
                 anyhow::ensure!(seed == 1, "the {scenario} set has one seed: 1");
                 retina::gen::repeats::write_set(&out)?;
@@ -1269,6 +1479,7 @@ fn run(cli: Cli) -> Result<()> {
                 timing_only,
                 search_window: repeat_search_window,
                 events: repeat_events,
+                pinned: None,
             })?;
             if json {
                 println!("{r}")
@@ -1292,7 +1503,16 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Motion { cmd: MotionCmd::Track { input, media, target, reference, frames, method, max_side, json } } => {
-            let (r, valid) = retina::motion::track::track(&retina::motion::track::Opts { input, media, targets: target, reference, frames, method, max_side })?;
+            let (r, valid) = retina::motion::track::track(&retina::motion::track::Opts {
+                input,
+                media,
+                targets: target,
+                reference,
+                frames,
+                method,
+                max_side,
+                pinned: None,
+            })?;
             if json {
                 println!("{r}")
             } else {
@@ -1300,6 +1520,88 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !valid {
                 std::process::exit(3);
+            }
+        }
+        Cmd::Motion { cmd: MotionCmd::Index { input, media, index, target, method, max_side, force, json } } => {
+            let (r, code) = retina::motion::index::index_cmd(&retina::motion::index::BuildOpts {
+                input,
+                media,
+                index,
+                targets: target,
+                method,
+                max_side,
+                force,
+                protect: Default::default(),
+            })?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::index::text(&r))
+            }
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Cmd::Motion {
+            cmd:
+                MotionCmd::Query {
+                    input,
+                    media,
+                    index,
+                    request,
+                    window,
+                    frames,
+                    action,
+                    occurrence,
+                    animation,
+                    instance,
+                    object,
+                    relative_ms,
+                    region,
+                    critical,
+                    include,
+                    max_images,
+                    max_bytes,
+                    out,
+                    reindex,
+                    target,
+                    method,
+                    max_side,
+                    json,
+                },
+        } => {
+            let o = retina::motion::query::Opts {
+                input,
+                media,
+                index,
+                request,
+                window,
+                frames,
+                action,
+                occurrence,
+                animation,
+                instance,
+                object,
+                relative_ms,
+                region,
+                critical,
+                include,
+                max_images,
+                max_bytes,
+                out,
+                reindex,
+                targets: target,
+                method,
+                max_side,
+            };
+            let (r, code) = retina::motion::query::query(&o)?;
+            if json {
+                println!("{r}")
+            } else {
+                print!("{}", retina::motion::query::text(&r))
+            }
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Cmd::Motion { cmd: MotionCmd::Overhead { without, with, json } } => {
@@ -1323,7 +1625,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Motion { cmd: MotionCmd::Validate { input, media, timeline, json } } => {
-            let (r, valid) = retina::motion::validate::validate(&retina::motion::validate::Opts { input, media, timeline })?;
+            let (r, valid) = retina::motion::validate::validate(&retina::motion::validate::Opts { input, media, timeline, pinned: None })?;
             if json {
                 println!("{r}")
             } else {

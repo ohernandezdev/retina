@@ -162,6 +162,8 @@ pub struct Opts {
     pub frames: Option<String>,
     pub method: Option<String>,
     pub max_side: Option<usize>,
+    /// Read the session's files through these paths (`motion index`; see `validate::Opts`).
+    pub pinned: Option<super::validate::Pinned>,
 }
 
 fn r3(x: f64) -> f64 {
@@ -948,7 +950,7 @@ pub fn track(o: &Opts) -> Result<(Value, bool)> {
     if o.targets.len() > regions::MAX_TARGETS {
         return Err(UsageError(format!("at most {} --target regions (and one --reference)", regions::MAX_TARGETS)).into());
     }
-    let l = validate::load_full(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false }, false, true)?;
+    let l = validate::load_full(&validate::Opts { input: o.input.clone(), media: o.media.clone(), timeline: false, pinned: o.pinned.clone() }, false, true)?;
     let Loaded { report: vr, valid, manifest: m, video, media_path, sequence, bare, trace: tr, .. } = l;
     let session = json!({"valid": valid, "errors": vr["errors"], "warnings": vr["warnings"], "issue_counts": vr["issue_counts"]});
     let manifest_regions = (!bare).then(|| m.echo.get("regions").and_then(Value::as_array).cloned().unwrap_or_default());

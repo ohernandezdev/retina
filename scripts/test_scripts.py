@@ -11,6 +11,7 @@ import benchmark_tables
 import copy
 import rm03_score
 import rm04_score
+import motion_rm05_eval
 
 
 class Benchmark(unittest.TestCase):
@@ -568,6 +569,41 @@ class Rm03Criteria(unittest.TestCase):
         # A missing case: bad input, no verdict.
         code, res, out = self.run_check(names=[n for n in self.NAMES if n != "y-zoom"])
         self.assertEqual((code, res), (2, None), out)
+
+
+class Rm05Eval(unittest.TestCase):
+    """scripts/motion_rm05_eval.py counts images and bytes on disk itself and flags a report that
+    disagrees with the disk or exceeds its budget."""
+
+    def report(self, images, nbytes, max_images=3, max_bytes=1000):
+        return {"index": {"status": "fresh"}, "budget": {"max_images": max_images, "max_bytes": max_bytes, "images": images, "bytes": nbytes},
+                "moments": [{"kind": "window", "key": {}, "status": "placed", "coverage": {"frames": 10, "frames_shown": 2, "alerts": {"shown": 1, "total": 2},
+                                                                                        "transitions": {"shown": 1, "total": 1, "without_alerts": 0, "without_alerts_shown": 0}}}],
+                "cost": {"decoded_samples": 7, "frames_total": 100, "detector_s": 0.0}, "omitted_total": 4, "next_window": {"frames": [3, 5]}, "tokens": {"measured": False}}
+
+    def test_disk_is_counted_apart_from_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(motion_rm05_eval.on_disk(d), (0, 0))
+            os.makedirs(os.path.join(d, "images"))
+            for name, size in (("a.png", 300), ("b.png", 200)):
+                with open(os.path.join(d, "images", name), "wb") as f:
+                    f.write(b"x" * size)
+            disk = motion_rm05_eval.on_disk(d)
+            self.assertEqual(disk, (2, 500))
+            row = motion_rm05_eval.summarize(self.report(2, 500), disk)
+            self.assertTrue(row["within_budget"] and row["report_matches_disk"])
+            self.assertEqual(row["moments"][0]["frames_shown"], "2/10")
+            self.assertEqual(row["moments"][0]["alerts_shown"], "1/2")
+            self.assertFalse(motion_rm05_eval.summarize(self.report(2, 400), disk)["report_matches_disk"])
+            self.assertFalse(motion_rm05_eval.summarize(self.report(2, 500, max_bytes=499), disk)["within_budget"])
+            self.assertFalse(motion_rm05_eval.summarize(self.report(2, 500, max_images=1), disk)["within_budget"])
+
+    def test_a_used_work_directory_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d, "keep"), "w").close()
+            r = subprocess.run([sys.executable, os.path.join(HERE, "motion_rm05_eval.py"), "--retina", "/nonexistent", "--work", d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertEqual(os.listdir(d), ["keep"])
 
 
 if __name__ == "__main__":

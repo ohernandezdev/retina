@@ -510,3 +510,167 @@ Without anchors, or with one, engine time is not placed on the media: nothing is
 Each run allows 8 targets and one reference, and 18,000 frames (`--frames` chooses a range; a region box applies to the window's first frame, frames and times in the report stay absolute). It lists 2,000 observations per region, 1,000 events, claims and releases, 16 runs per association list, and counts them all; lists are built bounded (events are pruned while they are found, claims and releases get rows only up to the limit), never built whole and then cut. It keeps at most 200,000 declared object boxes (the rest are counted as dropped) and its whole-picture scans are bounded by each region's allowance (above). Working memory holds two picture pyramids, a 64 MiB decoding queue, 64 thumbnails (and up to 256 more while a slow blend runs) and a few numbers per region and frame. Exit status as `motion regions`: 0 measured, 3 invalid session, 1 unreadable input or an image sequence, 2 bad arguments.
 
 `retina gen --scenario motion-rm04 --seed 1|2|3 --out DIR` writes the synthetic controls to a new `DIR`, as `motion-rm03` does (seed 3: the review regression controls, a development set). The scenes, their separate truth, the matching rules, the acceptance criteria and the evaluation are in [bench/motion/rm04](../bench/motion/rm04/README.md).
+
+## A local index and evidence within a budget (`motion index`, `motion query`)
+
+**Development preview of [RM-05](retina-motion.md#rm-05--query-a-recording-within-a-budget). No release includes it; the index format and the reports may change.**
+
+```sh
+retina gen --scenario motion-rm05 --seed 1 --out rm05
+retina motion index rm05/portfolio-run-02
+retina motion query --request rm05/request.json --out evidence --json
+retina motion query rm05/portfolio-run-02 --action reverse-scroll-1 --relative-ms -250..500 --region title --max-images 3 --max-bytes 750000 --out ev1
+retina motion query rm05/repeat-overlap --animation card.open --instance '"1"' --out ev2 --json
+retina motion query rm05/quiet-gaps --window 0..6.1 --max-images 4 --out ev3
+retina motion index rm05/bare-vfr-reorder/clip.mp4
+retina motion query rm05/bare-vfr-reorder/clip.mp4 --frames 40..48 --critical 1.6..1.7 --out ev4
+```
+
+`rm05/request.json` is the evidence request of the [roadmap example](retina-motion.md#how-to-review-motion), unchanged:
+
+```json
+{
+  "session": "portfolio-run-02",
+  "action": "reverse-scroll-1",
+  "window_ms_relative_to_action": [-250, 500],
+  "region": "title",
+  "include": ["scene_overview", "ordered_crops", "timing_gaps"],
+  "budget": { "max_images": 3, "max_bytes": 750000 }
+}
+```
+
+`motion index` analyses a session (or a video on its own) once and keeps what it found in a local file. `motion query` then chooses evidence from that file and decodes only the frames it shows. A query from a new process reads the index instead of the video.
+
+### What the index holds
+
+The index keeps measurements of the earlier stages. It adds no interpretation.
+
+| Part | What it holds |
+| --- | --- |
+| `media` | The presentation timestamps as stored (display order, the media's own ticks, edit list applied), the time base, the last frame's duration and the positions of key pictures. Variable spacing, a late first frame and pictures stored in another order than shown are kept as they are. |
+| `activity` | Per frame, how many pixels of a small luma picture (160 px on its longer side) changed by 8 or more since the frame before, and the box of the change in media pixels. |
+| `transitions` | Maximal runs of changing frames (2 changed pixels or more), joined across at most 2 quiet frames, with the box of their change. |
+| `alerts` | The events of [`motion track`](#region-tracks-and-discontinuities-motion-track), each with `source`, `class`, `status`, `scope`, `region`, frames `[first, end)` and box, and from [`motion cadence`](#timing-and-recording-quality-motion-cadence), its timing gaps (`gap`, `possible_gap`, `ambiguous_against_container`) and holds attributed to `app_stall` or `recorder_gap`. `fade`, `partial_blend` and `occlusion` are kept as descriptions (`alert: false`). |
+| `holds` | Every hold of `motion cadence` with its cause (`unknown` when the evidence does not settle it). |
+| `regions` | The manifest's regions in `bbox_px` (or `--target`), whether they were tracked, and their observed boxes per frame. A region in manifest coordinates (`bbox`), smaller than 8x8, outside the picture or past the eighth is kept untracked, with the reason. A region whose id is not a name (letters, digits, `_`, `.` and `-`, at most 64 bytes), or past the ninth, is not indexed. With no region at all, `motion track` follows the whole picture only for its global events (cuts, dissolves, flashes, jumps of the picture, timing gaps); its region events are dropped. |
+| `trace` | Markers and inputs (an input's name is its target) numbered by occurrence, and animation runs with their run ids as written: `1` and `"1"` are different runs, and `--instance` compares typed JSON values, so `7`, `7.0` and `"7"` are three different ids. Each engine time is placed on the media only through two or more consistent anchors, inside their engine span, as an estimate and bounds ([alignment](#timing-and-recording-quality-motion-cadence)). Otherwise it is unplaced, with the reason: no anchors, one anchor (an offset at one moment only), contradictory anchors, or outside the span. |
+| `coverage` | For `activity`, `track` and `cadence`: the frames analysed, whether their lists are complete, and from which frame they are not. `motion track` analyses at most 18,000 frames and lists 1,000 events and 2,000 observations per region. A list it cut is `partial` from its last listed entry on, and is never read as "nothing found" there. |
+
+Building runs three CPU decodes of every frame: the activity pass, `motion cadence` (exact copies) and `motion track`. When `motion track` cannot run on the manifest's regions (for example a region under 6 px at the working size), the index is built without its events: `coverage.track` is `not_run` with the reason, the regions are untracked, and queries report the alert lists as not analysed. A region given with `--target` that the tracker refuses is a usage error. The report gives the time of each stage, the frames each decoded, the CPU time and the peak memory of the process. An invalid session is not indexed (exit status 3). An image sequence is refused.
+
+### Where it is, and when it is stale
+
+The index is one file. By default it is `.retina-motion-index` beside `session.json`, or `VIDEO.retina-motion-index` beside a video on its own; `--index PATH` chooses another. The file is a header line and a body:
+
+```text
+{"format":"retina-motion-index/1","body_bytes":N,"body_sha256":"..."}
+{...the body: format, algorithm, retina, source, settings, mode, media, activity, transitions, alerts, holds, coverage, regions, trace...}
+```
+
+The index records the following. Any difference makes it stale:
+
+- **Sources.** The kind of input (`session` or `bare_video`), where the media came from (`manifest`, `cli` for `--media`, `input`), and the length and SHA-256 of the media, the manifest and the trace. A same-size edit of one byte changes the hash. A trace added to or removed from the session counts too.
+- **Analysis settings.** `--method`, `--max-side` and `--target`, and the activity measure's constants.
+- **Versions.** The format (`retina-motion-index/1`), the analysis (`algorithm`) and the Retina version that built it.
+
+A fresh index is reused: `motion index` reports `fresh` and decodes nothing, unless `--force` is given. Its report names the index by its last path component (`index.file`), never the whole path, and says whether a build replaced an earlier index (`index.replaced`) and whether the sources were read through the descriptors held open (`source.read_through_descriptors`, true on Linux and macOS). The query choices (moments, region, budget, what to include) never invalidate an index. Analysis settings given to `motion query` must equal the index's. Otherwise the index is stale (`settings_differ`).
+
+`motion query` refuses an index it cannot use, with exit status 4, its `status` and its reasons:
+
+| `status` | Meaning |
+| --- | --- |
+| `missing` | No file at the path. |
+| `partial` | The header line or the body is shorter than announced: an interrupted or foreign write. |
+| `corrupt` | The body's length or SHA-256 differs from the header, the body is not a valid index, or a field or reference fails its check. |
+| `incompatible` | Another format. |
+| `stale` | The sources, the settings or the versions differ. Each reason is named: `media_changed`, `manifest_changed`, `trace_changed`, `trace_added`, `trace_removed`, `input_kind_changed`, `media_origin_changed`, `settings_differ: ...`, `algorithm_changed`, `retina_version_changed`. |
+
+`--reindex` rebuilds the index first, with the settings given, else those of a stale index, else the defaults. The report then says `rebuilt` and gives the build's cost. A rebuild replaces only a Retina index (see [Writing](#safety-and-limits)): a missing, partial, corrupt, incompatible or stale index is rebuilt, any other file is refused before any work.
+
+The index records the picture size as the decoder shows it (rotation applied, sample aspect ratio not), the size every box and crop is counted in. A query refuses an index whose size, frame count or timestamps differ from what the decoder sees (exit status 1), before it plans or encodes anything.
+
+### Safety and limits
+
+- **What a writer may replace.** `motion index` (with or without `--force`) and `motion query --reindex` create the index when nothing is at its path, and replace an existing file only when its first bytes are an index header (`{"format":"retina-motion-index/`). Any other file is refused with exit status 2 and left as it was: a user's notes, a manifest, a request, an empty file, an index whose header was cut before its format. These checks run before anything is created: no lock and no temporary file appear beside a refused path. A lock path that is a link, not a regular file, or not empty (not a lock this command made) is refused too.
+- **Writing.** The writer takes an exclusive lock on `INDEX.lock` (kept afterwards; released when the writer exits, even when it is killed), and checks the path again under it. A second writer fails (exit status 1) instead of interleaving. The index is written to a new temporary file beside it (`.INDEX.PID.N.part`) and flushed to disk. When nothing was at the path, it is moved there by a rename that fails if anything appeared meanwhile. When an index was there, the two entries are swapped in one step (`renameat2` with `RENAME_EXCHANGE` on Linux, `renamex_np` with `RENAME_SWAP` on macOS), after checking that the path still holds the very file checked (device, inode, length, modification and change times); the entry swapped out must be that file, or the swap is undone and the run fails. Only that checked index is then removed. A system or file system without such a swap (Windows, some network file systems) never replaces an existing index: the run fails and asks for the old index to be removed. A reader sees the old index or the new one, never a part.
+- **Sources held open.** Every stage of a run reads the manifest, the trace and the media from the files it opened first, so a file renamed over a source cannot mix two sources in one index or one set of images: the hashes, the analysis and the pixels come from the same files. The manifest and the trace are read from the held files themselves, each time from their start, by positional reads that neither use nor move the file's shared offset. The media is opened by its readers through the descriptor's own name (`/proc/self/fd/N` on Linux, `/dev/fd/N` on macOS, where such an open shares the held file's offset), and every media reader uses positional reads only. The macOS behaviour was checked only by emulating its `/dev/fd` semantics on Linux, not on a Mac. Before writing, the run checks that none of them changed in place (their length and modification and change times, which a write moves and nobody can set back) and, for `motion index`, that each session path still names the file it read; otherwise it fails (exit status 1) and writes nothing. A query checks again just before publishing. A rename over a source while a query runs moves the held file's change time too, so it fails the same way, safely. Without descriptor paths (Windows), stages reopen the paths and the run can only compare lengths and modification times at the end: a weaker guarantee.
+- **Residual races.** A writer killed outright leaves its `.part` file beside the index, and a killed query leaves its staging directory beside `--out`; later runs neither reuse nor remove them. Between the check after a swap and the removal of the old index under the temporary name, something renamed onto that private name would be removed instead. Another program writing at the index path while the lock is held is detected by the identity checks, except between the last check and the swap itself.
+- **Paths.** An `--index` that is a symbolic link, a directory, one of the inputs (the manifest, the media, the trace), the request file, inside `--out`, or anywhere inside a published evidence directory (a directory holding `evidence.json` and `images/`; its `images/` and anything below it included) is refused, and so is one whose lock file would be one of those. The path is resolved from its nearest existing ancestor (links, `.` and `..`), so another spelling of the same directory is refused too. The session's references follow the [file reference rules](#file-references). `--out` must not exist. The evidence is built in a private hidden directory beside it (`.OUT.retina-query-PID-K`) and published by one move that never replaces anything, [as `retina gen` publishes](#limits-and-exit-status). A request's `session` is a relative path inside the request file's directory: `..`, absolute paths, URLs and symbolic links leading out are refused. A request holding an evaluation label is refused.
+- **Reading.** An index file is read only up to 256 MiB, with a header of at most 1 KiB. Before anything uses it, every field is checked: the timestamps rise, durations are not negative, lists hold at most 100,000 entries and 1,000,000 frames, every frame index, box, region reference and run id is in range, settings are in range, and every name and status is at most 256 bytes (reasons at most 1 KiB) without control characters. Nothing in the index names a file to open: the query finds the session's files itself and checks them against the hashes. At query time, the decoder's frame count, picture size and timestamps must equal the index's.
+- **Output and work.** At most 64 images and 1 GiB per query, 32 moments, 16 critical windows and 200 listed omissions (all counted). Overlapping critical windows are merged, so each frame counts once. Candidates are generated lazily: the first 280 (64 + 16 + 200) in rank order are ranked and listed, and the rest are counted exactly (critical frames and ordered crops as intervals per crop), never listed one by one. At most the image budget plus 16 candidates are decoded and encoded, and each PNG is encoded only until it passes `--max-bytes`: one that cannot fit is dropped at once, with a lower bound of its size. Finished PNGs are kept in memory up to 64 MiB in all; for the others only their size and SHA-256 are kept. Once the images are chosen, the cached bytes of the others are released. In the private staging directory, the cached accepted images are written first, each released once written and synced. Then the second pass encodes every other accepted image again from its frame straight into its file, and the file must equal the first encoding (length and SHA-256). Encoded data held at once is therefore at most 64 MiB plus the one image being encoded, over the whole query: up to `--max-bytes` in the first pass, one 64 KiB chunk in the second. The evidence is published only when every file is complete. A failed write, or a source changed during the second pass, publishes nothing and removes the staging directory. Decoded pictures wait in a queue of at most 64 MiB. The process's peak memory is the decoder's working set, plus a second decoding session during the second pass, plus these bounds. It does not grow with the bytes accepted: for 4K noise in [bench/motion/rm05](../bench/motion/rm05/README.md#bounds-of-a-query), about 0.6 GB with nothing written, 0.95 GB for 3 images, and 1.2 to 1.3 GB from 12 to 46 images (0.26 to 1.07 GB on disk).
+- **Privacy.** The index stores the media's file name only, never a directory. The report names the index and the output directory by their last component. Nothing is uploaded, and no model is called.
+
+### Choosing moments
+
+A query chooses one kind of moment. Each moment keeps its own `key`, so repeated runs, overlapping runs and repeated actions are never merged.
+
+| Flag (request key) | Moments |
+| --- | --- |
+| `--window A..B` (`window_s`) | Media seconds: every frame on screen at some time inside `[A, B]`. A frame is on screen from its timestamp to the next one's. |
+| `--frames A..B` (`frames`) | Display positions `[A, B)`, as `retina inspect --frame` numbers them. |
+| `--action NAME` (`action`), `--occurrence K` (`occurrence`) | Each marker named `NAME` and each input whose target is `NAME`, or the K-th of them. The window runs from the action's earliest placed media time plus the first offset of `--relative-ms` (`window_ms_relative_to_action`, default `-250..500`) to its latest plus the second offset. The alignment's bounds widen it. Its anchor is the frame on screen at the estimate. |
+| `--animation NAME` (`animation`), `--instance RUN` (`instance`) | Each run of the animation, or the one with that run id. `--instance 1` is the number 1, and `--instance '"1"'` is the string. The window runs from the start's earliest time to the end's latest, widened by `--relative-ms` (default `0..0`). A run without an end, or whose end is not placed, runs to the end of the recording. A run without a start begins with it. The moment's `notes` say which. |
+| `--object OBJ` (`object`) | The runs whose target is `OBJ`, cropped to the region that declares it. With `--action` or `--window`, it only chooses that region. |
+| none | The whole recording. |
+
+An action or a run that cannot be placed is listed as `unplaced` with the reason. It gets no frames and no image. Time and frame queries need no trace. An action or animation query on a session without a trace, or on a video, is refused (exit status 2).
+
+`--region ID` crops to a region of the index (its tracked boxes over the moment, or its box), and `--region [NAME=]X,Y,W,H` to a box in media pixels. A region the index did not track has no region events: its coverage says so. `--critical A..B` (`critical_s`, repeatable) protects every frame of a window. Those frames are chosen before anything else.
+
+### Choosing evidence
+
+Candidates are ranked in a fixed order. The same index and query always give the same images and report, apart from the costs.
+
+1. Every frame of each critical window, taken in turn from each window.
+2. The overview: the whole picture, scaled to 320 px on its longer side, at the first moment's anchor.
+3. A reserve for transitions that raised no alert: the first changed frame of each (or its first frame inside the moment). A third of the images left after steps 1 and 2 is reserved, at least one, when two or more are left.
+4. The alerts that overlap a moment (with a region chosen, its own and the global ones): candidate region events, then candidate global events (a timing gap of `motion track` among them), then the gaps and attributed holds of `motion cadence`, then undetermined entries, then possible and ambiguous timing gaps. Each alert gets its first frame inside the moment's window, then the frame before it, then the frame after, in passes over all of them; a frame outside the window is not taken, so that a `--frames` or `--window` query spends its budget inside it.
+5. Ordered consecutive crops around each moment's anchor: the anchor, then +1, -1, +2, -2 and so on, taken in turn from each moment.
+6. The rest of the reserve (the frame before each unalerted transition).
+
+`--include` (`include`) keeps part of this: `scene_overview` (step 2), `critical_transitions` and `ordered_crops` (steps 3, 4 and 6; `ordered_crops` also step 5), and `timing_gaps` (timing gap alerts). The default is all four. A candidate chosen twice (the same frame and the same crop) is one image with all its reasons.
+
+A crop is in media pixels, as `motion regions` counts them: the decoded picture as displayed, from the top-left corner. With a region, the crop is the union of the region's observed boxes over the moment, or its box when it was not tracked. Without one, it is the union of the changed boxes over the moment, or the whole picture when nothing changed or the change covers most of it. Every crop is padded by a quarter of its longer side, and at least 16 px, then clipped to the picture. An alert's own box is used for a region event when no region is chosen. Images are PNG at the original resolution, except the overview.
+
+### Budgets
+
+An image is written only when it fits both limits: `--max-images` (`budget.max_images`, default 6, at most 64) and the bytes left of `--max-bytes` (`budget.max_bytes`, default 2,000,000), measured on its encoded PNG. Candidates are accepted in rank order. One that does not fit is skipped, and a smaller one after it may still fit. A budget of 0 images, or fewer bytes than the smallest PNG (67), writes no image. A budget equal to an image's size admits it. Critical windows larger than the budget are cut like everything else, and their frames left out are listed. The report counts what is on disk again after publishing, and fails rather than report a different number.
+
+`evidence.json` is metadata. It holds the report without `metadata`, `output` and `cost`. Its size is given in `metadata.bytes` and is not part of `--max-bytes`.
+
+### The report
+
+| Key | What it holds |
+| --- | --- |
+| `index` | `file`, `status` (`fresh` or `rebuilt`), size, format, algorithm, settings and coverage. With `--reindex`, the previous status and the build's summary and cost. |
+| `media` | Size, frames, time base, first timestamp, end and median interval. |
+| `query` | The choices as understood, with the critical windows in frames. |
+| `moments` | Per moment: `kind`, `key`, `placement` (with the engine time, the media estimate and bounds, or why it is unplaced), `status`, `frames`, `pts_s`, `window_s`, `anchor` and `coverage`. |
+| `evidence` | Per image, in display order: `file`, `pos`, `pts` (stored ticks), `pts_s`, `kind` (`crop` or `overview`), `crop` (`[x, y, w, h]` in media pixels), `crop_basis`, `size`, `scale`, `class` (`critical_window`, `overview`, `unalerted_transition`, `alert`, `timing_gap`, `ordered`), `rank`, `reasons`, `moments`, `alerts`, `transition` and `bytes`. |
+| `sequences` | Crops of one framing in display order. Each step between two images gives the frames not shown and whether a timing gap of the media lies between them, so that a strip never hides a dropped frame. |
+| `budget`, `omitted`, `omitted_total`, `omitted_by_reason`, `candidates_total`, `candidates_listed`, `critical_frames_total` | The limits, the images and bytes written, the reserve, and the candidates not written with their rank and reason: `max_images`, `max_bytes` (with `bytes` when it fits the limit, or `bytes_at_least` when its encoding was stopped at the limit) or `not_attempted` (ranked below the encoded candidates). `candidates_total` counts every distinct candidate of the request; those past the listed ones are counted in `omitted_total` and `omitted_by_reason` with the reason the budget's final state gives them, so `omitted_total` plus the images written always equals `candidates_total`. |
+| `next_window` | The highest-ranked evidence left out, widened only by the other leading omissions within 8 frames of it: one contiguous stretch. When nothing was left out, the next transition after the moments. |
+| `coverage` (per moment) | Frames in the window and frames shown, images, quiet frames, transitions (and those without alerts) and alerts in the window with those shown, timing gaps and holds, whether the alert lists are complete there, and the region's status. An alert or a transition is shown when an image lies inside it and inside the window. The frame before a transition counts for it. `alert_lists` says, for `motion track` and `motion cadence`: `complete`; `not_analysed` when the stage did not run or the window lies wholly past the frames it analysed; or `partial`, with every reason that applies (frames past the analysed range, and a list the stage cut). |
+| `tokens` | `measured: false`. Model tokens are never estimated here. They are measured apart, from a real request (RM-12). |
+| `cost` | Seconds per stage: `input_validation` (finding and opening the files), `hashing` (reading them for their SHA-256), `index_read`, `decode`, `encode`, `second_pass` (accepted images encoded again), `detector` (always 0) and `write`. Also the media bytes hashed, the index bytes read, `decoded_samples` (the samples the decoder's plan reads for the frames encoded, each from the key picture before it, both passes), `frames_delivered`, `images_encoded_again`, `encoded_bytes_kept` (the most encoded PNG bytes held in memory at once, over both passes), `encoded_bytes` (`cache_limit`, `cache_peak` for the cache of finished images, `image_peak` for the largest image in progress, and `live_peak`, their largest sum, equal to `encoded_bytes_kept`), `frames_total`, and the process's CPU time and peak resident memory (`max_rss_kib`, which also counts the decoder and everything else). |
+| `metadata`, `output` | The size of `evidence.json`, and the images and bytes counted on disk. |
+
+### What it cannot establish
+
+- The index holds what the earlier stages measured. A defect they did not detect has no alert. Its frames are still shown when they fall in a moment, an unalerted transition or the ordered crops, but nothing marks them.
+- A query never runs a detector. A region given only at query time has no events. Rebuild the index with `--target` for them.
+- Engine times are never mapped without two consistent anchors. The bounds of a placed action widen its window, they are not removed.
+- Coverage counts frames, transitions and alerts against the window. It does not say that what was not shown is clean.
+- Model tokens are not measured here.
+
+### Exit status
+
+| Status | `motion index` | `motion query` |
+| --- | --- | --- |
+| 0 | Indexed, or a fresh index reused. | Evidence written. A moment may be unplaced. |
+| 1 | The input could not be read or decoded, an image sequence, the lock is held or cannot be made, a source changed or was replaced while it was read, something appeared at or changed the index path during the run, or the write failed. | The input could not be read or decoded, the decoder's timeline or picture size differs from the index, a source changed while it was read, or the publication failed (nothing is left at `--out`). |
+| 2 | Bad arguments, including an `--index` that is a link, a directory, an input, the request, inside `--out` or an evidence directory, or an existing file that is not a Retina index. | Bad arguments, including an existing `--out`, a request path that leaves its directory, an action or animation query without a trace, and (with `--reindex`) an index path a rebuild may not replace. |
+| 3 | The session is invalid. Nothing is indexed. | (from `--reindex`) the session is invalid. |
+| 4 | | The index is missing, partial, corrupt, incompatible or stale. |
+
+The synthetic controls, their separate truth, the matching rules, the acceptance criteria and a measurement of index and query costs are in [bench/motion/rm05](../bench/motion/rm05/README.md).

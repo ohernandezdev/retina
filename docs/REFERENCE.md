@@ -314,6 +314,15 @@ These are development previews of Retina Motion RM-02 and RM-03, and no release 
 
 The reports, limits and exit statuses of all three are in [motion-session.md](motion-session.md).
 
+## `retina motion index` and `motion query`
+
+These are development previews of Retina Motion RM-05, and no release includes them.
+
+- `retina motion index <session | dir | video>` analyses the recording once and keeps a local, versioned index: the stored timestamps, per-frame activity and transitions, the events of `motion track`, the timing gaps and holds of `motion cadence`, region boxes, and the trace's actions and typed runs placed on the media through anchors. Any change of the media, the manifest, the trace, the analysis settings or the versions makes the index stale.
+- `retina motion query <session | dir | video> --out DIR` (or `--request FILE`) chooses moments by time, frames, action, animation run, object or region, and writes original-resolution PNG crops and a small overview within `--max-images` and `--max-bytes` (measured on the encoded files), with the frame, timestamp, crop and reason of each image, what was omitted and why, and the next window to inspect. It reads the index, decodes only the frames it shows, and runs no detector. It refuses a missing, stale, partial, corrupt or incompatible index with exit status 4, unless `--reindex` is given.
+
+The index format, the choice of evidence, the budgets and the exit statuses are in [motion-session.md](motion-session.md).
+
 ## Editing: `trim`, `concat`, `mux`, `convert`, `burn`
 
 | Command | What it does |
